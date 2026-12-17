@@ -32,3 +32,18 @@ def test_readme_has_diagram_and_three_subsystems() -> None:
     assert "```mermaid" in text  # embedded graph diagram
     for subsystem in ("Self-healing RAG", "Guardrails gateway", "Eval CI/CD"):
         assert subsystem in text
+
+
+def test_readme_has_safe_offline_quickstart_and_support_boundary() -> None:
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    offline = text.index("## Offline no-key quickstart")
+    live = text.index("## Quickstart")
+    assert offline < live
+    section = text[offline:live]
+    assert 'python -m pip install -e ".[dev]"' in section
+    assert "python -m pytest tests/test_demo.py" in section
+    assert "FakeLLMClient" in section
+    assert "No Anthropic API key or AWS credentials are used" in section
+    assert "not a live model evaluation" in section
+    assert "External pull requests are not currently accepted" in text
+    assert "corpus/README.md" in text

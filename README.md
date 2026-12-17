@@ -52,6 +52,35 @@ Python 3.11 - LangGraph - Claude API (anthropic SDK) behind a swappable `core.ll
 sentence-transformers embeddings (hashing fallback) - Chroma or in-memory vector store - Pydantic.
 The Anthropic key is read from AWS Secrets Manager at runtime (env var override for local dev).
 
+## Offline no-key quickstart
+
+Requires Python 3.11 or newer. No Anthropic API key or AWS credentials are used.
+This runs the deterministic demo tests with `FakeLLMClient` and hashing
+embeddings; it is not a live model evaluation or a hosted Ballast service.
+
+```bash
+python -m pip install -e ".[dev]"
+python -m pytest tests/test_demo.py
+```
+
+Expected result: two passing tests covering a policy block before any model
+call, a scripted self-healing retry, and a cited answer. The answers are test
+fixtures. For real provider-backed runs, use Quickstart below and read the
+Anthropic/AWS credential and cost notes.
+
+The public corpus is limited to the finance-education documents and author
+methodology notes documented in `corpus/README.md`; per-file provenance and
+licenses apply. Live runs use Anthropic through `core.llm.LLMClient` and resolve
+credentials from AWS Secrets Manager or the documented local override. The
+default LLM-backed input classifiers also need a live provider; the offline path
+above replaces them with scripted fakes.
+
+## Support and contribution
+
+Open an issue for a question or defect. External pull requests are not currently accepted;
+see `CONTRIBUTING.md` for the local-loop rules and `PUBLISHING.md` for the public-snapshot
+process. No hosted service or support SLA is offered.
+
 ## Quickstart
 
 ```bash
