@@ -27,6 +27,7 @@ class Citation(TypedDict):
 class RAGState(TypedDict, total=False):
     question: str
     documents: list[Retrieved]
+    prefix_chunk_ids: list[str]
     answer: str
     citations: list[Citation]
     critique: str

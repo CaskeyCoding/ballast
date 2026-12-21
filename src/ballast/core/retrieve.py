@@ -105,10 +105,34 @@ def build_retriever(
     embedder: Embedder,
     *,
     chunks: Sequence[tuple[str, str]] = (),
+    budget_tokens: int = 550,
+    pool: int = 24,
 ) -> RetrieverLike:
-    """Factory: 'vector' (default) or 'hybrid' (needs (chunk_id, text) pairs to fit BM25)."""
+    """Factory: 'vector' (default), 'hybrid', 'submodular', or 'submodular_vector'."""
     if mode == "vector":
         return Retriever(store=store, embedder=embedder)
     if mode == "hybrid":
         return HybridRetriever(store=store, embedder=embedder, bm25=BM25().fit(list(chunks)))
-    raise ValueError(f"unknown retrieval mode {mode!r}; use 'vector' or 'hybrid'")
+    if mode == "submodular":
+        from ballast.core.submodular import SubmodularRetriever
+
+        base: RetrieverLike = (
+            HybridRetriever(
+                store=store, embedder=embedder, bm25=BM25().fit(list(chunks)), pool=pool
+            )
+            if chunks
+            else Retriever(store=store, embedder=embedder)
+        )
+        return SubmodularRetriever(base=base, budget_tokens=budget_tokens, pool=pool)
+    if mode == "submodular_vector":
+        from ballast.core.submodular import SubmodularRetriever
+
+        return SubmodularRetriever(
+            base=Retriever(store=store, embedder=embedder),
+            budget_tokens=budget_tokens,
+            pool=pool,
+        )
+    raise ValueError(
+        f"unknown retrieval mode {mode!r}; use 'vector', 'hybrid', 'submodular', "
+        "or 'submodular_vector'"
+    )

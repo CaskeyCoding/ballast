@@ -152,12 +152,13 @@ This is exactly how the test suite exercises the whole stack without a key.
 ## Configuration
 
 Strategy and guardrail options are config-driven (`core.config.Settings`, via env or `.env`), so the
-eval matrix can vary them without code edits: `retrieval` (vector | hybrid), `rerank`,
-`query_transform` (none | multi_query | hyde), `vector_store` (memory | chroma), `embedder`,
-`max_retries`, and the gateway hook stack itself (`pre_hooks` / `post_hooks`, composed by name via
-`gateway.compose`). The default pre-hook stack includes both LLM-backed input classifiers
-(`injection-llm`, `advice`); the LLM-backed output guards (`toxicity`, `topicality`) are opt-in
-per deployment via `post_hooks`.
+eval matrix can vary them without code edits: `retrieval`
+(`vector | hybrid | submodular | submodular_vector`), `retrieval_budget_tokens`, `retrieval_pool`,
+`rerank`, `query_transform` (none | multi_query | hyde), `vector_store` (memory | chroma),
+`embedder`, `max_retries`, and the gateway hook stack itself (`pre_hooks` / `post_hooks`, composed
+by name via `gateway.compose`). The default pre-hook stack includes both LLM-backed input
+classifiers (`injection-llm`, `advice`); the LLM-backed output guards (`toxicity`, `topicality`) are
+opt-in per deployment via `post_hooks`.
 
 ## A note on CI
 
@@ -170,6 +171,9 @@ regresses, or the newest ledger entry is stale relative to HEAD), with a committ
 
 Specs in `specs/DESIGN.md`; the build queue is `specs/BACKLOG.md`, drained one item per run by the
 local backlog loop.
+
+Read the architecture and benchmark writeup in the [Ballast case study](https://caskeycoding.com/case-studies/ballast), including the pure-stdlib `submodular.py` context packer and `epistemic.py` provenance modules.
+If Ballast is useful in your own work or evaluation suite, consider starring this repository or following [@CaskeyCoding](https://github.com/CaskeyCoding) on GitHub.
 
 ## License
 
