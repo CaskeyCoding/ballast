@@ -7,6 +7,9 @@ when they do not support an answer, which is what makes the critic and self-heal
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from typing import Protocol, runtime_checkable
+
 from pydantic import BaseModel
 
 from ballast.core.config import ModelRegistry
@@ -14,11 +17,19 @@ from ballast.core.llm import LLMClient
 from ballast.core.retrieve import RetrieverLike
 from ballast.core.store import Retrieved
 from ballast.core.structured import complete_structured
+from ballast.core.submodular import SubmodularRetriever
 from ballast.core.trace import Trace
 from ballast.rag.prompts import GENERATION_PROMPTS
 from ballast.rag.state import Citation, RAGState, Turn
 
 INSUFFICIENT = "I do not have enough information to answer that from the available material."
+
+
+@runtime_checkable
+class PrefixAwareRetriever(Protocol):
+    def retrieve_with_prefix(
+        self, query: str, k: int = 4, *, prior_prefix_ids: Sequence[str] | None = None
+    ) -> list[Retrieved]: ...
 
 
 class DocGrades(BaseModel):
@@ -60,11 +71,24 @@ def _node_failure(trace: Trace, node: str, exc: Exception) -> RAGState:
 
 
 def retrieve_node(state: RAGState, *, retriever: RetrieverLike, k: int, trace: Trace) -> RAGState:
+    prior_prefix = state.get("prefix_chunk_ids")
     try:
-        docs = retriever.retrieve(state["question"], k=k)
+        if isinstance(retriever, PrefixAwareRetriever):
+            docs = retriever.retrieve_with_prefix(
+                state["question"], k=k, prior_prefix_ids=prior_prefix
+            )
+            prefix_tracked = True
+        elif isinstance(retriever, SubmodularRetriever):
+            docs = retriever.retrieve(state["question"], k=k, prior_prefix_ids=prior_prefix)
+            prefix_tracked = True
+        else:
+            docs = retriever.retrieve(state["question"], k=k)
+            prefix_tracked = False
     except Exception as exc:  # noqa: BLE001 - any retrieval failure degrades to fallback
         return _node_failure(trace, "retrieve", exc)
     trace.record_node("retrieve", f"{len(docs)} chunks")
+    if prefix_tracked:
+        return {"documents": docs, "prefix_chunk_ids": [d.chunk.chunk_id for d in docs]}
     return {"documents": docs}
 
 

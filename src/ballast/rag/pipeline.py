@@ -32,7 +32,14 @@ def assemble_retriever(
     chunks: Sequence[tuple[str, str]] = (),
 ) -> RetrieverLike:
     """Build the retriever stack from config: base -> query transform -> rerank."""
-    retriever: RetrieverLike = build_retriever(settings.retrieval, store, embedder, chunks=chunks)
+    retriever: RetrieverLike = build_retriever(
+        settings.retrieval,
+        store,
+        embedder,
+        chunks=chunks,
+        budget_tokens=settings.retrieval_budget_tokens,
+        pool=settings.retrieval_pool,
+    )
     if settings.query_transform == "multi_query":
         retriever = MultiQueryRetriever(retriever, client, registry)
     elif settings.query_transform == "hyde":
@@ -51,6 +58,7 @@ def build_pipeline(
     store: VectorStore,
     embedder: Embedder,
     chunks: Sequence[tuple[str, str]] = (),
+    checkpointer: Any = None,
 ) -> Any:
     """Assemble the configured retriever and compile the self-healing graph around it."""
     retriever = assemble_retriever(settings, store, embedder, client, registry, chunks=chunks)
@@ -60,5 +68,6 @@ def build_pipeline(
         registry,
         trace,
         max_retries=settings.max_retries,
+        checkpointer=checkpointer,
         system_prompt=get_prompt(settings.generation_prompt),
     )

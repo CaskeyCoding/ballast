@@ -102,7 +102,9 @@ class Settings(BaseSettings):
     embedder: str = "sentence-transformers"  # or "hashing" (no torch); CLI default is semantic
     embed_model: str = "all-MiniLM-L6-v2"
     vector_store: str = "memory"  # or "chroma" (persistent); memory is the test/CLI default
-    retrieval: str = "vector"  # or "hybrid" (BM25 + vector via RRF)
+    retrieval: str = "vector"  # "vector" | "hybrid" | "submodular" | "submodular_vector"
+    retrieval_budget_tokens: int = 550  # hard token budget for submodular context packing
+    retrieval_pool: int = 24  # candidate pool size pulled before submodular packing
     rerank: bool = False  # if true, rerank the retrieved pool down to k with an LLM judge
     query_transform: str = "none"  # "none" | "multi_query" | "hyde"
     max_retries: int = 2  # self-heal loop cap in the RAG graph
