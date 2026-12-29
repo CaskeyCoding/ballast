@@ -19,7 +19,7 @@ from typing import Any
 
 from langgraph.graph import END, START, StateGraph
 
-from ballast.core.config import ModelRegistry
+from ballast.core.config import ModelRegistry, Settings
 from ballast.core.llm import LLMClient
 from ballast.core.retrieve import RetrieverLike
 from ballast.core.trace import Trace
@@ -69,6 +69,7 @@ def build_baseline_graph(
     *,
     k: int = 4,
     system_prompt: str = GENERATE_SYSTEM,
+    settings: Settings | None = None,
 ) -> Any:
     """RAG-1 baseline: retrieve -> generate -> END (no self-heal)."""
     builder = StateGraph(RAGState)
@@ -81,6 +82,7 @@ def build_baseline_graph(
             registry=registry,
             trace=trace,
             system_prompt=system_prompt,
+            settings=settings or Settings(),
         ),
     )
     builder.add_edge(START, "retrieve")
@@ -99,6 +101,7 @@ def build_rag_graph(
     max_retries: int = 2,
     checkpointer: Any = None,
     system_prompt: str = GENERATE_SYSTEM,
+    settings: Settings | None = None,
 ) -> Any:
     """The self-healing graph: grade documents, generate, critique, re-retrieve or decline.
 
@@ -119,6 +122,7 @@ def build_rag_graph(
             registry=registry,
             trace=trace,
             system_prompt=system_prompt,
+            settings=settings or Settings(),
         ),
     )
     g.add_node("critic", partial(critic_node, client=client, registry=registry, trace=trace))
