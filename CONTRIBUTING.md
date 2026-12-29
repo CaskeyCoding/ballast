@@ -1,19 +1,66 @@
 # Contributing
 
-This repo is built by a backlog-driven internal loop. Work is queued in `specs/BACKLOG.md`, picked
-one item at a time, implemented behind a green gate, and committed to local `master`; the loop
-merges locally instead of opening a PR. A public snapshot is published to GitHub from a dedicated
-branch (see `PUBLISHING.md`), and external pull requests are not currently accepted. This guide is
-how to run that workflow yourself or hand it to the next session.
+External pull requests are welcome. For anything larger than a small fix, open an issue first so you
+do not spend time on a change that does not fit.
 
-## Setup
+## Send a pull request
+
+1. Fork the repository and branch from `main`.
+2. Set up a virtual environment, activate it, and install:
+
+   ```
+   python -m venv .venv
+   python -m pip install -e ".[dev]"
+   ```
+
+3. Make one focused change. Add a test for any behavior change, using `FakeLLMClient` or no model at
+   all, so it needs no API key.
+4. Run the contributor checks below.
+5. Open a pull request against `main` and fill in the template.
+
+You do not need to touch `specs/BACKLOG.md`, the backlog tool or `eval/history.jsonl`.
+
+### Contributor checks
+
+These run on a fresh clone with no key and no private files:
 
 ```
-python -m pip install -e ".[dev]"   # or: make install
+python scripts/secret_scan.py
+python scripts/leak_scan.py --builtin-only
+python scripts/dep_audit.py
+python -m ruff check src tests
+python -m ruff format --check src tests
+python -m mypy
+python -m pytest --deselect tests/test_repro_env.py::test_locked_direct_versions_match_installed
 ```
 
-The governing design is `specs/DESIGN.md` (stack and non-goals; do not relitigate them per-item).
-The decision records are in `adr/index.md`.
+Do not expect `python scripts/local_ci.py` to pass on your clone. Its leak scan needs a private
+terms file, its eval gate expects a ledger entry from the maintainer's own history, and the
+deselected test compares your installed packages with `requirements.lock`. The maintainer covers
+those three steps.
+
+### Review and merge
+
+1. The maintainer reads the whole diff before running any of it, then runs the checks in a separate
+   clone that holds no credentials. No GitHub Actions run on your pull request.
+2. The maintainer runs the private leak scan and any live model evaluation the change needs. You never
+   need to pay for one.
+3. Requested changes go on the pull request. There is no promised response time.
+4. An accepted pull request is squash-merged into `main` on GitHub. You are the author of that
+   commit, and co-authors keep their `Co-authored-by` lines. To keep your email address private, turn
+   on GitHub's private email setting before you commit.
+5. `main` does not accept force pushes, so later updates go on top of your commit. The rebuild recipe
+   in `PUBLISHING.md` predates external pull requests and is not used on merged contributions.
+
+By opening a pull request you agree that your contribution is released under the repository's MIT
+license (see `LICENSE`).
+
+## Maintainer workflow
+
+The rest of this guide describes the maintainer's own backlog loop. Work is queued in
+`specs/BACKLOG.md`, picked one item at a time, implemented behind a green gate, and committed to a
+local `master`. The governing design is `specs/DESIGN.md` (stack and non-goals; do not relitigate
+them per item). The decision records are in `adr/index.md`.
 
 ## The local loop
 
@@ -45,7 +92,7 @@ set `BALLAST_EVAL_GATE_ALLOW_STALE=1` for a docs-only change. The line-length li
 lint with `python -m ruff format src tests` and `python -m ruff check --fix src tests`. The same
 surface is available through the Makefile; run `make help` to list every target.
 
-## Definition of done (every item)
+## Definition of done (every backlog item)
 
 1. Code plus unit tests; `python scripts/local_ci.py` prints `local-ci PASSED`.
 2. No em dashes in code, comments, docs, or output (project style rule).

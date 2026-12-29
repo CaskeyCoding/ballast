@@ -45,5 +45,6 @@ def test_readme_has_safe_offline_quickstart_and_support_boundary() -> None:
     assert "FakeLLMClient" in section
     assert "No Anthropic API key or AWS credentials are used" in section
     assert "not a live model evaluation" in section
-    assert "External pull requests are not currently accepted" in text
+    assert "External pull requests are welcome" in text
+    assert "not currently accepted" not in text
     assert "corpus/README.md" in text
