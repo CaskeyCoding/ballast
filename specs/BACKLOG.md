@@ -1274,7 +1274,7 @@ sequenced so the loop keeps producing reviewable PRs long after the demo works.
 - tests: an answer citing a chunk but making unrelated claims is caught; full support scores high
 - files: eval/metrics/citation_accuracy.py
 - deps: EVAL-3
-- status: open
+- status: done
 - pr: -
 
 ### EVAL-22
