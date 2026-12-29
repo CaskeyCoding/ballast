@@ -6,7 +6,13 @@ import json
 
 import pytest
 
-from ballast.core.cost import BudgetExceeded, CostMeter, cost_usd, price_for
+from ballast.core.cost import (
+    BudgetExceeded,
+    CostMeter,
+    context_limit_for,
+    cost_usd,
+    price_for,
+)
 from ballast.core.llm import LLMClient
 from ballast.core.testing import FakeLLMClient
 from ballast.core.trace import MeteredClient, Trace
@@ -15,6 +21,12 @@ from ballast.core.trace import MeteredClient, Trace
 def test_cost_math_known_tokens() -> None:
     # Sonnet: 3/Mtok in, 15/Mtok out. 1000 in + 1000 out = 0.003 + 0.015 = 0.018
     assert cost_usd("claude-sonnet-4-6", 1000, 1000) == pytest.approx(0.018)
+
+
+@pytest.mark.parametrize("model", ["gpt-5.4-mini", "gpt-5.4-mini-2026-03-17"])
+def test_openai_mini_prices_and_context_limits(model: str) -> None:
+    assert cost_usd(model, 1_000_000, 1_000_000) == pytest.approx(5.25)
+    assert context_limit_for(model) == 400_000
 
 
 def test_unknown_model_not_free() -> None:

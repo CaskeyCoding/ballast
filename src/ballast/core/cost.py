@@ -15,6 +15,8 @@ PRICE_TABLE: dict[str, tuple[float, float]] = {
     "claude-opus-4-8": (15.0, 75.0),
     "claude-sonnet-4-6": (3.0, 15.0),
     "claude-haiku-4-5-20251001": (1.0, 5.0),
+    "gpt-5.4-mini": (0.75, 4.50),
+    "gpt-5.4-mini-2026-03-17": (0.75, 4.50),
     "fake-model": (0.0, 0.0),
 }
 
@@ -29,6 +31,8 @@ CONTEXT_LIMITS: dict[str, int] = {
     "claude-opus-4-8": 1_000_000,
     "claude-sonnet-4-6": 1_000_000,
     "claude-haiku-4-5-20251001": 200_000,
+    "gpt-5.4-mini": 400_000,
+    "gpt-5.4-mini-2026-03-17": 400_000,
     "fake-model": 8_000,
 }
 

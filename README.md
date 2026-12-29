@@ -95,7 +95,8 @@ trail, cost metering, and a per-run trace on every call.
 
 ## Stack
 
-Python 3.11 - LangGraph - Claude API (anthropic SDK) behind a swappable `core.llm.LLMClient` -
+Python 3.11 - LangGraph - Claude API (Anthropic SDK) or OpenAI Responses API behind a swappable
+`core.llm.LLMClient` -
 sentence-transformers embeddings (hashing fallback) - Chroma or in-memory vector store - Pydantic.
 The Anthropic key is read from AWS Secrets Manager at runtime (env var override for local dev).
 
@@ -185,6 +186,29 @@ python -m pytest                                                    # the full t
 
 After a normal install, one test in the full suite fails because your packages are newer than
 `requirements.lock`. `CONTRIBUTING.md` has the command that skips it.
+
+### Opt in to OpenAI
+
+Anthropic is the default for ask, eval, the model matrix, and judge calibration. To use GPT-5.4
+mini for all roles in the current PowerShell session:
+
+```powershell
+$env:LLM_PROVIDER = "openai"
+$env:OPENAI_REGION = "us-east-1"  # optional, this is the default
+$env:EMBEDDER = "hashing"       # optional, avoids downloading an embedding model
+python -m ballast.rag.ask "Why does diversification reduce risk?"
+```
+
+With AWS credentials configured, Ballast reads the raw `ai-blog/openai-api-key` secret from
+Secrets Manager. An explicitly supplied `OPENAI_API_KEY` takes precedence.
+`OPENAI_MODEL` can select `gpt-5.4-mini-2026-03-17` instead of the default `gpt-5.4-mini`.
+OpenAI calls use the provider's default sampling and omit the temperature parameter.
+The OpenAI matrix accepts `mini`, `gpt-5.4-mini`, and `gpt-5.4-mini-2026-03-17`.
+To switch back in the current shell, set `$env:LLM_PROVIDER = "anthropic"`.
+
+Metered calls check spend between calls, after the provider reports token usage. A completed
+call can take the total past the configured budget. Eval uses per-question budgets and a
+separate judge budget, so there is no single dollar cap for the entire eval run.
 
 ## Commands
 
