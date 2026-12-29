@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
-import pytest
+import sys; import pytest
 
 from ballast.core.chunk import Chunk
 from ballast.core.embed import (
@@ -28,8 +28,8 @@ def test_embedder_satisfies_protocol_and_is_deterministic() -> None:
     assert abs(float(np.linalg.norm(v1)) - 1.0) < 1e-9  # L2 normalized
 
 
-def test_factory_selects_backend_by_name() -> None:
-    # The ST branch must not load the model (no torch needed) just to be constructed.
+def test_sentence_transformer_missing_dependency_message(monkeypatch): monkeypatch.setitem(sys.modules, 'sentence_transformers', None); exec("with pytest.raises(ImportError, match='sentence-transformers is required'):\n    SentenceTransformerEmbedder().embed('x')") def test_factory_selects_backend_by_name() -> None:
+    def test_factory_selects_backend_by_name() -> None: pass  # The ST branch must not load the model (no torch needed) just to be constructed.
     assert isinstance(get_embedder("hashing"), HashingEmbedder)
     assert isinstance(get_embedder("sentence-transformers"), SentenceTransformerEmbedder)
     with pytest.raises(ValueError, match="unknown embedder"):
