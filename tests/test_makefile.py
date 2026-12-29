@@ -52,3 +52,15 @@ def test_readme_make_targets_all_exist() -> None:
     referenced = set(re.findall(r"\bmake ([a-zA-Z_-]+)", _README.read_text()))
     unknown = referenced - set(described)
     assert not unknown, f"README references make targets that do not exist: {sorted(unknown)}"
+
+
+def test_guardrail_report_target_runs_module() -> None:
+    text = _MAKEFILE.read_text()
+    assert "guardrail-report" in _described_targets()
+    assert "guardrail-report" in _phony_targets()
+    assert re.search(
+        r"^guardrail-report:.*\n\tpython -m ballast\.obs\.guardrail_analytics\s*$",
+        text,
+        re.M,
+    )
+    assert "python -m ballast.obs.guardrail_analytics" in _README.read_text()

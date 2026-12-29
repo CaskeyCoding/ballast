@@ -53,6 +53,7 @@ def build_gateway(
         handler,
         pre_hooks=compose_pre(settings.pre_hooks, ctx),
         post_hooks=compose_post(settings.post_hooks, ctx),
+        trace=trace,
     )
 
 

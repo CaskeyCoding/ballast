@@ -1355,7 +1355,7 @@ sequenced so the loop keeps producing reviewable PRs long after the demo works.
 - tests: two runs with different block patterns produce distinct rule counts; the HTML view generates and parses
 - files: obs/guardrail_analytics.py, obs/dashboard_guardrails.html
 - deps: OBS-1, GW-14
-- status: open
+- status: done
 - pr: -
 
 ### SEC-6

@@ -11,6 +11,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol
 
+from ballast.core.trace import Trace
 from ballast.gateway import fallback
 from ballast.gateway.types import Answer, HookResult, Request
 
@@ -55,10 +56,22 @@ class Gateway:
         *,
         pre_hooks: Sequence[PreHook] = (),
         post_hooks: Sequence[PostHook] = (),
+        trace: Trace | None = None,
     ) -> None:
         self._handler = handler
         self._pre = list(pre_hooks)
         self._post = list(post_hooks)
+        self._trace = trace
+
+    def _record_audit(self, audit: list[AuditEntry]) -> None:
+        if self._trace is not None:
+            for entry in audit:
+                self._trace.record_decision(
+                    kind=f"gateway.{entry.stage}",
+                    outcome=entry.action,
+                    rule=entry.rule or entry.hook,
+                    reason=entry.reason,
+                )
 
     def _run_post(
         self, request: Request, answer: Answer, audit: list[AuditEntry]
@@ -81,6 +94,7 @@ class Gateway:
             result = pre.check(request)
             audit.append(AuditEntry("input", pre.name, result.action, result.rule, result.reason))
             if result.action == "block":
+                self._record_audit(audit)
                 return GatewayResponse(fallback.blocked_input(result.reason), True, audit)
             if result.action == "modify" and result.request is not None:
                 request = result.request
@@ -96,5 +110,7 @@ class Gateway:
             answer, blocked = self._run_post(request, answer, audit)
 
         if blocked is not None:
+            self._record_audit(audit)
             return GatewayResponse(fallback.blocked_output(blocked.reason), True, audit)
+        self._record_audit(audit)
         return GatewayResponse(answer, False, audit)
