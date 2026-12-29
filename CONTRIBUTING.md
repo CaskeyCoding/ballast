@@ -6,15 +6,24 @@ do not spend time on a change that does not fit.
 ## Send a pull request
 
 1. Fork the repository and branch from `main`.
-2. Set up a virtual environment and install into it:
+2. Set up a virtual environment and install into it. In PowerShell on Windows:
 
-   ```
+   ```powershell
    python -m venv .venv
-   .venv\Scripts\python -m pip install -e ".[dev]"
+   $env:Path = "$PWD\.venv\Scripts;$env:Path"
+   python -m pip install -e ".[dev]"
    ```
 
-   On macOS or Linux, use `.venv/bin/python`. Every later `python` command in this guide means the
-   Python in that environment.
+   In bash on macOS or Linux, or Git Bash on Windows:
+
+   ```bash
+   python -m venv .venv
+   source .venv/bin/activate 2>/dev/null || source .venv/Scripts/activate
+   python -m pip install -e ".[dev]"
+   ```
+
+   The second line makes `python` mean the new environment in that terminal only. Repeat it in each
+   new terminal before running the commands in this guide.
 
 3. Make one focused change. Add a test for any behavior change, using `FakeLLMClient` or no model at
    all, so it needs no API key.
@@ -25,7 +34,7 @@ You do not need to touch `specs/BACKLOG.md`, the backlog tool or `eval/history.j
 
 ### Contributor checks
 
-These pass on a fresh clone with no key and no private files:
+These pass on a fresh clone with no key and no private files, in PowerShell or bash:
 
 ```
 python scripts/secret_scan.py
@@ -46,58 +55,86 @@ those three steps.
 
 1. The maintainer reads the whole diff before running any of it, then runs the checks in a separate
    clone that holds no credentials. No GitHub Actions run on your pull request.
-2. The maintainer runs the private leak scan and any live model evaluation the change needs. You never
-   need to pay for one.
+2. The maintainer runs the private leak scan, the full tests with the versions in
+   `requirements.lock`, and a live model evaluation if the change needs one (see "When a live
+   evaluation is needed"). You never need to pay for one.
 3. Requested changes go on the pull request. There is no promised response time.
 4. An accepted pull request is squash-merged into `main` on GitHub. You are the author of that
    commit, and co-authors keep their `Co-authored-by` lines. To keep your email address private, turn
    on GitHub's private email setting before you commit.
-5. `main` does not accept force pushes, so later updates go on top of your commit. The rebuild recipe
-   in `PUBLISHING.md` predates external pull requests and is not used on merged contributions.
+5. `main` is the source of truth and does not accept force pushes, so later updates go on top of your
+   commit.
 
 By opening a pull request you agree that your contribution is released under the repository's MIT
 license (see `LICENSE`).
 
+## When a live evaluation is needed
+
+A live evaluation (`make eval`, or `python -m ballast.eval.run_cli`) calls paid models. The maintainer
+runs it:
+
+- before a release, and
+- for any change that can affect answers: prompts, models, retrieval, the corpus, guardrails,
+  thresholds or evaluation code.
+
+For any other change, the maintainer may accept a stale ledger entry by setting
+`BALLAST_EVAL_GATE_ALLOW_STALE=1`. The pull request must then say why the change cannot affect
+answers. If you are not sure, say so, and treat it as a change that can.
+
+The setting only waives the age of the newest `eval/history.jsonl` entry. The metric thresholds in
+`thresholds.yaml` still apply. The gate's own message calls the setting "docs-only"; the rule here is
+the current one.
+
 ## Maintainer workflow
 
-The rest of this guide describes the maintainer's own backlog loop. Work is queued in
-`specs/BACKLOG.md`, picked one item at a time, implemented behind a green gate, and committed to a
-local `master`. The governing design is `specs/DESIGN.md` (stack and non-goals; do not relitigate
-them per item). The decision records are in `adr/index.md`.
+Public `main` is the source of truth. Maintainer changes use the same route as everyone else's: a
+topic branch from `origin/main`, a pull request, then a squash merge. `PUBLISHING.md` covers pushing
+and releases.
 
-## The local loop
+An older local `master` branch, with its own separate history, still holds work that is not on
+`main`. That work moves over in ordinary pull requests, and `master` is retired once all of it has
+moved. This has not happened yet. Until then, do not start new work on `master` and never push or
+merge it.
 
-Each iteration does exactly one backlog item:
+Planned work is in `specs/BACKLOG.md`. The governing design is `specs/DESIGN.md` (stack and
+non-goals; do not relitigate them per item), and the decision records are in `adr/index.md`. For each
+backlog item:
 
-1. **Pick** the next ready item:
+1. **Branch**: `git fetch origin`, then `git switch --no-track -c <topic> origin/main`.
+2. **Pick** the next ready item:
    `python specs/_shared/tooling/backlog.py next` (prints `NONE` when the queue is drained).
-2. **Claim** it: `python specs/_shared/tooling/backlog.py start <ID>` (open -> in-progress).
-3. **Implement** scoped strictly to the item's `accept`, following the existing patterns: protocols
+3. **Claim** it: `python specs/_shared/tooling/backlog.py start <ID>` (open -> in-progress).
+4. **Implement** scoped strictly to the item's `accept`, following the existing patterns: protocols
    in `src/ballast/core/`, hooks in `src/ballast/gateway/`, nodes in
    `src/ballast/rag/`, metrics in `src/ballast/eval/`. All LLM calls go through
    `core.llm.LLMClient`, never the anthropic SDK directly outside `core`. Write tests with
    `FakeLLMClient` so they need no API key.
-4. **Verify**: run `python scripts/local_ci.py` until it prints `local-ci PASSED`. Never commit a red
-   gate.
-5. **Commit** to master: `git commit -am "<type>: <ID> <summary>"`.
-6. **Close** it: `python specs/_shared/tooling/backlog.py close <ID>` (sets status: done).
-
-The loop is driven by the `/loop /llm-backlog` command, which re-invokes one iteration at a time.
+5. **Verify** with the gate below.
+6. **Close** it: `python specs/_shared/tooling/backlog.py close <ID>` (sets status: done), and commit.
+7. **Open a pull request** against `main`.
 
 ## The gate
 
-`python scripts/local_ci.py` is the merge gate. It runs, in order: a secret scan
+`python scripts/local_ci.py` is the maintainer's gate. It runs, in order: a secret scan
 (`scripts/secret_scan.py`), a leak scan (`scripts/leak_scan.py`), a dependency audit
 (`scripts/dep_audit.py`), `ruff check`, `ruff format --check`, `mypy`, `pytest`, and the eval gate
-(`python -m ballast.eval.gate`). The eval gate also fails when the newest `eval/history.jsonl`
-entry is stale relative to HEAD (more than a few commits behind); refresh it with `make eval`, or
-set `BALLAST_EVAL_GATE_ALLOW_STALE=1` for a docs-only change. The line-length limit is 100. Fix
-lint with `python -m ruff format src tests` and `python -m ruff check --fix src tests`. The same
-surface is available through the Makefile; run `make help` to list every target.
+(`python -m ballast.eval.gate`). Run it in an environment built from `requirements.lock`, with the
+private `.leak_scan_terms` file in place.
+
+The eval gate also fails when the newest `eval/history.jsonl` entry is stale: more than 3 commits
+behind HEAD, or recorded at a commit that is not in this history. The entry on `main` today is the
+second kind, so the gate stays red until the next live evaluation is recorded, unless the stale
+setting above applies. Squash merging gives a change a new commit ID, so record an evaluation after
+the merge, in its own pull request.
+
+The line-length limit is 100. Fix lint with `python -m ruff format src tests` and
+`python -m ruff check --fix src tests`. The same surface is available through the Makefile; run
+`make help` to list every target.
 
 ## Definition of done (every backlog item)
 
-1. Code plus unit tests; `python scripts/local_ci.py` prints `local-ci PASSED`.
+1. Code plus unit tests; `python scripts/local_ci.py` prints `local-ci PASSED`, or the pull request
+   names each failing step and its cause.
 2. No em dashes in code, comments, docs, or output (project style rule).
 3. No private finance data anywhere; public methodology corpus only (see `specs/DESIGN.md` non-goals
    and `adr/0005-public-methodology-corpus.md`).
@@ -107,9 +144,9 @@ surface is available through the Makefile; run `make help` to list every target.
 
 ## Guardrails
 
-- One item per loop iteration. Do not chain into the next.
-- This loop may commit locally but must never `git push` and never deploy. Publishing the public
-  snapshot is a separate, deliberate step (`PUBLISHING.md`), guarded by a local pre-push hook.
+- One backlog item per pull request.
+- An automated loop may commit to a topic branch. Pushing, merging and releasing are separate,
+  deliberate steps (`PUBLISHING.md`), and a local pre-push hook guards the push.
 - If an item's `accept` cannot be met without a product decision, do the smallest honest thing (often
   an investigate or propose note), run `python specs/_shared/tooling/backlog.py block <ID> "<why>"`,
   and stop rather than guessing.

@@ -1,56 +1,96 @@
 #!/bin/sh
-# Pre-push guard (see PUBLISHING.md): only a single-commit orphan `public` snapshot, built from
-# a leak-scan-clean tree and committed with the GitHub noreply identity, may leave this repo,
-# and only as `public` -> `main`. Activate once per clone: git config core.hooksPath .githooks
+# Pre-push guard (see PUBLISHING.md). Public `main` is the source of truth, so only a topic branch
+# built on origin/main may leave this repo. Every commit the push would publish must pass the leak
+# scan (its files and its message) and use the GitHub noreply identity.
+# Activate once per clone: git config core.hooksPath .githooks
 set -u
 
+base=refs/remotes/origin/main
 zero=0000000000000000000000000000000000000000
+tmp=
 
-while read -r local_ref local_sha remote_ref remote_sha; do
-    # Rule 1: only public -> main.
-    if [ "$local_ref" != "refs/heads/public" ] || [ "$remote_ref" != "refs/heads/main" ]; then
-        echo "refusing: only public:main may be pushed from this repo (see PUBLISHING.md)" >&2
-        exit 1
-    fi
-    if [ "$local_sha" = "$zero" ]; then
-        echo "refusing: only public:main may be pushed from this repo (see PUBLISHING.md)" >&2
-        exit 1
-    fi
+cleanup() { [ -z "$tmp" ] || rm -rf "$tmp"; }
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 
-    # Rule 2: the public branch is a single orphan snapshot commit.
-    count=$(git rev-list --count "$local_sha")
-    if [ "$count" != "1" ]; then
-        echo "refusing: public must be a single orphan snapshot commit, got $count" >&2
-        exit 1
-    fi
+refuse() {
+    echo "refusing: $1 (see PUBLISHING.md)" >&2
+    exit 1
+}
 
-    # Rule 3: the snapshot's tree must pass the leak scan (which fails closed without its
-    # terms file).
-    tmp=$(mktemp -d)
-    git archive "$local_sha" | tar -x -C "$tmp"
-    # Stage the archived tree FIRST, then drop the (gitignored, untracked) terms file
-    # beside it: the tracked-but-ignored tripwire must never see the terms file as tracked.
-    ( cd "$tmp" && git init -q && git add -A -f >/dev/null 2>&1 ) \
-      && cp .leak_scan_terms "$tmp/.leak_scan_terms" 2>/dev/null || true
-    ( cd "$tmp" && python scripts/leak_scan.py )
-    rc=$?
-    rm -rf "$tmp"
-    if [ "$rc" -ne 0 ]; then
-        echo "refusing: leak scan failed on the public snapshot" >&2
-        exit 1
-    fi
+git rev-parse --verify --quiet "$base^{commit}" >/dev/null ||
+    refuse "origin/main is unknown here; run git fetch origin"
 
-    # Rule 4: no personal email in the public commit metadata.
-    author=$(git log -1 --format=%ae "$local_sha")
-    committer=$(git log -1 --format=%ce "$local_sha")
-    for email in "$author" "$committer"; do
+# The private terms are git-ignored, so a linked worktree uses the main checkout's copy.
+terms=$(pwd)/.leak_scan_terms
+if [ ! -f "$terms" ]; then
+    common=$(git rev-parse --path-format=absolute --git-common-dir) || refuse "cannot find .git"
+    terms=$(dirname "$common")/.leak_scan_terms
+fi
+[ -f "$terms" ] || refuse "leak scan cannot run: .leak_scan_terms is missing"
+
+# Check one commit. Nothing in here may read the hook's stdin, which holds the list of refs.
+check_commit() {
+    commit=$1
+
+    for email in $(git log -1 --format='%ae %ce' "$commit"); do
         case "$email" in
             *@users.noreply.github.com) ;;
-            *)
-                echo "refusing: public snapshot must use the noreply identity" >&2
-                exit 1
-                ;;
+            *) refuse "commit $commit must use the GitHub noreply identity" ;;
         esac
+    done
+
+    tmp=$(mktemp -d) || refuse "cannot create a temporary folder"
+    mkdir "$tmp/tree" &&
+        git archive --format=tar -o "$tmp/tree.tar" "$commit" &&
+        tar -xf "$tmp/tree.tar" -C "$tmp/tree" &&
+        git log -1 --format='%an%n%cn%n%B' "$commit" >"$tmp/tree/COMMIT_MESSAGE.scan" ||
+        refuse "cannot unpack commit $commit"
+
+    # Run the scanner from origin/main, not the pushed copy, which could have been weakened. The
+    # pushed copy is kept under another name so that it is scanned too.
+    mkdir -p "$tmp/tree/scripts"
+    if [ -f "$tmp/tree/scripts/leak_scan.py" ]; then
+        mv "$tmp/tree/scripts/leak_scan.py" "$tmp/tree/scripts/leak_scan.pushed.py"
+    fi
+    git show "$base:scripts/leak_scan.py" >"$tmp/tree/scripts/leak_scan.py" ||
+        refuse "cannot read the leak scanner from origin/main"
+
+    # Git sets GIT_DIR for hooks in a linked worktree. Clear it, or these commands would act on
+    # the real repository. Stage the tree before adding the terms file, so the scanner's
+    # tracked-but-ignored check never sees our copy as tracked.
+    (
+        unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR
+        cd "$tmp/tree" &&
+            git init -q &&
+            git add -A -f >/dev/null 2>&1 &&
+            cp "$terms" .leak_scan_terms &&
+            python -I scripts/leak_scan.py >&2
+    ) </dev/null || refuse "leak scan failed on commit $commit"
+
+    rm -rf "$tmp"
+    tmp=
+}
+
+while read -r _local_ref local_sha remote_ref _remote_sha; do
+    [ "$local_sha" != "$zero" ] || refuse "this hook does not allow deleting $remote_ref"
+
+    case "$remote_ref" in
+        refs/heads/main) refuse "main changes only through a pull request" ;;
+        refs/heads/*) ;;
+        *) refuse "only topic branches may be pushed, not $remote_ref" ;;
+    esac
+
+    git merge-base --is-ancestor "$base" "$local_sha" ||
+        refuse "$remote_ref does not descend from origin/main"
+
+    # A merge can descend from origin/main and still carry an unrelated private history.
+    roots=$(git rev-list --max-parents=0 "$local_sha" "^$base") || refuse "cannot list commits"
+    [ -z "$roots" ] || refuse "$remote_ref merges in a history that is not from origin/main"
+
+    commits=$(git rev-list "$local_sha" "^$base") || refuse "cannot list commits"
+    for commit in $commits; do
+        check_commit "$commit"
     done
 done
 
