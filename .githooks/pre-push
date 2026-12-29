@@ -9,6 +9,10 @@ base=refs/remotes/origin/main
 zero=0000000000000000000000000000000000000000
 tmp=
 
+# On Windows a program can start a git.exe from its current folder instead of the real one. This
+# turns that off, and the scan below also never makes the unpacked commit its current folder.
+export NoDefaultCurrentDirectoryInExePath=1
+
 cleanup() { [ -z "$tmp" ] || rm -rf "$tmp"; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -61,11 +65,11 @@ check_commit() {
     # tracked-but-ignored check never sees our copy as tracked.
     (
         unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR
-        cd "$tmp/tree" &&
-            git init -q &&
-            git add -A -f >/dev/null 2>&1 &&
-            cp "$terms" .leak_scan_terms &&
-            python -I scripts/leak_scan.py >&2
+        cd "$tmp" &&
+            git -C tree init -q &&
+            git -C tree add -A -f >/dev/null 2>&1 &&
+            cp "$terms" tree/.leak_scan_terms &&
+            python -I tree/scripts/leak_scan.py >&2
     ) </dev/null || refuse "leak scan failed on commit $commit"
 
     rm -rf "$tmp"

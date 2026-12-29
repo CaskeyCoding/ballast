@@ -62,6 +62,8 @@ def seed_dir(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, dict[str, 
     """Build the starting repositories once; each test works on its own copy."""
     root = tmp_path_factory.mktemp("seed")
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    # Some shells set this Windows safeguard already. Drop it, so the hook has to protect itself.
+    env = {k: v for k, v in env.items() if k.lower() != "nodefaultcurrentdirectoryinexepath"}
     env |= {
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_CONFIG_NOSYSTEM": "1",
@@ -191,6 +193,19 @@ def test_refuses_a_leak_when_the_branch_weakens_the_scanner(repo: Repo) -> None:
     repo.commit("scripts/leak_scan.py", "raise SystemExit(0)\n")
     repo.commit("one.txt", f"about {_TERM}\n")
     _refused(repo, "topic", "leak scan failed")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows looks in the current folder")
+def test_does_not_run_a_git_program_planted_in_the_commit(repo: Repo) -> None:
+    # Any program that is not git will do: if the scanner ran it, the scan of this clean commit
+    # would fail and the push would be refused.
+    planted = Path(os.environ["SystemRoot"]) / "System32" / "whoami.exe"
+    shutil.copy(planted, repo.path / "git.exe")
+    repo.commit("one.txt")
+    repo.git("add", "-f", "git.exe")
+    repo.git("commit", "-q", "-m", "planted program")
+    result = repo.push("topic")
+    assert result.returncode == 0, result.stderr
 
 
 def test_refuses_the_terms_file_itself(repo: Repo) -> None:

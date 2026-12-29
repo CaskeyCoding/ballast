@@ -183,6 +183,9 @@ python scripts/local_ci.py                                          # the full l
 python -m pytest                                                    # the full test suite, no API key needed
 ```
 
+After a normal install, one test in the full suite fails because your packages are newer than
+`requirements.lock`. `CONTRIBUTING.md` has the command that skips it.
+
 ## Commands
 
 ```bash

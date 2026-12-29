@@ -49,15 +49,18 @@ python -m pytest --deselect tests/test_repro_env.py::test_locked_direct_versions
 Do not expect `python scripts/local_ci.py` to pass on your clone. Its leak scan needs a private
 terms file, its eval gate expects a ledger entry from the maintainer's own history, and the
 deselected test compares your installed packages with `requirements.lock`. The maintainer covers
-those three steps.
+those three steps separately, and never runs `scripts/local_ci.py` on an outside pull request in a
+folder that holds the private terms file.
 
 ### Review and merge
 
 1. The maintainer reads the whole diff before running any of it, then runs the checks in a separate
-   clone that holds no credentials. No GitHub Actions run on your pull request.
+   clone that holds no credentials. This repository has no GitHub Actions workflow, so do not expect
+   automatic checks on your pull request.
 2. The maintainer runs the private leak scan, the full tests with the versions in
    `requirements.lock`, and a live model evaluation if the change needs one (see "When a live
-   evaluation is needed"). You never need to pay for one.
+   evaluation is needed"). You never need to pay for one. `PUBLISHING.md` has the safe steps for each,
+   under "Review an outside pull request".
 3. Requested changes go on the pull request. There is no promised response time.
 4. An accepted pull request is squash-merged into `main` on GitHub. You are the author of that
    commit, and co-authors keep their `Co-authored-by` lines. To keep your email address private, turn
@@ -80,6 +83,9 @@ runs it:
 For any other change, the maintainer may accept a stale ledger entry by setting
 `BALLAST_EVAL_GATE_ALLOW_STALE=1`. The pull request must then say why the change cannot affect
 answers. If you are not sure, say so, and treat it as a change that can.
+
+An evaluation of an outside pull request runs that code with an API key. Follow step 4 of "Review an
+outside pull request" in `PUBLISHING.md`, and never use your normal key or AWS login.
 
 The setting only waives the age of the newest `eval/history.jsonl` entry. The metric thresholds in
 `thresholds.yaml` still apply. The gate's own message calls the setting "docs-only"; the rule here is
@@ -119,7 +125,8 @@ backlog item:
 (`scripts/secret_scan.py`), a leak scan (`scripts/leak_scan.py`), a dependency audit
 (`scripts/dep_audit.py`), `ruff check`, `ruff format --check`, `mypy`, `pytest`, and the eval gate
 (`python -m ballast.eval.gate`). Run it in an environment built from `requirements.lock`, with the
-private `.leak_scan_terms` file in place.
+private `.leak_scan_terms` file in place. Use it only on your own changes, never on an outside pull
+request.
 
 The eval gate also fails when the newest `eval/history.jsonl` entry is stale: more than 3 commits
 behind HEAD, or recorded at a commit that is not in this history. The entry on `main` today is the

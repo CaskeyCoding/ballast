@@ -26,6 +26,9 @@ Use your own GitHub noreply address if you are not the owner. The clone also nee
 `.leak_scan_terms` file in its root. That file is git-ignored; never commit it. A linked worktree uses
 the main checkout's copy.
 
+Never check out an outside contributor's branch in this clone. Git would run any hooks the branch
+carries, and they could read the terms file. Use the separate clones described below.
+
 ## Push a change
 
 1. Start from the current public branch: `git fetch origin`, then
@@ -36,40 +39,84 @@ the main checkout's copy.
 4. Open a pull request against `main`. Name any gate step that fails and its cause. If you used the
    stale-ledger setting, say why the change cannot affect answers.
 5. After review, squash-merge on GitHub. The pull request's author stays the author of the commit.
+   For your own pull request, GitHub may fill in a different address from the one on your commits:
+   choose your noreply address as the author email in the merge box, or turn on GitHub's "Keep my
+   email addresses private" setting first.
+6. Check the result: `git fetch origin`, then `git log -1 --format="%an <%ae>" origin/main`.
 
-If `main` moves while you work, rebase the topic branch onto `origin/main` and push it again.
+If `main` moves while you work, rebase the topic branch onto `origin/main`. If you had already pushed
+it, use `git push --force-with-lease origin <topic>`.
 
 ### What the pre-push hook checks
 
-`.githooks/pre-push` allows a push only when all of these hold:
+`.githooks/pre-push` refuses a push when it finds any of these:
 
-- The target is a branch other than `main`. Tags and deletions are refused.
-- The branch descends from `origin/main` and brings in no unrelated history.
-- Every new commit uses a GitHub noreply address for both author and committer.
-- Every new commit passes the leak scan, including its message. A leak that a later commit removed
-  still counts, because the push would publish both commits.
+- The target is `main`, a tag or a deletion.
+- The branch does not descend from `origin/main`, or it brings in unrelated history.
+- A new commit has an author or committer address that is not a GitHub noreply address.
+- A new commit fails the leak scan, which covers its text files, message and author names. A leak
+  that a later commit removed still counts, because the push would publish both commits.
 
-The hook runs the leak scanner from `origin/main`, so a branch cannot weaken its own check. Two limits
-matter: Git runs the hook from the branch you have checked out, so push only from a branch that
-contains it, and `git fetch` first so that `origin/main` is current.
+The hook runs the leak scanner from `origin/main`, so a branch cannot weaken its own check. Run
+`git fetch` first so that `origin/main` is current.
+
+The hook catches mistakes. It does not prove a branch is clean, so still read what you push. Known
+gaps:
+
+- Git runs the hook from the branch you have checked out. If that branch has no `.githooks/`, nothing
+  is checked.
+- The scan does not look at file names, branch names, binary files, text that is not UTF-8 (such as
+  UTF-16), or files marked `export-ignore` in `.gitattributes`.
+- A file whose name has non-ASCII characters stops the push on Windows, and may be skipped without a
+  warning on Linux.
 
 ## Review an outside pull request
 
 There is no CI, so checking a pull request means running someone else's code on your machine.
 
 1. Read the whole diff first, especially `scripts/`, `tests/`, `pyproject.toml`, `.githooks/` and
-   `.github/workflows/`.
+   `.github/workflows/`. Do not run a pull request that adds a program or other binary file you cannot
+   read. A workflow file added by a pull request may run on GitHub, for a returning contributor
+   without your approval.
 2. Run the checks in a separate clone with no credentials and no `.leak_scan_terms`. A clone is not a
    sandbox: for code from someone you do not know, use a container, a virtual machine or a separate
    user account.
-3. Run the private leak scan in a second clone where you never run the pull request's code:
-   1. Check out the pull request.
-   2. Run `git checkout origin/main -- scripts/leak_scan.py`, so the trusted scanner reads the terms.
-   3. Copy in `.leak_scan_terms` and run `python -I scripts/leak_scan.py`.
-   4. Delete the clone.
+3. Run the private leak scan on a second clone where you never run the pull request's code. Start in a
+   new empty folder and stay in it: do not `cd` into the clone. On Windows, a scanner started inside
+   the clone can run a `git.exe` that the pull request planted there.
 
-   The script scans the folder it sits in. Run from a `main` checkout, it would scan `main`, not the
-   pull request. If the pull request changes `scripts/leak_scan.py`, read that file by hand.
+   In PowerShell, first run:
+
+   ```powershell
+   $env:NoDefaultCurrentDirectoryInExePath = "1"
+   ```
+
+   In bash, including Git Bash, first run:
+
+   ```bash
+   export NoDefaultCurrentDirectoryInExePath=1
+   ```
+
+   Then, in either shell:
+
+   ```
+   git clone https://github.com/CaskeyCoding/ballast pr-scan
+   git -C pr-scan fetch origin pull/<number>/head
+   git -C pr-scan checkout --detach FETCH_HEAD
+   git -C pr-scan checkout origin/main -- scripts/leak_scan.py
+   cp <your clone>/.leak_scan_terms pr-scan/
+   python -I pr-scan/scripts/leak_scan.py
+   ```
+
+   Delete `pr-scan` afterwards. The fourth line restores the trusted scanner from `main`. If the pull
+   request changes `scripts/leak_scan.py`, read that file by hand.
+4. If the change needs a live evaluation, run it last, after you have read the diff and every other
+   check passes. It runs the pull request's code with an API key, so:
+   - Use the isolated environment from step 2, with no AWS login and no `.leak_scan_terms`.
+   - Pass only a separate, low-limit Anthropic key, through `ANTHROPIC_API_KEY`. Revoke it afterwards.
+
+Never run `scripts/local_ci.py` on an outside pull request in a folder that holds `.leak_scan_terms`.
+It runs the pull request's code next to the private terms.
 
 ## What must stay out
 
