@@ -22,6 +22,21 @@ PRICE_TABLE: dict[str, tuple[float, float]] = {
 # silently looks free (Operational Lesson 1: never collapse a missing value to zero).
 _FALLBACK_PRICE = (3.0, 15.0)
 
+CONTEXT_LIMITS: dict[str, int] = {
+    "claude-opus-5-5": 1_000_000,
+    "claude-sonnet-5-5": 1_000_000,
+    "claude-haiku-5-5": 1_000_000,
+    "claude-opus-4-8": 1_000_000,
+    "claude-sonnet-4-6": 1_000_000,
+    "claude-haiku-4-5-20251001": 200_000,
+    "fake-model": 8_000,
+}
+
+
+def context_limit_for(model: str) -> int:
+    # Conservative for unknown models: never assume the large window.
+    return CONTEXT_LIMITS.get(model, 200_000)
+
 
 def price_for(model: str) -> tuple[float, float]:
     return PRICE_TABLE.get(model, _FALLBACK_PRICE)

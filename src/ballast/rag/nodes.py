@@ -12,7 +12,7 @@ from typing import Protocol, runtime_checkable
 
 from pydantic import BaseModel
 
-from ballast.core.config import ModelRegistry
+from ballast.core.config import ModelRegistry, Settings
 from ballast.core.llm import LLMClient
 from ballast.core.retrieve import RetrieverLike
 from ballast.core.store import Retrieved
@@ -21,6 +21,8 @@ from ballast.core.submodular import SubmodularRetriever
 from ballast.core.trace import Trace
 from ballast.rag.prompts import GENERATION_PROMPTS
 from ballast.rag.state import Citation, RAGState, Turn
+from ballast.rag.truncate import format_context as format_context
+from ballast.rag.truncate import truncate_context
 
 INSUFFICIENT = "I do not have enough information to answer that from the available material."
 
@@ -43,14 +45,6 @@ class Critique(BaseModel):
 
 
 GENERATE_SYSTEM = GENERATION_PROMPTS["default"]
-
-
-def format_context(documents: list[Retrieved]) -> str:
-    blocks = []
-    for i, r in enumerate(documents, start=1):
-        c = r.chunk
-        blocks.append(f"[{i}] ({c.title} - {c.heading_path})\n{c.text}")
-    return "\n\n".join(blocks) if blocks else "(no sources retrieved)"
 
 
 def citations_from(documents: list[Retrieved]) -> list[Citation]:
@@ -99,8 +93,20 @@ def generate_node(
     registry: ModelRegistry,
     trace: Trace,
     system_prompt: str = GENERATE_SYSTEM,
+    settings: Settings | None = None,
 ) -> RAGState:
     documents = state.get("documents", [])
+    truncated = truncate_context(
+        documents, budget_tokens=(settings or Settings()).context_budget_tokens
+    )
+    if truncated.dropped:
+        trace.record_node(
+            "truncate",
+            f"kept {len(truncated.kept)} of {len(documents)} chunks, "
+            f"{truncated.estimated_tokens_before} -> "
+            f"{truncated.estimated_tokens_after} est tokens",
+        )
+    documents = truncated.kept
     context = format_context(documents)
     correction = state.get("correction", "")
     extra = f"\n\nIMPORTANT: {correction}" if correction else ""
@@ -116,9 +122,13 @@ def generate_node(
     try:
         resp = client.complete(messages, model=registry.resolve("generation"), system=system_prompt)
     except Exception as exc:  # noqa: BLE001 - degrade to fallback rather than crash the graph
-        return _node_failure(trace, "generate", exc)
+        return {**_node_failure(trace, "generate", exc), "documents": documents}
     trace.record_node("generate", f"{resp.output_tokens} out tokens")
-    return {"answer": resp.text.strip(), "citations": citations_from(documents)}
+    return {
+        "answer": resp.text.strip(),
+        "citations": citations_from(documents),
+        "documents": documents,
+    }
 
 
 def grade_documents_node(

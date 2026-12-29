@@ -240,8 +240,9 @@ cited answer.
 Strategy and guardrail options are config-driven (`core.config.Settings`, via env or `.env`), so the
 eval matrix can vary them without code edits: `retrieval`
 (`vector | hybrid | submodular | submodular_vector`), `retrieval_budget_tokens`, `retrieval_pool`,
-`rerank`, `query_transform` (none | multi_query | hyde), `vector_store` (memory | chroma),
-`embedder`, `max_retries`, and the gateway hook stack itself (`pre_hooks` / `post_hooks`, composed
+`context_budget_tokens` (estimated tokens of sources sent to generation; the lowest-scoring sources
+are dropped above it), `rerank`, `query_transform` (none | multi_query | hyde), `vector_store`
+(memory | chroma), `embedder`, `max_retries`, and the gateway hook stack itself (`pre_hooks` / `post_hooks`, composed
 by name via `gateway.compose`). The default pre-hook stack includes both LLM-backed input
 classifiers (`injection-llm`, `advice`); the LLM-backed output guards (`toxicity`, `topicality`) are
 opt-in per deployment via `post_hooks`.

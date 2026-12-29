@@ -1248,7 +1248,7 @@ sequenced so the loop keeps producing reviewable PRs long after the demo works.
 - tests: a synthetic call at 90% token budget degrades gracefully; a clean call under budget proceeds normally
 - files: core/llm.py, core/cost.py
 - deps: CORE-6
-- status: open
+- status: done
 - pr: -
 
 ### RAG-16
@@ -1261,7 +1261,7 @@ sequenced so the loop keeps producing reviewable PRs long after the demo works.
 - tests: a retrieval with 50+ low-scoring chunks is truncated before generate; a clean retrieval is untouched
 - files: rag/nodes.py, rag/truncate.py
 - deps: RAG-2, CORP-8
-- status: open
+- status: done
 - pr: -
 
 ### EVAL-21

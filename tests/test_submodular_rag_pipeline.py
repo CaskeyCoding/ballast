@@ -440,3 +440,44 @@ def test_submodular_composes_with_multi_query_hyde_and_rerank() -> None:
         chunks=pairs,
     )
     assert isinstance(hyde, HyDERetriever)
+
+
+def test_context_truncation_keeps_submodular_order_and_the_full_retrieval_prefix() -> None:
+    """Truncation narrows what the model sees; prefix_chunk_ids still records what was retrieved."""
+    store, embedder, pairs = _corpus_index()
+    trace = Trace("submodular-truncated")
+    client = FakeLLMClient(
+        [
+            '{"relevant_indices": [0, 1, 2, 3, 4, 5, 6, 7]}',
+            "Answer [1].",
+            '{"grounded": true, "relevant": true, "reason": "ok"}',
+        ]
+    )
+    graph = build_pipeline(
+        Settings(
+            retrieval="submodular",
+            embedder="hashing",
+            retrieval_budget_tokens=550,
+            retrieval_pool=24,
+            context_budget_tokens=300,
+        ),
+        client,
+        ModelRegistry(),
+        trace,
+        store=store,
+        embedder=embedder,
+        chunks=pairs,
+    )
+
+    result = graph.invoke(
+        {"question": "emergency fund cash reserve; FDIC deposit insurance coverage", "retries": 0}
+    )
+
+    kept = [d.chunk.chunk_id for d in result["documents"]]
+    retrieved = result["prefix_chunk_ids"]
+    assert [n.name for n in trace.nodes].count("truncate") == 1
+    assert 0 < len(kept) < len(retrieved)
+    assert kept == [cid for cid in retrieved if cid in set(kept)]
+    assert [c["chunk_id"] for c in result["citations"]] == kept
+    prompt = str(client.calls[1]["messages"][0]["content"])
+    assert _extract_sources_section(prompt) == format_context(result["documents"])

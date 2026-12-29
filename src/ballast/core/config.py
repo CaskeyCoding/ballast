@@ -108,6 +108,7 @@ class Settings(BaseSettings):
     rerank: bool = False  # if true, rerank the retrieved pool down to k with an LLM judge
     query_transform: str = "none"  # "none" | "multi_query" | "hyde"
     max_retries: int = 2  # self-heal loop cap in the RAG graph
+    context_budget_tokens: int = 6_000  # estimated formatted source tokens before generation
     generation_prompt: str = "default"  # named generation prompt version (EVAL-17 A/B)
     eval_cache: bool = (
         False  # cache LLM responses across eval runs for repeatable metrics (EVAL-20)

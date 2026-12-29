@@ -17,8 +17,9 @@ from collections.abc import Callable, Generator, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from ballast.core.cost import CostMeter
+from ballast.core.cost import CostMeter, context_limit_for
 from ballast.core.llm import (
+    ContextOverflow,
     LLMClient,
     LLMError,
     LLMResponse,
@@ -27,6 +28,9 @@ from ballast.core.llm import (
     partial_of,
 )
 from ballast.core.redact import redact
+from ballast.core.tokens import estimate_prompt_tokens
+
+CONTEXT_GUARD_FRACTION = 0.9
 
 
 @dataclass
@@ -120,11 +124,27 @@ class MeteredClient:
         trace: Trace,
         *,
         clock: Callable[[], float] = time.perf_counter,
+        context_guard_fraction: float = CONTEXT_GUARD_FRACTION,
     ) -> None:
         self._base = base
         self._meter = meter
         self._trace = trace
         self._clock = clock
+        self._context_guard_fraction = context_guard_fraction
+
+    def _check_context(
+        self, messages: Sequence[Message], system: str | None, model: str, max_tokens: int
+    ) -> None:
+        estimated = estimate_prompt_tokens(messages, system) + max_tokens
+        limit = context_limit_for(model)
+        fraction = self._context_guard_fraction
+        if estimated > limit * fraction:
+            self._trace.record_decision(
+                "context_guard",
+                "degraded",
+                f"estimated {estimated} tokens exceeds {fraction:.0%} of {limit} for {model}",
+            )
+            raise ContextOverflow(estimated, limit, model)
 
     def complete(
         self,
@@ -136,6 +156,7 @@ class MeteredClient:
         temperature: float = 0.0,
     ) -> LLMResponse:
         self._meter.check()  # raises BudgetExceeded before overspending
+        self._check_context(messages, system, model, max_tokens)
         start = self._clock()
         resp = self._base.complete(
             messages,
@@ -174,6 +195,7 @@ class MeteredClient:
         Latency includes any time the caller spends between chunks.
         """
         self._meter.check()
+        self._check_context(messages, system, model, max_tokens)
         if not isinstance(self._base, StreamingClient):
             raise LLMError("base client does not support streaming")
         start = self._clock()
