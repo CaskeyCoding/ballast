@@ -10,9 +10,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-# (input_usd_per_mtok, output_usd_per_mtok). Approximate list prices; adjust as they change.
+# (input_usd_per_mtok, output_usd_per_mtok). 5.5 rows: first-party list prices as of 2026-10.
 PRICE_TABLE: dict[str, tuple[float, float]] = {
-    "claude-opus-4-8": (15.0, 75.0),
+    "claude-opus-5-5": (4.0, 20.0),
+    "claude-sonnet-5-5": (2.0, 10.0),
+    "claude-haiku-5-5": (0.10, 0.50),
+    "claude-opus-4-8": (5.0, 25.0),
     "claude-sonnet-4-6": (3.0, 15.0),
     "claude-haiku-4-5-20251001": (1.0, 5.0),
     "fake-model": (0.0, 0.0),

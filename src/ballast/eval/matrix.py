@@ -28,9 +28,9 @@ from ballast.gateway.types import Answer
 from ballast.rag.pipeline import build_pipeline
 
 MODEL_ALIASES = {
-    "haiku": "claude-haiku-4-5-20251001",
-    "sonnet": "claude-sonnet-4-6",
-    "opus": "claude-opus-4-8",
+    "haiku": "claude-haiku-5-5",
+    "sonnet": "claude-sonnet-5-5",
+    "opus": "claude-opus-5-5",
 }
 
 _DIFF_KEYS = ("hallucination_rate", "faithfulness_mean", "p95_latency_s", "mean_cost_usd")

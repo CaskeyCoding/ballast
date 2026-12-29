@@ -52,11 +52,11 @@ def fetch_secret(secret_id: str, region: str | None = None) -> str:
 # Logical role -> concrete Claude model id. Downstream code asks for a role ("critic"),
 # never a literal model id, so the eval "swap a model" matrix can rebind roles centrally.
 DEFAULT_MODELS: dict[str, str] = {
-    "generation": "claude-sonnet-4-6",
-    "critic": "claude-haiku-4-5-20251001",
-    "grader": "claude-haiku-4-5-20251001",
-    "judge": "claude-haiku-4-5-20251001",
-    "classifier": "claude-haiku-4-5-20251001",
+    "generation": "claude-sonnet-5-5",
+    "critic": "claude-haiku-5-5",
+    "grader": "claude-haiku-5-5",
+    "judge": "claude-haiku-5-5",
+    "classifier": "claude-haiku-5-5",
 }
 
 DEFAULT_THRESHOLDS: dict[str, float] = {

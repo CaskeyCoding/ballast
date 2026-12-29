@@ -102,8 +102,8 @@ ballast/
 - **LangGraph** for the cyclical RAG graph. Self-healing is a conditional edge plus a retry counter
   in a `TypedDict` state (current API: `StateGraph`, `add_node`, `add_conditional_edges`,
   `add_edge`, `START`/`END`, `Annotated[list, operator.add]` reducers).
-- **Claude API** (anthropic SDK), Claude-first. `claude-haiku-4-5` for high-volume cheap calls
-  (critic, graders, guardrail classifiers); `claude-sonnet-4-6` for generation. Behind a thin
+- **Claude API** (anthropic SDK), Claude-first. `claude-haiku-5-5` for high-volume cheap calls
+  (critic, graders, guardrail classifiers); `claude-sonnet-5-5` for generation. Behind a thin
   `LLMClient` protocol so the eval "swap a model" goal is real and not bolted on.
 - **Chroma** local vector store with sentence-transformers embeddings (zero extra API keys, zero
   infra). Voyage embeddings noted as a future upgrade.
