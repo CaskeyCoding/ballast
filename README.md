@@ -179,6 +179,7 @@ python -m ballast.rag.ask "Why does diversification reduce risk?"   # full gatew
 python -m ballast.rag.ask "Should I buy this stock?" --show-trace   # also print the node-by-node run
 python -m ballast.core.ingest                                       # load corpus/*.md into the store
 python -m ballast.eval.run_cli --limit 5                            # run part of the golden set
+python -m ballast.obs.guardrail_analytics                           # guardrail JSON + HTML report
 python scripts/local_ci.py                                          # the full local gate
 python -m pytest                                                    # the full test suite, no API key needed
 ```

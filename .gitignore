@@ -37,3 +37,7 @@ proposals/
 
 # Coverage artifacts
 .coverage
+
+# OBS-4 guardrail analytics output (regenerable exhaust, like runs/)
+obs/guardrail_report.json
+obs/dashboard_guardrails.html

@@ -66,7 +66,7 @@ def main() -> None:
             result = graph.invoke({"question": q, "correction": correction or "", "retries": 0})
             return Answer(text=result["answer"], citations=result.get("citations", []))
 
-        resp = Gateway(handler, pre_hooks=pre, post_hooks=post).process(question)
+        resp = Gateway(handler, pre_hooks=pre, post_hooks=post, trace=trace).process(question)
         save_trace(trace)
         return ProcessOutput(
             resp.answer.text, resp.answer.citations, trace.total_latency_s, trace.total_cost_usd
