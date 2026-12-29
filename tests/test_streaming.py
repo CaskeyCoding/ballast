@@ -34,6 +34,11 @@ class _StreamCM:
     def __exit__(self, *_: Any) -> bool:
         return False
 
+    def get_final_message(self) -> SimpleNamespace:
+        return SimpleNamespace(
+            content=[], model="m", usage=SimpleNamespace(input_tokens=3, output_tokens=2)
+        )
+
 
 def test_claude_client_streams() -> None:
     sdk = SimpleNamespace(messages=SimpleNamespace(stream=lambda **_: _StreamCM(["Hel", "lo"])))

@@ -12,12 +12,12 @@ and tracing are automatic rather than something each node must remember to do.
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from ballast.core.cost import CostMeter
-from ballast.core.llm import LLMClient, LLMResponse, Message
+from ballast.core.llm import LLMClient, LLMError, LLMResponse, Message, StreamingClient
 from ballast.core.redact import redact
 
 
@@ -117,6 +117,39 @@ class MeteredClient:
         self._meter.check()  # raises BudgetExceeded before overspending
         start = self._clock()
         resp = self._base.complete(
+            messages,
+            model=model,
+            system=system,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
+        latency = self._clock() - start
+        cost = self._meter.add(resp.model, resp.input_tokens, resp.output_tokens)
+        self._trace.record_call(
+            LLMCall(
+                model=resp.model,
+                input_tokens=resp.input_tokens,
+                output_tokens=resp.output_tokens,
+                cost_usd=cost,
+                latency_s=latency,
+            )
+        )
+        return resp
+
+    def stream(
+        self,
+        messages: Sequence[Message],
+        *,
+        model: str,
+        system: str | None = None,
+        max_tokens: int = 1024,
+        temperature: float = 0.0,
+    ) -> Generator[str, None, LLMResponse]:
+        self._meter.check()
+        if not isinstance(self._base, StreamingClient):
+            raise LLMError("base client does not support streaming")
+        start = self._clock()
+        resp = yield from self._base.stream(
             messages,
             model=model,
             system=system,

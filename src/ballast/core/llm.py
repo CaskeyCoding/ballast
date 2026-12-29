@@ -11,7 +11,7 @@ exponential backoff over the transient anthropic error classes so we add no extr
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
@@ -62,7 +62,7 @@ class StreamingClient(Protocol):
         system: str | None = None,
         max_tokens: int = 1024,
         temperature: float = 0.0,
-    ) -> Iterator[str]: ...
+    ) -> Generator[str, None, LLMResponse]: ...
 
 
 # The anthropic exception classes we treat as transient and worth retrying.
@@ -143,7 +143,7 @@ class ClaudeClient:
         system: str | None = None,
         max_tokens: int = 1024,
         temperature: float = 0.0,
-    ) -> Iterator[str]:
+    ) -> Generator[str, None, LLMResponse]:
         kwargs: dict[str, Any] = {
             "model": model,
             "max_tokens": max_tokens,
@@ -155,6 +155,8 @@ class ClaudeClient:
         try:
             with self._client.messages.stream(**kwargs) as stream:
                 yield from stream.text_stream
+                final = stream.get_final_message()
+                return _parse_response(final, model)
         except Exception as exc:  # noqa: BLE001 - normalize to our typed error
             raise LLMError(f"streaming failed for model {model!r}: {exc}") from exc
 

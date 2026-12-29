@@ -9,7 +9,7 @@ Token counts are estimated (len // 4) so cost and perf metrics have something to
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Sequence
 
 from ballast.core.llm import LLMResponse, Message
 
@@ -61,13 +61,19 @@ class FakeLLMClient:
         system: str | None = None,
         max_tokens: int = 1024,
         temperature: float = 0.0,
-    ) -> Iterator[str]:
-        """Yield the next response in word-sized chunks, mimicking token streaming."""
-        self.calls.append({"messages": list(messages), "model": model, "system": system})
-        text = self._next_text(messages)
-        words = text.split(" ")
-        for i, word in enumerate(words):
-            yield word if i == len(words) - 1 else word + " "
+    ) -> Generator[str, None, LLMResponse]:
+        """Yield the next response in two chunks and return its token usage."""
+        resp = self.complete(
+            messages,
+            model=model,
+            system=system,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
+        midpoint = len(resp.text) // 2
+        yield resp.text[:midpoint]
+        yield resp.text[midpoint:]
+        return resp
 
     def _next_text(self, messages: Sequence[Message]) -> str:
         if self._scripted:
