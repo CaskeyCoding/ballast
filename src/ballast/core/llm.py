@@ -10,6 +10,7 @@ exponential backoff over the transient anthropic error classes so we add no extr
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass, field
@@ -76,6 +77,14 @@ def _is_transient(exc: BaseException) -> bool:
     return bool(names & _TRANSIENT_ERROR_NAMES)
 
 
+# Claude 5 models and Opus 4.7 and 4.8 reject a non-default temperature with a 400.
+_NO_TEMPERATURE = re.compile(r"^claude-((opus|sonnet|haiku|fable|mythos)-5|opus-4-[78])(-|$)")
+
+
+def _accepts_temperature(model: str) -> bool:
+    return _NO_TEMPERATURE.match(model) is None
+
+
 class ClaudeClient:
     """`LLMClient` backed by the Anthropic Messages API.
 
@@ -116,9 +125,10 @@ class ClaudeClient:
         kwargs: dict[str, Any] = {
             "model": model,
             "max_tokens": max_tokens,
-            "temperature": temperature,
             "messages": list(messages),
         }
+        if _accepts_temperature(model):
+            kwargs["temperature"] = temperature
         if system is not None:
             kwargs["system"] = system
 
@@ -147,9 +157,10 @@ class ClaudeClient:
         kwargs: dict[str, Any] = {
             "model": model,
             "max_tokens": max_tokens,
-            "temperature": temperature,
             "messages": list(messages),
         }
+        if _accepts_temperature(model):
+            kwargs["temperature"] = temperature
         if system is not None:
             kwargs["system"] = system
         try:

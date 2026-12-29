@@ -45,10 +45,18 @@ def test_secrets_failure_raises_actionable_error() -> None:
         settings.resolve_api_key(fetch=_boom)
 
 
-def test_registry_resolves_known_roles() -> None:
-    registry = ModelRegistry()
-    assert registry.resolve("generation") == DEFAULT_MODELS["generation"]
-    assert registry.resolve("critic") == DEFAULT_MODELS["critic"]
+@pytest.mark.parametrize(
+    ("role", "model"),
+    [
+        ("generation", "claude-sonnet-5-5"),
+        ("critic", "claude-haiku-5-5"),
+        ("grader", "claude-haiku-5-5"),
+        ("judge", "claude-haiku-5-5"),
+        ("classifier", "claude-haiku-5-5"),
+    ],
+)
+def test_registry_resolves_known_roles(role: str, model: str) -> None:
+    assert ModelRegistry().resolve(role) == model
 
 
 def test_registry_unknown_role_raises() -> None:
