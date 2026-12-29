@@ -43,14 +43,17 @@ python scripts/dep_audit.py
 python -m ruff check src tests
 python -m ruff format --check src tests
 python -m mypy
-python -m pytest --deselect tests/test_repro_env.py::test_locked_direct_versions_match_installed
+python -m pytest
 ```
 
+A normal test run checks the lockfile without requiring your installed versions to match.
+To compare installed versions too, set `BALLAST_STRICT_LOCK=1` before running pytest.
+`scripts/local_ci.py` enables this check for its pytest step.
+
 Do not expect `python scripts/local_ci.py` to pass on your clone. Its leak scan needs a private
-terms file, its eval gate expects a ledger entry from the maintainer's own history, and the
-deselected test compares your installed packages with `requirements.lock`. The maintainer covers
-those three steps separately, and never runs `scripts/local_ci.py` on an outside pull request in a
-folder that holds the private terms file.
+terms file and its eval gate expects a ledger entry from the maintainer's own history. The
+maintainer runs these checks separately and never runs outside code in a folder that holds the
+private terms file.
 
 ### Review and merge
 

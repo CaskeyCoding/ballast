@@ -13,6 +13,7 @@ fails when the newest eval/history.jsonl entry is stale relative to HEAD; refres
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -36,7 +37,8 @@ def main() -> int:
     failures: list[str] = []
     for label, argv in STEPS:
         print(f"\n=== {label} ===", flush=True)
-        result = subprocess.run(argv, cwd=ROOT)
+        env = {**os.environ, "BALLAST_STRICT_LOCK": "1"} if label == "pytest" else None
+        result = subprocess.run(argv, cwd=ROOT, env=env)
         if result.returncode != 0:
             failures.append(label)
     print()
