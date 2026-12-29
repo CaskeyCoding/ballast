@@ -35,6 +35,19 @@ class LLMError(RuntimeError):
     """Raised when a completion fails terminally (after exhausting retries)."""
 
 
+class ContextOverflow(LLMError):
+    """Raised before a call whose estimated tokens exceed the context guard threshold."""
+
+    def __init__(self, estimated_tokens: int, limit: int, model: str) -> None:
+        self.estimated_tokens = estimated_tokens
+        self.limit = limit
+        self.model = model
+        super().__init__(
+            f"context guard blocked estimated {estimated_tokens} tokens for {model} "
+            f"(context limit {limit})"
+        )
+
+
 @runtime_checkable
 class LLMClient(Protocol):
     """The one interface the rest of the platform depends on."""

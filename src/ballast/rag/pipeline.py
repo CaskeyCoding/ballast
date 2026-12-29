@@ -70,4 +70,5 @@ def build_pipeline(
         max_retries=settings.max_retries,
         checkpointer=checkpointer,
         system_prompt=get_prompt(settings.generation_prompt),
+        settings=settings,
     )
