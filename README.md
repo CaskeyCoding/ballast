@@ -62,12 +62,13 @@ embeddings; it is not a live model evaluation or a hosted Ballast service.
 git clone https://github.com/CaskeyCoding/ballast
 cd ballast
 python -m venv .venv
-# Windows (on macOS or Linux: source .venv/bin/activate)
-.venv\Scripts\activate
-python -m pip install -e ".[dev]"
-python -m pytest tests/test_demo.py
-python examples/guard_your_function.py
+.venv\Scripts\python -m pip install -e ".[dev]"
+.venv\Scripts\python -m pytest tests/test_demo.py
+.venv\Scripts\python examples/guard_your_function.py
 ```
+
+These are the Windows commands. On macOS or Linux, use `.venv/bin/python` instead. Every later
+`python` command in this README means the Python in that environment.
 
 Expected result: two passing tests covering a policy block before any model
 call, a scripted self-healing retry, and a cited answer. The answers are test

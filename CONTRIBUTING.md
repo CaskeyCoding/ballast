@@ -6,12 +6,15 @@ do not spend time on a change that does not fit.
 ## Send a pull request
 
 1. Fork the repository and branch from `main`.
-2. Set up a virtual environment, activate it, and install:
+2. Set up a virtual environment and install into it:
 
    ```
    python -m venv .venv
-   python -m pip install -e ".[dev]"
+   .venv\Scripts\python -m pip install -e ".[dev]"
    ```
+
+   On macOS or Linux, use `.venv/bin/python`. Every later `python` command in this guide means the
+   Python in that environment.
 
 3. Make one focused change. Add a test for any behavior change, using `FakeLLMClient` or no model at
    all, so it needs no API key.
@@ -22,7 +25,7 @@ You do not need to touch `specs/BACKLOG.md`, the backlog tool or `eval/history.j
 
 ### Contributor checks
 
-These run on a fresh clone with no key and no private files:
+These pass on a fresh clone with no key and no private files:
 
 ```
 python scripts/secret_scan.py
