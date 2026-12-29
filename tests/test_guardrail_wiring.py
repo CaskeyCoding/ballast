@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from ballast.core import providers
 from ballast.core.testing import FakeLLMClient
 from ballast.core.trace import Trace
 from ballast.eval import matrix, run_cli
@@ -27,8 +28,7 @@ def _offline(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("VECTOR_STORE", "memory")
     monkeypatch.setenv("EVAL_CACHE", "false")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "not-a-real-key")
-    for module in (ask, run_cli, matrix):
-        monkeypatch.setattr(module, "ClaudeClient", lambda _key: FakeLLMClient([]))
+    monkeypatch.setattr(providers, "ClaudeClient", lambda _key: FakeLLMClient([]))
 
 
 def _assert_block_recorded(trace: Trace) -> None:

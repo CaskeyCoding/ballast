@@ -1,8 +1,8 @@
 """`make ask` / `python -m ballast.rag.ask "question"`: the full stack, gateway + RAG.
 
-Wires the real runtime: the key from Secrets Manager, a ClaudeClient wrapped in the MeteredClient
-(so cost is metered and budget-guarded), an in-process index over the corpus, the self-healing RAG
-graph, and the guardrails gateway around it. Prints the guardrail audit, the cited answer, and cost.
+Wires the selected provider through MeteredClient with credentials from Secrets Manager,
+an in-process corpus index, the self-healing RAG graph, and the guardrails gateway.
+Prints the guardrail audit, the cited answer, and cost.
 `--show-trace` dumps the RAG run trace.
 """
 
@@ -12,11 +12,12 @@ import argparse
 import json
 import uuid
 
-from ballast.core.config import ModelRegistry, Settings
+from ballast.core.config import Settings
 from ballast.core.cost import BudgetExceeded, CostMeter
 from ballast.core.embed import get_embedder
 from ballast.core.ingest import CORPUS_DIR, build_index, chunk_corpus
-from ballast.core.llm import ClaudeClient, LLMClient, LLMError
+from ballast.core.llm import LLMClient, LLMError
+from ballast.core.providers import create_client, create_registry
 from ballast.core.store import get_store
 from ballast.core.trace import MeteredClient, Trace
 from ballast.gateway.compose import HookContext, compose_post, compose_pre
@@ -34,13 +35,13 @@ def build_gateway(
     settings: Settings | None = None,
 ) -> Gateway:
     settings = settings or Settings()
-    base = base_client if base_client is not None else ClaudeClient(settings.resolve_api_key())
+    registry = create_registry(settings)
+    base = base_client if base_client is not None else create_client(settings)
     client = MeteredClient(base, CostMeter(settings.run_budget_usd), trace)
     embedder = get_embedder(settings.embedder, model_name=settings.embed_model)
     store = get_store(settings.vector_store, chroma_dir=settings.chroma_dir)
     build_index(CORPUS_DIR, embedder, store=store)
     pairs = [(c.chunk_id, c.text) for c in chunk_corpus(CORPUS_DIR)]
-    registry = ModelRegistry()
     graph = build_pipeline(
         settings, client, registry, trace, store=store, embedder=embedder, chunks=pairs
     )
