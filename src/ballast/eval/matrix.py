@@ -11,13 +11,13 @@ from __future__ import annotations
 
 import argparse
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
-from ballast.core.config import ModelRegistry, Settings
+from ballast.core.config import OPENAI_MODEL, OPENAI_MODELS, Settings
 from ballast.core.cost import CostMeter
 from ballast.core.embed import get_embedder
 from ballast.core.ingest import CORPUS_DIR, build_index, chunk_corpus
-from ballast.core.llm import ClaudeClient
+from ballast.core.providers import create_client, create_registry
 from ballast.core.store import get_store
 from ballast.core.trace import MeteredClient, Trace
 from ballast.eval.metrics.faithfulness import faithfulness_score
@@ -61,8 +61,10 @@ def parse_models(spec: str) -> list[str]:
     return [s.strip() for s in spec.split(",") if s.strip()]
 
 
-def run_matrix(names: Sequence[str], run_one: RunOne) -> dict[str, dict[str, float]]:
-    return {name: run_one(MODEL_ALIASES.get(name, name)) for name in names}
+def run_matrix(
+    names: Sequence[str], run_one: RunOne, *, aliases: Mapping[str, str] = MODEL_ALIASES
+) -> dict[str, dict[str, float]]:
+    return {name: run_one(aliases.get(name, name)) for name in names}
 
 
 def diff_table(results: dict[str, dict[str, float]], keys: Sequence[str] = _DIFF_KEYS) -> str:
@@ -82,18 +84,34 @@ def main() -> None:
     args = parser.parse_args()
 
     settings = Settings()
+    aliases = {"mini": OPENAI_MODEL} if settings.llm_provider == "openai" else MODEL_ALIASES
+    names = parse_models(args.matrix)
+    if not names:
+        parser.error("select at least one matrix model")
+    for name in names:
+        model = aliases.get(name, name)
+        compatible = (
+            model in OPENAI_MODELS
+            if settings.llm_provider == "openai"
+            else model.startswith("claude-")
+        )
+        if not compatible:
+            parser.error(
+                f"matrix model {name!r} is incompatible with LLM_PROVIDER={settings.llm_provider}"
+            )
+    base_registry = create_registry(settings)
     embedder = get_embedder(settings.embedder, model_name=settings.embed_model)
     store = get_store(settings.vector_store, chroma_dir=settings.chroma_dir)
     build_index(CORPUS_DIR, embedder, store=store)
     pairs = [(c.chunk_id, c.text) for c in chunk_corpus(CORPUS_DIR)]
-    base = ClaudeClient(settings.resolve_api_key())
+    base = create_client(settings)
     judge = MeteredClient(base, CostMeter(settings.run_budget_usd * 100), Trace("judge"))
     records = load_golden()
     if args.limit:
         records = records[: args.limit]
 
     def run_one(model_id: str) -> dict[str, float]:
-        registry = ModelRegistry().with_override("generation", model_id)
+        registry = base_registry.with_override("generation", model_id)
         ctx = HookContext(base, registry, settings)
         pre, post = compose_pre(settings.pre_hooks, ctx), compose_post(settings.post_hooks, ctx)
 
@@ -130,7 +148,7 @@ def main() -> None:
         )
         return result.metrics
 
-    results = run_matrix(parse_models(args.matrix), run_one)
+    results = run_matrix(names, run_one, aliases=aliases)
     print(diff_table(results))
     if any(m.get("failed_cases") for m in results.values()):
         print("\nsome cases FAILED to run; those columns are not a valid result")

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, Field
@@ -19,17 +20,14 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # (secret_id, region) -> secret value. Injectable so tests need no boto3 or network.
 SecretFetcher = Callable[[str, str | None], str]
 
-_secret_cache: dict[str, str] = {}
+_secret_cache: dict[tuple[str, str | None], str] = {}
 
 
-def fetch_secret(secret_id: str, region: str | None = None) -> str:
-    """Read a secret from AWS Secrets Manager, cached per process. boto3 is imported lazily.
-
-    Accepts a raw-string secret or a JSON blob; for JSON it returns ANTHROPIC_API_KEY / api_key
-    if present, else the single value.
-    """
-    if secret_id in _secret_cache:
-        return _secret_cache[secret_id]
+def fetch_raw_secret(secret_id: str, region: str | None = None) -> str:
+    """Read the unmodified SecretString, cached per secret ID and region."""
+    cache_key = (secret_id, region)
+    if cache_key in _secret_cache:
+        return _secret_cache[cache_key]
     import boto3  # type: ignore[import-untyped]  # lazy: only needed without an env override
 
     client = (
@@ -38,14 +36,20 @@ def fetch_secret(secret_id: str, region: str | None = None) -> str:
         else boto3.client("secretsmanager")
     )
     raw = str(client.get_secret_value(SecretId=secret_id)["SecretString"])
-    value: str = raw
+    _secret_cache[cache_key] = raw
+    return raw
+
+
+def fetch_secret(secret_id: str, region: str | None = None) -> str:
+    """Read the Anthropic key from a raw string or a supported JSON secret."""
+    raw = fetch_raw_secret(secret_id, region)
+    value = raw
     stripped = raw.strip()
     if stripped.startswith("{"):
         data = json.loads(stripped)
         value = str(
             data.get("ANTHROPIC_API_KEY") or data.get("api_key") or next(iter(data.values()))
         )
-    _secret_cache[secret_id] = value
     return value
 
 
@@ -58,6 +62,9 @@ DEFAULT_MODELS: dict[str, str] = {
     "judge": "claude-haiku-5-5",
     "classifier": "claude-haiku-5-5",
 }
+
+OPENAI_MODEL = "gpt-5.4-mini"
+OPENAI_MODELS = frozenset({OPENAI_MODEL, "gpt-5.4-mini-2026-03-17"})
 
 DEFAULT_THRESHOLDS: dict[str, float] = {
     # Eval gate (EVAL-13). A run breaching any of these fails the local CI gate.
@@ -97,6 +104,11 @@ class Settings(BaseSettings):
     anthropic_api_key: str | None = None
     anthropic_secret_id: str = "ai-blog/anthropic-api-key"
     aws_region: str | None = None
+    llm_provider: Literal["anthropic", "openai"] = "anthropic"
+    openai_api_key: str | None = Field(default=None, repr=False, exclude=True)
+    openai_secret_id: str = "ai-blog/openai-api-key"
+    openai_region: str = "us-east-1"
+    openai_model: str = OPENAI_MODEL
     chroma_dir: Path = Path(".chroma")
     run_budget_usd: float = 1.0  # per-run hard cost cap (CORE-6 enforces it)
     embedder: str = "sentence-transformers"  # or "hashing" (no torch); CLI default is semantic
@@ -143,6 +155,25 @@ class Settings(BaseSettings):
             raise RuntimeError(
                 f"Secrets Manager secret {self.anthropic_secret_id!r} resolved to an empty value."
             )
+        return key
+
+    def resolve_openai_api_key(self, *, fetch: SecretFetcher | None = None) -> str:
+        """Resolve the OpenAI override or its raw Secrets Manager value."""
+        key = self.openai_api_key
+        if key is None:
+            fetch = fetch or fetch_raw_secret
+            try:
+                key = fetch(self.openai_secret_id, self.openai_region)
+            except Exception:  # noqa: BLE001 - discard potentially sensitive exception details
+                pass
+            if key is None:
+                raise RuntimeError(
+                    "could not read the OpenAI key from Secrets Manager. "
+                    "Check AWS credentials or set OPENAI_API_KEY for local development."
+                )
+        key = key.strip()
+        if not key:
+            raise RuntimeError("OpenAI API key resolved to an empty value.")
         return key
 
 

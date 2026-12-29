@@ -6,7 +6,14 @@ import json
 
 import pytest
 
-from ballast.core.cost import PRICE_TABLE, BudgetExceeded, CostMeter, cost_usd, price_for
+from ballast.core.cost import (
+    PRICE_TABLE,
+    BudgetExceeded,
+    CostMeter,
+    context_limit_for,
+    cost_usd,
+    price_for,
+)
 from ballast.core.llm import LLMClient
 from ballast.core.testing import FakeLLMClient
 from ballast.core.trace import MeteredClient, Trace
@@ -32,6 +39,12 @@ def test_claude_list_prices() -> None:
 def test_cost_math_claude_5_5() -> None:
     assert cost_usd("claude-haiku-5-5", 100_000, 1_000_000) == pytest.approx(0.51)
     assert cost_usd("claude-sonnet-5-5", 1_000_000, 0) == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize("model", ["gpt-5.4-mini", "gpt-5.4-mini-2026-03-17"])
+def test_openai_mini_prices_and_context_limits(model: str) -> None:
+    assert cost_usd(model, 1_000_000, 1_000_000) == pytest.approx(5.25)
+    assert context_limit_for(model) == 400_000
 
 
 def test_unknown_model_not_free() -> None:

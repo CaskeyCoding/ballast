@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from ballast.core import cache, llm, structured, testing
+from ballast.core import cache, llm, providers, structured, testing
 from ballast.core.cache import CachingClient, ResponseCache
 from ballast.core.config import ModelRegistry, Settings
 from ballast.core.cost import CostMeter, cost_usd
@@ -182,7 +182,7 @@ def _run_ask(
     monkeypatch: pytest.MonkeyPatch, question: str, reply: Callable[[dict[str, Any]], Any]
 ) -> tuple[int, list[Trace], _SDK]:
     sdk, saved = _SDK(reply), []
-    monkeypatch.setattr(ask, "ClaudeClient", lambda key: _claude(sdk))
+    monkeypatch.setattr(providers, "ClaudeClient", lambda key: _claude(sdk))
     monkeypatch.setattr(ask, "get_embedder", lambda *a, **k: HashingEmbedder())
     monkeypatch.setattr(ask, "Settings", lambda: Settings(_env_file=None, anthropic_api_key="test"))
     monkeypatch.setattr(ask, "save_trace", saved.append)

@@ -151,4 +151,5 @@ pipeline. Target: every backlog item ships with tests, and `make local-ci` is gr
 - No cloud deploy, no hosted UI, no auth, no multi-tenant.
 - No use of personal financial data of any kind. Public methodology only.
 - No wiring into, or changes to, any separate private system or its specs.
-- No new LLM provider beyond the Claude default until the eval seam demonstrably needs it.
+- No new LLM provider beyond the Claude default and the opt-in OpenAI adapter until the eval seam
+  demonstrably needs it.
