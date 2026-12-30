@@ -1,7 +1,8 @@
 """`make eval` / `python -m ballast.eval.run_cli`: the real eval run over the golden set.
 
-Wires the live gateway + RAG as the per-question process, judges faithfulness with a cheap model,
-writes a results file, appends the metrics ledger, and prints a summary. `--limit N`, `--only ids`
+Wires the live gateway + RAG as the per-question process, judges faithfulness and citation support
+with a cheap model, calibrates the faithfulness judge on full runs, writes a results file, appends
+the metrics ledger, and prints a summary. `--limit N`, `--only ids`
 and `--category cat` run a subset (cheaper and faster for a quick check); subset runs write a
 results file but do NOT touch the committed ledger, since their metrics are not comparable to a
 full-set baseline. The cache and budget guard keep cost bounded.
@@ -24,7 +25,10 @@ from ballast.core.ingest import CORPUS_DIR, build_index, chunk_corpus
 from ballast.core.llm import ClaudeClient, LLMClient
 from ballast.core.store import get_store
 from ballast.core.trace import MeteredClient, Trace
+from ballast.eval.calibration import agreement, load_labels
+from ballast.eval.fingerprint import run_metadata
 from ballast.eval.ledger import append_entry, git_sha
+from ballast.eval.metrics.citation_accuracy import citation_accuracy_score
 from ballast.eval.metrics.faithfulness import faithfulness_score
 from ballast.eval.metrics.relevancy import relevancy_score
 from ballast.eval.runner import (
@@ -94,6 +98,10 @@ def main() -> None:
     def judge_relevant(q: str, a: str) -> float:
         return relevancy_score(judge_client, q, a, registry=registry)
 
+    def judge_citations(a: str, sources: Sequence[str]) -> tuple[float, float]:
+        score = citation_accuracy_score(judge_client, a, sources, registry=registry)
+        return score.support_precision, score.support_recall
+
     records = load_golden()
     total = len(records)
     if args.category:
@@ -128,8 +136,16 @@ def main() -> None:
         judge_faithful=judge_faithful,
         store=store,
         judge_relevant=judge_relevant,
+        judge_citations=judge_citations,
         on_case=save_case,
     )
+
+    if not subset:
+        try:
+            result.metrics["judge_agreement"] = agreement(load_labels(), judge_faithful)
+        except Exception as exc:  # noqa: BLE001 - calibration failure must block the ledger write
+            print(f"judge calibration failed ({type(exc).__name__}); ledger NOT updated")
+            raise SystemExit(1) from None
 
     path = write_results(result, sha)
     if subset:
@@ -137,7 +153,13 @@ def main() -> None:
         # the committed ledger so the gate never regresses against an apples-to-oranges entry.
         print(f"\nsubset run ({len(records)}/{total} records): ledger NOT updated")
     else:
-        append_entry(result.metrics, sha=sha, intervals=result.intervals, n=result.n)
+        append_entry(
+            result.metrics,
+            sha=sha,
+            intervals=result.intervals,
+            n=result.n,
+            metadata=run_metadata(settings, registry),
+        )
 
     print(f"\nresults: {path}")
     print(f"per-category: {result.per_category}")

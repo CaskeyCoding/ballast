@@ -274,6 +274,12 @@ class _Client:
             ('"injection"', '{"injection": false, "reason": "r"}'),
             ('"solicitation"', '{"solicitation": false, "reason": "r"}'),
             ('"supported"', '{"supported": true, "reason": "r"}'),
+            ('"claims"', '{"claims": ["Diversification spreads risk."]}'),
+            (
+                '"verdicts"',
+                '{"verdicts": [{"claim": "Diversification spreads risk.", '
+                '"supporting_chunks": [1]}]}',
+            ),
             ("addresses the question, ignoring", '{"relevant": true, "reason": "r"}'),
         ):
             if key in s:
@@ -326,6 +332,9 @@ def test_command_saves_everything_then_exits_nonzero_when_a_model_call_fails(
     assert [c["failed"] for c in cases] == [False, True, False]
     [entry] = ledger.read_history(workspace / "history.jsonl")
     assert isinstance(entry["metrics"], dict) and entry["metrics"]["failed_cases"] == 1.0
+    failed_case = next(case for case in cases if case["id"] == "q-two")
+    assert failed_case["citation_support_precision"] == 0.0
+    assert failed_case["citation_support_recall"] == 0.0
     out = capsys.readouterr().out
     assert "1 of 3 case(s) FAILED" in out and "q-two: generate: overloaded" in out
 
@@ -334,6 +343,29 @@ def test_command_exits_cleanly_when_every_case_ran(workspace: Path) -> None:
     run_cli.main()
     [entry] = ledger.read_history(workspace / "history.jsonl")
     assert isinstance(entry["metrics"], dict) and entry["metrics"]["failed_cases"] == 0.0
+    metrics = entry["metrics"]
+    assert "judge_agreement" in metrics
+    assert "citation_support_precision_mean" in metrics
+    assert "citation_support_recall_mean" in metrics
+    assert entry["schema_version"] == 2
+    assert entry["provider"] == "anthropic"
+    assert isinstance(entry["behavior_fingerprint"], str)
+    assert len(entry["behavior_fingerprint"]) == 64
+    assert isinstance(entry["models"], dict)
+
+
+def test_full_run_fails_closed_when_calibration_fails(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_calibration(*args: object) -> float:
+        raise LLMError("calibration unavailable")
+
+    monkeypatch.setattr(run_cli, "agreement", fail_calibration, raising=False)
+    with pytest.raises(SystemExit) as stop:
+        run_cli.main()
+
+    assert stop.value.code == 1
+    assert not (workspace / "history.jsonl").exists()
 
 
 def test_command_interrupted_keeps_finished_cases_and_paid_replies(
