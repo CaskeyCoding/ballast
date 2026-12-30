@@ -23,7 +23,10 @@ def create_client(settings: Settings) -> LLMClient:
     if settings.llm_provider == "openai":
         _openai_models(settings)  # reject a bad name before reading the key
         return OpenAIClient(settings.resolve_openai_api_key())
-    return ClaudeClient(settings.resolve_api_key())
+    key = settings.resolve_api_key()
+    if settings.prompt_caching:
+        return ClaudeClient(key, prompt_caching=True)
+    return ClaudeClient(key)
 
 
 def create_registry(settings: Settings) -> ModelRegistry:

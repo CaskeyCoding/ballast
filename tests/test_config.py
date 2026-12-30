@@ -110,7 +110,11 @@ def test_openai_secret_uses_its_own_id_and_region(
     monkeypatch.delenv("OPENAI_SECRET_ID", raising=False)
     if region:
         monkeypatch.setenv("OPENAI_REGION", region)
-    settings = Settings(_env_file=None, anthropic_api_key="test-anthropic")  # type: ignore[call-arg]
+    settings = Settings(
+        _env_file=None,
+        anthropic_api_key="test-anthropic",
+        openai_secret_id="ai-blog/openai-api-key",
+    )  # type: ignore[call-arg]
 
     def fetch(secret_id: str, resolved_region: str | None) -> str:
         assert (secret_id, resolved_region) == ("ai-blog/openai-api-key", region or "us-east-1")
@@ -123,7 +127,7 @@ def test_openai_secret_errors_hide_underlying_exception(monkeypatch: pytest.Monk
     import traceback
 
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    settings = Settings(_env_file=None)  # type: ignore[call-arg]
+    settings = Settings(_env_file=None, openai_secret_id="ai-blog/openai-api-key")  # type: ignore[call-arg]
 
     def fail(_id: str, _region: str | None) -> str:
         raise ValueError("private-key-in-error")
@@ -136,7 +140,7 @@ def test_openai_secret_errors_hide_underlying_exception(monkeypatch: pytest.Monk
 
 def test_openai_rejects_empty_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    settings = Settings(_env_file=None)  # type: ignore[call-arg]
+    settings = Settings(_env_file=None, openai_secret_id="ai-blog/openai-api-key")  # type: ignore[call-arg]
     with pytest.raises(RuntimeError, match="empty"):
         settings.resolve_openai_api_key(fetch=lambda _id, _region: " \n")
     monkeypatch.setenv("OPENAI_API_KEY", " ")
