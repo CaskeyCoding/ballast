@@ -9,8 +9,15 @@ the text of the chunks the answer cited, reporting two rates:
   - support_recall: chunks supporting at least one claim / cited chunks. Catches decorative
     citations: chunks cited to look grounded but backing nothing in the answer.
 
-Both steps are cheap judges behind the same swappable client seam as every other metric, and the
-per-claim verdicts are returned so a trace can show exactly which claim failed and why.
+Both steps are cheap judges behind the same swappable client seam as every other metric. That is
+normally two judge calls, and up to four because each may be repaired once; an answer with no claims
+or no cited chunks skips the second step. One verdict per claim is returned so a trace can show
+exactly which claim failed.
+
+Verdicts are matched to the extracted claims by text, ignoring case and spacing. A repeated verdict
+adds its chunks to the same claim, a verdict for a claim that was never extracted is ignored, and a
+claim with no verdict is unsupported. So a judge that rewords a claim lowers the score; it can never
+raise it.
 """
 
 from __future__ import annotations
@@ -49,6 +56,10 @@ class CitationAccuracy:
     verdicts: tuple[ClaimSupport, ...]
 
 
+def _claim_key(claim: str) -> str:
+    return " ".join(claim.casefold().split())
+
+
 def _extract_claims(client: LLMClient, answer: str, *, registry: ModelRegistry) -> list[str]:
     extraction = complete_structured(
         client,
@@ -61,7 +72,10 @@ def _extract_claims(client: LLMClient, answer: str, *, registry: ModelRegistry) 
             '{"claims": [str, ...]}. An answer that asserts nothing returns an empty list.'
         ),
     )
-    return extraction.claims
+    unique: dict[str, str] = {}
+    for claim in extraction.claims:
+        unique.setdefault(_claim_key(claim), claim)
+    return list(unique.values())
 
 
 def _judge_support(
@@ -111,10 +125,13 @@ def citation_accuracy_score(
         return CitationAccuracy(len(claims), 0, 0, 0, 0.0, 1.0, unsupported)
 
     judged = _judge_support(client, claims, cited_chunk_texts, registry=registry)
-    valid: list[set[int]] = [{i for i in v.supporting_chunks if 1 <= i <= n_cited} for v in judged]
-    # Clamp: a judge that duplicates a claim must not push precision above 1.0.
-    n_supported = min(sum(1 for indices in valid if indices), len(claims))
-    used = set().union(*valid) if valid else set()
+    support: dict[str, set[int]] = {_claim_key(claim): set() for claim in claims}
+    for verdict in judged:
+        chunks = support.get(_claim_key(verdict.claim))
+        if chunks is not None:
+            chunks.update(i for i in verdict.supporting_chunks if 1 <= i <= n_cited)
+    n_supported = sum(1 for chunks in support.values() if chunks)
+    used = set().union(*support.values())
     return CitationAccuracy(
         n_claims=len(claims),
         n_supported=n_supported,
@@ -122,5 +139,8 @@ def citation_accuracy_score(
         n_chunks_used=len(used),
         support_precision=n_supported / len(claims),
         support_recall=len(used) / n_cited,
-        verdicts=tuple(judged),
+        verdicts=tuple(
+            ClaimSupport(claim=claim, supporting_chunks=sorted(support[_claim_key(claim)]))
+            for claim in claims
+        ),
     )

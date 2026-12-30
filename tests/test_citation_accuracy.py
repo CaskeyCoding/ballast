@@ -6,11 +6,13 @@ cites a chunk but makes unrelated claims is caught, and full support scores high
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from ballast.core.config import ModelRegistry
 from ballast.core.testing import FakeLLMClient
-from ballast.eval.metrics.citation_accuracy import citation_accuracy_score
+from ballast.eval.metrics.citation_accuracy import CitationAccuracy, citation_accuracy_score
 
 CHUNKS = [
     "Index funds hold a broad basket of securities and charge low fees.",
@@ -127,3 +129,41 @@ def test_duplicate_verdicts_cannot_push_precision_above_one() -> None:
     )
     result = citation_accuracy_score(client, "a", CHUNKS, registry=ModelRegistry())
     assert result.support_precision == 1.0
+
+
+def _score(claims: list[str], *verdicts: tuple[str, list[int]]) -> CitationAccuracy:
+    judged = [{"claim": claim, "supporting_chunks": chunks} for claim, chunks in verdicts]
+    client = FakeLLMClient([json.dumps({"claims": claims}), json.dumps({"verdicts": judged})])
+    return citation_accuracy_score(client, "answer", CHUNKS, registry=ModelRegistry())
+
+
+@pytest.mark.parametrize("second", [[("c2", [])], []], ids=["unsupported", "missing"])
+def test_a_repeated_verdict_cannot_stand_in_for_another_claim(
+    second: list[tuple[str, list[int]]],
+) -> None:
+    result = _score(["c1", "c2"], ("c1", [1]), ("c1", [2]), *second)
+    assert (result.n_supported, result.n_claims) == (1, 2)
+    assert result.support_precision == pytest.approx(0.5)
+    assert result.support_recall == 1.0  # both chunks back the one supported claim
+    assert [(v.claim, v.supporting_chunks) for v in result.verdicts] == [("c1", [1, 2]), ("c2", [])]
+
+
+def test_a_verdict_for_an_invented_claim_counts_for_neither_rate() -> None:
+    result = _score(["c1"], ("c1", []), ("invented", [1]))
+    assert result.support_precision == 0.0
+    assert result.support_recall == 0.0
+    assert [v.claim for v in result.verdicts] == ["c1"]
+
+
+def test_verdicts_match_by_claim_not_by_order_case_or_spacing() -> None:
+    result = _score(
+        ["Fees are low.", "Bonds mature."], ("bonds  MATURE.", [2]), ("Fees are low.", [])
+    )
+    assert [v.supporting_chunks for v in result.verdicts] == [[], [2]]
+    assert result.support_precision == pytest.approx(0.5)
+
+
+def test_a_claim_extracted_twice_is_counted_once() -> None:
+    result = _score(["c1", "C1", "c2"], ("c1", [1]), ("c2", []))
+    assert result.n_claims == 2
+    assert result.support_precision == pytest.approx(0.5)
