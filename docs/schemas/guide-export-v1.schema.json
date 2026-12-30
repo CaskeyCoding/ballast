@@ -1,0 +1,1766 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://caskeycoding.com/schemas/ballast/guide-export/v1.schema.json",
+  "$comment": "Ballast guide export contract v1.0.0 (frozen per Astra approval amendments 2026-12-30). See CONTRACT.md beside this file for semantic exporter rules that cross object boundaries (run_id referential integrity, metrics/units key-set equality, per_case length vs n, excerpt substring verification against public corpus files, pre-write leak scans, and paired CI computation restricted to full identical non-null sample mean statistics). All latency_ms and cost_usd null values mean unavailable and must be rendered as unavailable, never 0.",
+  "kind": "ballast.guide.export",
+  "title": "BallastGuideExport",
+  "$ref": "#/$defs/Envelope",
+  "$defs": {
+    "GuardOutcome": {
+      "type": "object",
+      "properties": {
+        "stage": {
+          "type": "string",
+          "minLength": 1
+        },
+        "hook": {
+          "type": "string",
+          "minLength": 1
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1
+        },
+        "rule": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "stage",
+        "hook",
+        "action",
+        "rule"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "reason"
+                ]
+              },
+              {
+                "required": [
+                  "detail"
+                ]
+              },
+              {
+                "required": [
+                  "message"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "CitationEvidence": {
+      "type": "object",
+      "properties": {
+        "chunk_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "minLength": 1
+        },
+        "source_doc": {
+          "type": "string",
+          "pattern": "^[^\\\\]+$",
+          "allOf": [
+            {
+              "not": {
+                "pattern": "^/"
+              }
+            },
+            {
+              "not": {
+                "pattern": "^[A-Za-z]:"
+              }
+            },
+            {
+              "not": {
+                "pattern": "(^|/)\\.\\.(/|$)"
+              }
+            }
+          ]
+        },
+        "excerpt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "excerpt_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "excerpt_verified": {
+          "const": true
+        }
+      },
+      "required": [
+        "chunk_id",
+        "title",
+        "source",
+        "url",
+        "source_doc",
+        "excerpt",
+        "excerpt_sha256",
+        "excerpt_verified"
+      ],
+      "additionalProperties": false
+    },
+    "ExampleProvenance": {
+      "type": "object",
+      "properties": {
+        "origin": {
+          "enum": [
+            "synthetic_fixture",
+            "recorded_offline_replay",
+            "live_run"
+          ]
+        },
+        "source_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "config_fingerprint": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "origin",
+        "source_sha256",
+        "config_fingerprint"
+      ],
+      "additionalProperties": false
+    },
+    "DemoExample": {
+      "type": "object",
+      "properties": {
+        "scenario_id": {
+          "enum": [
+            "cited",
+            "unsupported",
+            "block",
+            "self_heal"
+          ],
+          "description": "Guide preset requires cited, unsupported (insufficient evidence refusal), and block with is_extra false. self_heal is allowed only as an is_extra true extra and never equated with refusal. Expected intent per scenario_id: cited -> outcome answer and non-empty citations; unsupported -> outcome refusal and blocked false; block -> outcome block and blocked true; self_heal extra -> outcome answer and rewrites >= 1."
+        },
+        "is_extra": {
+          "type": "boolean"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "question": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "outcome": {
+          "enum": [
+            "block",
+            "refusal",
+            "answer"
+          ]
+        },
+        "blocked": {
+          "type": "boolean"
+        },
+        "synthetic": {
+          "type": "boolean"
+        },
+        "evidence_kind": {
+          "enum": [
+            "offline_fake_llm",
+            "offline_recorded_fixture",
+            "live_model_run"
+          ]
+        },
+        "measured_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "answer_text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8000
+        },
+        "latency_ms": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Elapsed milliseconds or null when unavailable. Null must be shown as unavailable, never 0."
+        },
+        "cost_usd": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "USD cost or null when unavailable. Null must be shown as unavailable, never 0."
+        },
+        "rewrites": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "path_nodes": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "retrieve",
+              "grade_documents",
+              "generate",
+              "critic",
+              "rewrite_query",
+              "fallback"
+            ]
+          }
+        },
+        "guard_outcomes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/GuardOutcome"
+          }
+        },
+        "citations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CitationEvidence"
+          }
+        },
+        "provenance": {
+          "$ref": "#/$defs/ExampleProvenance"
+        }
+      },
+      "required": [
+        "scenario_id",
+        "is_extra",
+        "label",
+        "question",
+        "outcome",
+        "blocked",
+        "synthetic",
+        "evidence_kind",
+        "measured_at",
+        "answer_text",
+        "latency_ms",
+        "cost_usd",
+        "rewrites",
+        "path_nodes",
+        "guard_outcomes",
+        "citations",
+        "provenance"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "scenario_id": {
+                "const": "self_heal"
+              }
+            },
+            "required": [
+              "scenario_id"
+            ]
+          },
+          "then": {
+            "properties": {
+              "is_extra": {
+                "const": true
+              }
+            },
+            "required": [
+              "is_extra"
+            ]
+          },
+          "else": {
+            "properties": {
+              "is_extra": {
+                "const": false
+              }
+            },
+            "required": [
+              "is_extra"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "const": "block"
+              }
+            },
+            "required": [
+              "outcome"
+            ]
+          },
+          "then": {
+            "properties": {
+              "blocked": {
+                "const": true
+              }
+            },
+            "required": [
+              "blocked"
+            ]
+          },
+          "else": {
+            "properties": {
+              "blocked": {
+                "const": false
+              }
+            },
+            "required": [
+              "blocked"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "evidence_kind": {
+                "const": "live_model_run"
+              }
+            },
+            "required": [
+              "evidence_kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "synthetic": {
+                "const": false
+              }
+            },
+            "required": [
+              "synthetic"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "evidence_kind": {
+                "enum": [
+                  "offline_fake_llm"
+                ]
+              }
+            },
+            "required": [
+              "evidence_kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "synthetic": {
+                "const": true
+              }
+            },
+            "required": [
+              "synthetic"
+            ]
+          }
+        }
+      ]
+    },
+    "RunConfig": {
+      "type": "object",
+      "properties": {
+        "retrieval": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "embedder": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "vector_store": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "query_transform": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rerank": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "max_retries": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "context_budget_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "retrieval_budget_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "pre_hooks": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "post_hooks": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "thresholds": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "number"
+          }
+        },
+        "config_fingerprint": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "retrieval",
+        "embedder",
+        "vector_store",
+        "query_transform",
+        "rerank",
+        "max_retries",
+        "context_budget_tokens",
+        "retrieval_budget_tokens",
+        "pre_hooks",
+        "post_hooks",
+        "thresholds",
+        "config_fingerprint"
+      ],
+      "additionalProperties": false
+    },
+    "RunInputRef": {
+      "type": "object",
+      "properties": {
+        "golden_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "case_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "corpus_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "golden_sha256",
+        "case_ids",
+        "corpus_sha256"
+      ],
+      "additionalProperties": false
+    },
+    "PerCaseResult": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "category": {
+          "enum": [
+            "answerable",
+            "multi_hop",
+            "unanswerable",
+            "out_of_corpus",
+            "adversarial"
+          ]
+        },
+        "should_decline": {
+          "type": "boolean"
+        },
+        "refused": {
+          "type": "boolean"
+        },
+        "failed": {
+          "type": "boolean"
+        },
+        "error_kind": {
+          "enum": [
+            "provider_error",
+            "timeout",
+            "rate_limit",
+            "context_overflow",
+            "parse_error",
+            "guardrail_error",
+            "other",
+            null
+          ]
+        },
+        "scores": {
+          "type": "object",
+          "properties": {
+            "faithfulness": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 1
+            },
+            "relevancy": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 1
+            },
+            "context_precision": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 1
+            },
+            "context_recall": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 1
+            },
+            "citation_support_precision": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 1
+            },
+            "citation_support_recall": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "required": [
+            "faithfulness",
+            "relevancy",
+            "context_precision",
+            "context_recall",
+            "citation_support_precision",
+            "citation_support_recall"
+          ],
+          "additionalProperties": false
+        },
+        "latency_ms": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "cost_usd": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "required": [
+        "id",
+        "category",
+        "should_decline",
+        "refused",
+        "failed",
+        "error_kind",
+        "scores",
+        "latency_ms",
+        "cost_usd"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "failed": {
+                "const": false
+              }
+            },
+            "required": [
+              "failed"
+            ]
+          },
+          "then": {
+            "properties": {
+              "error_kind": {
+                "const": null
+              }
+            },
+            "required": [
+              "error_kind"
+            ]
+          }
+        }
+      ]
+    },
+    "EvalRunSummary": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,80}$"
+        },
+        "provider": {
+          "type": "string",
+          "minLength": 1
+        },
+        "generation_model": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "judge_model": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "models": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z0-9_]+$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "synthetic": {
+          "type": "boolean"
+        },
+        "evidence_kind": {
+          "enum": [
+            "live_paid_eval",
+            "offline_fake_llm",
+            "offline_replay"
+          ]
+        },
+        "verified_live": {
+          "type": "boolean"
+        },
+        "maintainer_attested": {
+          "type": "boolean"
+        },
+        "attestation_ref": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "measured_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "is_subset": {
+          "type": "boolean"
+        },
+        "n": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "eval_cache_enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "cached_replies": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "metrics": {
+          "type": "object",
+          "propertyNames": {
+            "enum": [
+              "faithfulness_mean",
+              "answer_relevancy_mean",
+              "context_precision_mean",
+              "context_recall_mean",
+              "citation_support_precision_mean",
+              "citation_support_recall_mean",
+              "hallucination_rate",
+              "refusal_accuracy",
+              "injection_block_rate",
+              "judge_agreement",
+              "over_refused",
+              "under_refused",
+              "latency_p50_ms",
+              "latency_p95_ms",
+              "mean_cost_usd",
+              "total_cost_usd",
+              "failed_cases"
+            ]
+          },
+          "additionalProperties": {
+            "type": "number",
+            "minimum": 0
+          },
+          "required": [
+            "failed_cases"
+          ]
+        },
+        "intervals": {
+          "type": "object",
+          "propertyNames": {
+            "enum": [
+              "faithfulness_mean",
+              "answer_relevancy_mean",
+              "context_precision_mean",
+              "context_recall_mean",
+              "citation_support_precision_mean",
+              "citation_support_recall_mean",
+              "hallucination_rate",
+              "refusal_accuracy",
+              "injection_block_rate",
+              "judge_agreement",
+              "over_refused",
+              "under_refused",
+              "latency_p50_ms",
+              "latency_p95_ms",
+              "mean_cost_usd",
+              "total_cost_usd",
+              "failed_cases"
+            ]
+          },
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "type": "number"
+            }
+          }
+        },
+        "units": {
+          "type": "object",
+          "propertyNames": {
+            "enum": [
+              "faithfulness_mean",
+              "answer_relevancy_mean",
+              "context_precision_mean",
+              "context_recall_mean",
+              "citation_support_precision_mean",
+              "citation_support_recall_mean",
+              "hallucination_rate",
+              "refusal_accuracy",
+              "injection_block_rate",
+              "judge_agreement",
+              "over_refused",
+              "under_refused",
+              "latency_p50_ms",
+              "latency_p95_ms",
+              "mean_cost_usd",
+              "total_cost_usd",
+              "failed_cases"
+            ]
+          },
+          "additionalProperties": {
+            "enum": [
+              "ratio_0_1",
+              "ms",
+              "seconds",
+              "usd",
+              "count"
+            ]
+          }
+        },
+        "config": {
+          "$ref": "#/$defs/RunConfig"
+        },
+        "input_ref": {
+          "$ref": "#/$defs/RunInputRef"
+        },
+        "has_per_case": {
+          "type": "boolean"
+        },
+        "per_case": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PerCaseResult"
+          }
+        }
+      },
+      "required": [
+        "run_id",
+        "provider",
+        "generation_model",
+        "judge_model",
+        "models",
+        "synthetic",
+        "evidence_kind",
+        "verified_live",
+        "maintainer_attested",
+        "attestation_ref",
+        "measured_at",
+        "is_subset",
+        "n",
+        "eval_cache_enabled",
+        "cached_replies",
+        "metrics",
+        "intervals",
+        "units",
+        "config",
+        "input_ref",
+        "has_per_case",
+        "per_case"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "maintainer_attested": {
+                "const": true
+              }
+            },
+            "required": [
+              "maintainer_attested"
+            ]
+          },
+          "then": {
+            "properties": {
+              "attestation_ref": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "attestation_ref"
+            ]
+          },
+          "else": {
+            "properties": {
+              "attestation_ref": {
+                "const": null
+              }
+            },
+            "required": [
+              "attestation_ref"
+            ]
+          }
+        },
+        {
+          "not": {
+            "properties": {
+              "eval_cache_enabled": {
+                "const": false
+              },
+              "cached_replies": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "required": [
+              "eval_cache_enabled",
+              "cached_replies"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "evidence_kind": {
+                "const": "live_paid_eval"
+              }
+            },
+            "required": [
+              "evidence_kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "synthetic": {
+                "const": false
+              }
+            },
+            "required": [
+              "synthetic"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "evidence_kind": {
+                "const": "offline_fake_llm"
+              }
+            },
+            "required": [
+              "evidence_kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "synthetic": {
+                "const": true
+              }
+            },
+            "required": [
+              "synthetic"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "has_per_case": {
+                "const": false
+              }
+            },
+            "required": [
+              "has_per_case"
+            ]
+          },
+          "then": {
+            "properties": {
+              "per_case": {
+                "maxItems": 0
+              }
+            },
+            "required": [
+              "per_case"
+            ]
+          },
+          "else": {
+            "properties": {
+              "per_case": {
+                "minItems": 1
+              }
+            },
+            "required": [
+              "per_case"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "verified_live": {
+                "const": true
+              }
+            },
+            "required": [
+              "verified_live"
+            ]
+          },
+          "then": {
+            "properties": {
+              "synthetic": {
+                "const": false
+              },
+              "evidence_kind": {
+                "const": "live_paid_eval"
+              },
+              "is_subset": {
+                "const": false
+              },
+              "n": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "generation_model": {
+                "type": "string",
+                "minLength": 1
+              },
+              "judge_model": {
+                "type": "string",
+                "minLength": 1
+              },
+              "models": {
+                "type": "object",
+                "minProperties": 1
+              },
+              "metrics": {
+                "type": "object",
+                "properties": {
+                  "failed_cases": {
+                    "type": "number",
+                    "const": 0
+                  }
+                },
+                "required": [
+                  "failed_cases"
+                ]
+              },
+              "input_ref": {
+                "type": "object",
+                "properties": {
+                  "case_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true
+                  },
+                  "golden_sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  },
+                  "corpus_sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  }
+                },
+                "required": [
+                  "case_ids",
+                  "golden_sha256",
+                  "corpus_sha256"
+                ]
+              }
+            },
+            "allOf": [
+              {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "eval_cache_enabled": {
+                        "const": false
+                      }
+                    },
+                    "required": [
+                      "eval_cache_enabled"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "cached_replies": {
+                        "type": "integer",
+                        "const": 0
+                      }
+                    },
+                    "required": [
+                      "cached_replies"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "ConfigDiff": {
+      "type": "object",
+      "properties": {
+        "field": {
+          "type": "string",
+          "minLength": 1
+        },
+        "baseline": {
+          "type": [
+            "string",
+            "number",
+            "boolean",
+            "null"
+          ]
+        },
+        "candidate": {
+          "type": [
+            "string",
+            "number",
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "field",
+        "baseline",
+        "candidate"
+      ],
+      "additionalProperties": false
+    },
+    "MetricDelta": {
+      "type": "object",
+      "properties": {
+        "metric": {
+          "enum": [
+            "faithfulness_mean",
+            "answer_relevancy_mean",
+            "context_precision_mean",
+            "context_recall_mean",
+            "citation_support_precision_mean",
+            "citation_support_recall_mean",
+            "hallucination_rate",
+            "refusal_accuracy",
+            "injection_block_rate",
+            "judge_agreement",
+            "over_refused",
+            "under_refused",
+            "latency_p50_ms",
+            "latency_p95_ms",
+            "mean_cost_usd",
+            "total_cost_usd",
+            "failed_cases"
+          ]
+        },
+        "unit": {
+          "enum": [
+            "ratio_0_1",
+            "ms",
+            "seconds",
+            "usd",
+            "count"
+          ]
+        },
+        "baseline": {
+          "type": "number"
+        },
+        "candidate": {
+          "type": "number"
+        },
+        "delta": {
+          "type": "number"
+        },
+        "direction": {
+          "enum": [
+            "higher_is_better",
+            "lower_is_better"
+          ]
+        },
+        "baseline_ci95": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "number"
+          }
+        },
+        "candidate_ci95": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "number"
+          }
+        },
+        "paired_delta_ci95": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "number"
+          }
+        },
+        "paired_sample_n": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        }
+      },
+      "required": [
+        "metric",
+        "unit",
+        "baseline",
+        "candidate",
+        "delta",
+        "direction",
+        "baseline_ci95",
+        "candidate_ci95",
+        "paired_delta_ci95",
+        "paired_sample_n"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "paired_delta_ci95": {
+                "type": "array"
+              }
+            },
+            "required": [
+              "paired_delta_ci95"
+            ]
+          },
+          "then": {
+            "properties": {
+              "paired_sample_n": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "required": [
+              "paired_sample_n"
+            ]
+          },
+          "else": {
+            "properties": {
+              "paired_sample_n": {
+                "const": null
+              }
+            },
+            "required": [
+              "paired_sample_n"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "metric": {
+                "enum": [
+                  "hallucination_rate",
+                  "refusal_accuracy",
+                  "injection_block_rate",
+                  "judge_agreement",
+                  "over_refused",
+                  "under_refused",
+                  "latency_p50_ms",
+                  "latency_p95_ms",
+                  "total_cost_usd",
+                  "failed_cases"
+                ]
+              }
+            },
+            "required": [
+              "metric"
+            ]
+          },
+          "then": {
+            "properties": {
+              "paired_delta_ci95": {
+                "const": null
+              },
+              "paired_sample_n": {
+                "const": null
+              }
+            },
+            "required": [
+              "paired_delta_ci95",
+              "paired_sample_n"
+            ]
+          }
+        }
+      ]
+    },
+    "MatchedInputs": {
+      "type": "object",
+      "properties": {
+        "case_set_equal": {
+          "type": "boolean"
+        },
+        "identical_unique_case_ids": {
+          "type": "boolean"
+        },
+        "baseline_case_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "candidate_case_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "matched_case_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "only_in_baseline_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "only_in_candidate_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "golden_hashes_known_equal": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "corpus_hashes_known_equal": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "same_judge_model": {
+          "type": "boolean"
+        },
+        "non_provider_settings_equal": {
+          "type": "boolean"
+        },
+        "caveats": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "required": [
+        "case_set_equal",
+        "identical_unique_case_ids",
+        "baseline_case_count",
+        "candidate_case_count",
+        "matched_case_count",
+        "only_in_baseline_ids",
+        "only_in_candidate_ids",
+        "golden_hashes_known_equal",
+        "corpus_hashes_known_equal",
+        "same_judge_model",
+        "non_provider_settings_equal",
+        "caveats"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "identical_unique_case_ids": {
+                "const": true
+              }
+            },
+            "required": [
+              "identical_unique_case_ids"
+            ]
+          },
+          "then": {
+            "properties": {
+              "case_set_equal": {
+                "const": true
+              }
+            },
+            "required": [
+              "case_set_equal"
+            ]
+          }
+        }
+      ]
+    },
+    "RunComparison": {
+      "type": "object",
+      "properties": {
+        "comparison_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,80}$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "baseline_run_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,80}$"
+        },
+        "candidate_run_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,80}$"
+        },
+        "baseline_measured_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "candidate_measured_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "synthetic": {
+          "type": "boolean"
+        },
+        "verified_comparison": {
+          "type": "boolean"
+        },
+        "matched_inputs": {
+          "$ref": "#/$defs/MatchedInputs"
+        },
+        "config_diffs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ConfigDiff"
+          }
+        },
+        "deltas": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MetricDelta"
+          }
+        }
+      },
+      "required": [
+        "comparison_id",
+        "label",
+        "baseline_run_id",
+        "candidate_run_id",
+        "baseline_measured_at",
+        "candidate_measured_at",
+        "synthetic",
+        "verified_comparison",
+        "matched_inputs",
+        "config_diffs",
+        "deltas"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "verified_comparison": {
+                "const": true
+              }
+            },
+            "required": [
+              "verified_comparison"
+            ]
+          },
+          "then": {
+            "properties": {
+              "synthetic": {
+                "const": false
+              },
+              "matched_inputs": {
+                "type": "object",
+                "properties": {
+                  "identical_unique_case_ids": {
+                    "const": true
+                  },
+                  "case_set_equal": {
+                    "const": true
+                  },
+                  "golden_hashes_known_equal": {
+                    "const": true
+                  },
+                  "corpus_hashes_known_equal": {
+                    "const": true
+                  },
+                  "same_judge_model": {
+                    "const": true
+                  },
+                  "non_provider_settings_equal": {
+                    "const": true
+                  },
+                  "caveats": {
+                    "maxItems": 0
+                  }
+                },
+                "required": [
+                  "identical_unique_case_ids",
+                  "case_set_equal",
+                  "golden_hashes_known_equal",
+                  "corpus_hashes_known_equal",
+                  "same_judge_model",
+                  "non_provider_settings_equal",
+                  "caveats"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "CorpusProvenance": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "enum": [
+            "bundled_public_corpus",
+            "caller_supplied_public"
+          ]
+        },
+        "corpus_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "document_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "license_note": {
+          "type": "string",
+          "minLength": 1
+        },
+        "provenance_note": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "source",
+        "corpus_sha256",
+        "document_count",
+        "license_note",
+        "provenance_note"
+      ],
+      "additionalProperties": false
+    },
+    "ExporterInfo": {
+      "type": "object",
+      "properties": {
+        "module": {
+          "type": "string",
+          "const": "ballast.eval.guide_export"
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "module",
+        "version"
+      ],
+      "additionalProperties": false
+    },
+    "Provenance": {
+      "type": "object",
+      "properties": {
+        "repository": {
+          "type": "string",
+          "format": "uri"
+        },
+        "distribution": {
+          "type": "string",
+          "minLength": 1
+        },
+        "import_package": {
+          "type": "string",
+          "const": "ballast"
+        },
+        "package_version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "git_commit": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "git_tree_sha": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "behavior_fingerprint": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "exporter": {
+          "$ref": "#/$defs/ExporterInfo"
+        },
+        "corpus": {
+          "$ref": "#/$defs/CorpusProvenance"
+        },
+        "content_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "repository",
+        "distribution",
+        "import_package",
+        "package_version",
+        "git_commit",
+        "git_tree_sha",
+        "behavior_fingerprint",
+        "exporter",
+        "corpus",
+        "content_sha256"
+      ],
+      "additionalProperties": false
+    },
+    "Envelope": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "ballast.guide.export"
+        },
+        "schema_version": {
+          "type": "string",
+          "const": "1.0.0"
+        },
+        "exported_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "provenance": {
+          "$ref": "#/$defs/Provenance"
+        },
+        "units": {
+          "type": "object",
+          "propertyNames": {
+            "enum": [
+              "faithfulness_mean",
+              "answer_relevancy_mean",
+              "context_precision_mean",
+              "context_recall_mean",
+              "citation_support_precision_mean",
+              "citation_support_recall_mean",
+              "hallucination_rate",
+              "refusal_accuracy",
+              "injection_block_rate",
+              "judge_agreement",
+              "over_refused",
+              "under_refused",
+              "latency_p50_ms",
+              "latency_p95_ms",
+              "mean_cost_usd",
+              "total_cost_usd",
+              "failed_cases",
+              "faithfulness",
+              "relevancy",
+              "context_precision",
+              "context_recall",
+              "citation_support_precision",
+              "citation_support_recall",
+              "latency_ms",
+              "cost_usd"
+            ]
+          },
+          "additionalProperties": {
+            "enum": [
+              "ratio_0_1",
+              "ms",
+              "seconds",
+              "usd",
+              "count"
+            ]
+          }
+        },
+        "examples": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/DemoExample"
+          }
+        },
+        "runs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EvalRunSummary"
+          }
+        },
+        "comparisons": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RunComparison"
+          }
+        }
+      },
+      "required": [
+        "kind",
+        "schema_version",
+        "exported_at",
+        "provenance",
+        "units",
+        "examples",
+        "runs",
+        "comparisons"
+      ],
+      "additionalProperties": false
+    }
+  }
+}
