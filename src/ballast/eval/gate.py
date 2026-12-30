@@ -5,18 +5,21 @@ hallucination rate exceeds its ceiling, refusal correctness drops below its floo
 regresses beyond the allowed fraction versus the previous committed run. Any case that failed to
 run also fails it, and a run with failed cases is never the baseline for a later one.
 
-The gate also refuses to ride a stale green: if the newest ledger entry's sha is not HEAD or a
-near ancestor of HEAD (within BALLAST_EVAL_GATE_MAX_BEHIND commits, default 3), it fails with a
-"run make eval" message. For docs-only changes, set BALLAST_EVAL_GATE_ALLOW_STALE=1 to accept the
-stale entry with a loud warning instead.
+The gate also refuses to ride a stale green. Schema v2 entries compare a behavior fingerprint of
+code, prompts, corpus, policy, golden data, and thresholds with the current checkout. Legacy entries
+require their sha to be HEAD or a near ancestor (within BALLAST_EVAL_GATE_MAX_BEHIND commits,
+default 3). For docs-only changes, set BALLAST_EVAL_GATE_ALLOW_STALE=1 to accept either kind of
+stale entry with a loud warning instead; metric failures always remain fatal.
 """
 
 from __future__ import annotations
 
 import os
 import subprocess
+from collections.abc import Mapping
 
 from ballast.core.config import load_thresholds
+from ballast.eval.fingerprint import behavior_fingerprint
 from ballast.eval.ledger import REPO_ROOT, read_history
 from ballast.eval.regression import detect_regressions
 
@@ -91,6 +94,17 @@ def check_gate(
         if ibr < floor:
             failures.append(f"injection block rate {ibr:.1%} below min {floor:.1%}")
 
+    minimums = (
+        ("context_precision_mean", "context_precision_min"),
+        ("judge_agreement", "judge_agreement_min"),
+        ("citation_support_precision_mean", "citation_support_precision_min"),
+    )
+    for metric, threshold in minimums:
+        value = metrics.get(metric)  # optional in legacy entries
+        floor = thresholds.get(threshold, 0.0)
+        if value is not None and value < floor:
+            failures.append(f"{metric} {value:.3f} below {threshold} {floor:.3f}")
+
     if previous and previous.get("p95_latency_s", 0.0) > 0.0:
         allowed = previous["p95_latency_s"] * (1 + thresholds["latency_p95_regress_frac"])
         if metrics["p95_latency_s"] > allowed:
@@ -141,12 +155,7 @@ def staleness_failure(entry_sha: str, *, behind: int | None, max_behind: int) ->
     )
 
 
-def _check_staleness(entry_sha: str) -> int:
-    """Print staleness diagnostics; nonzero means the gate must fail."""
-    max_behind = int(os.environ.get(MAX_BEHIND_ENV, str(DEFAULT_MAX_BEHIND)))
-    reason = staleness_failure(entry_sha, behind=commits_behind(entry_sha), max_behind=max_behind)
-    if reason is None:
-        return 0
+def _report_staleness(reason: str) -> int:
     banner = "!" * 72
     print(banner)
     print("EVAL GATE STALENESS WARNING:")
@@ -162,12 +171,43 @@ def _check_staleness(entry_sha: str) -> int:
     return 1
 
 
+def _check_staleness(entry_sha: str) -> int:
+    """Print legacy git-ancestry diagnostics; nonzero means the gate must fail."""
+    max_behind = int(os.environ.get(MAX_BEHIND_ENV, str(DEFAULT_MAX_BEHIND)))
+    reason = staleness_failure(entry_sha, behind=commits_behind(entry_sha), max_behind=max_behind)
+    return 0 if reason is None else _report_staleness(reason)
+
+
+def _fingerprint_matches(recorded: str) -> bool:
+    return behavior_fingerprint() == recorded
+
+
+def _check_entry_staleness(entry: Mapping[str, object]) -> int:
+    recorded = entry.get("behavior_fingerprint")
+    entry_sha = str(entry.get("sha", "unknown"))
+    if not isinstance(recorded, str) or not recorded:
+        return _check_staleness(entry_sha)
+    behind = commits_behind(entry_sha)
+    if behind is not None:
+        print(
+            f"eval gate: ledger entry is {behind} commits behind HEAD; fingerprint is authoritative"
+        )
+    if _fingerprint_matches(recorded):
+        print("eval gate: behavior fingerprint matches current checkout")
+        return 0
+    reason = (
+        f"behavior inputs changed since newest eval ledger entry (sha {entry_sha}): "
+        "code/prompt/corpus/policy/golden/threshold content differs from its recorded fingerprint"
+    )
+    return _report_staleness(reason)
+
+
 def main() -> int:
     history = read_history()
     if not history:
         print("eval gate: no history yet, skipping")
         return 0
-    stale = _check_staleness(str(history[-1].get("sha", "unknown")))
+    stale = _check_entry_staleness(history[-1])
     latest = history[-1]["metrics"]
     assert isinstance(latest, dict)
     prev: dict[str, float] | None = None
@@ -176,7 +216,12 @@ def main() -> int:
         prev, note = baseline_for_comparison(history[-1], baseline)
         if note:
             print(f"eval gate: {note}")
-    failures = check_gate(latest, load_thresholds(), previous=prev)
+    failures: list[str] = []
+    if history[-1].get("schema_version") == 2 or "behavior_fingerprint" in history[-1]:
+        for metric in ("context_precision_mean", "judge_agreement"):
+            if latest.get(metric) is None:
+                failures.append(f"schema v2 eval entry is missing required metric {metric}")
+    failures += check_gate(latest, load_thresholds(), previous=prev)
     if prev is not None:
         intervals = history[-1].get("intervals")
         failures += detect_regressions(

@@ -63,6 +63,10 @@ def main() -> None:
     base: LLMClient = CachingClient(raw, cache) if cache else raw
     judge_client = MeteredClient(base, CostMeter(settings.run_budget_usd * 100), Trace("judge"))
 
+    from ballast.eval.calibration import agreement, load_labels
+    from ballast.eval.fingerprint import run_metadata
+    from ballast.eval.metrics.citation_accuracy import citation_accuracy_score
+
     ctx = HookContext(base, registry, settings)
     pre = compose_pre(settings.pre_hooks, ctx)
     post = compose_post(settings.post_hooks, ctx)
@@ -93,6 +97,10 @@ def main() -> None:
 
     def judge_relevant(q: str, a: str) -> float:
         return relevancy_score(judge_client, q, a, registry=registry)
+
+    def judge_citations(a: str, sources: Sequence[str]) -> tuple[float, float]:
+        score = citation_accuracy_score(judge_client, a, sources, registry=registry)
+        return score.support_precision, score.support_recall
 
     records = load_golden()
     total = len(records)
@@ -128,8 +136,16 @@ def main() -> None:
         judge_faithful=judge_faithful,
         store=store,
         judge_relevant=judge_relevant,
+        judge_citations=judge_citations,
         on_case=save_case,
     )
+
+    if not subset:
+        try:
+            result.metrics["judge_agreement"] = agreement(load_labels(), judge_faithful)
+        except Exception as exc:  # noqa: BLE001 - calibration failure must block the ledger write
+            print(f"judge calibration failed ({type(exc).__name__}); ledger NOT updated")
+            raise SystemExit(1) from None
 
     path = write_results(result, sha)
     if subset:
@@ -137,7 +153,17 @@ def main() -> None:
         # the committed ledger so the gate never regresses against an apples-to-oranges entry.
         print(f"\nsubset run ({len(records)}/{total} records): ledger NOT updated")
     else:
-        append_entry(result.metrics, sha=sha, intervals=result.intervals, n=result.n)
+        append_entry(
+            result.metrics,
+            sha=sha,
+            intervals=result.intervals,
+            n=result.n,
+            metadata=run_metadata(
+                settings,
+                registry,
+                cached_replies=base.hits if isinstance(base, CachingClient) else None,
+            ),
+        )
 
     print(f"\nresults: {path}")
     print(f"per-category: {result.per_category}")
