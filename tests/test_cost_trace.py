@@ -44,7 +44,7 @@ def test_cost_math_claude_5_5() -> None:
 @pytest.mark.parametrize("model", ["gpt-5.4-mini", "gpt-5.4-mini-2026-03-17"])
 def test_openai_mini_prices_and_context_limits(model: str) -> None:
     assert cost_usd(model, 1_000_000, 1_000_000) == pytest.approx(5.25)
-    assert context_limit_for(model) == 400_000
+    assert context_limit_for(model) == 272_000  # the most input it accepts
 
 
 def test_unknown_model_not_free() -> None:

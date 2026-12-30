@@ -40,8 +40,9 @@ CONTEXT_LIMITS: dict[str, int] = {
     "claude-opus-4-8": 1_000_000,
     "claude-sonnet-4-6": 1_000_000,
     "claude-haiku-4-5-20251001": 200_000,
-    "gpt-5.4-mini": 400_000,
-    "gpt-5.4-mini-2026-03-17": 400_000,
+    # The window is 400,000 tokens, of which at most 272,000 can be input.
+    "gpt-5.4-mini": 272_000,
+    "gpt-5.4-mini-2026-03-17": 272_000,
     "fake-model": 8_000,
 }
 

@@ -3,21 +3,48 @@
 from __future__ import annotations
 
 import json
+import math
 import ssl
 import time
 import urllib.request
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, suppress
+from datetime import UTC
+from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 from typing import Any, BinaryIO, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
 from ballast.core.config import OPENAI_MODELS
-from ballast.core.llm import LLMError, LLMResponse, Message
+from ballast.core.llm import (
+    DEFAULT_MAX_TOKENS,
+    LLMError,
+    LLMIncomplete,
+    LLMRefusal,
+    LLMResponse,
+    Message,
+    attach_partial,
+)
 
 _RESPONSES_URL = "https://api.openai.com/v1/responses"
 _TIMEOUT_SECONDS = 60.0
+
+# OpenAI asks clients to wait at least as long as Retry-After says. A longer wait than this fails
+# the call instead, because retrying sooner would only be refused again.
+_MAX_RETRY_AFTER_SECONDS = 60.0
+
+# Errors that a retry cannot fix: the account is out of credit or at a spending limit.
+_BILLING_ERRORS = frozenset(
+    {
+        "insufficient_quota",
+        "credit_balance_exhausted",
+        "organization_spend_limit_exceeded",
+        "project_spend_limit_exceeded",
+        "api_key_spend_limit_exceeded",
+        "organization_usage_limit_exceeded",
+    }
+)
 
 
 class OpenRequest(Protocol):
@@ -57,7 +84,7 @@ class OpenAIClient:
         *,
         model: str,
         system: str | None = None,
-        max_tokens: int = 1024,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
         temperature: float = 0.0,
     ) -> LLMResponse:
         if model not in OPENAI_MODELS:
@@ -85,12 +112,23 @@ class OpenAIClient:
         for attempt in range(self._max_retries + 1):
             failure = "OpenAI Responses transport failed"
             retry = False
+            delay = 0.5 * 2**attempt
             try:
                 with self._request(request, timeout=_TIMEOUT_SECONDS) as response:
                     body = response.read()
             except HTTPError as exc:
                 failure = f"OpenAI Responses returned HTTP {exc.code}"
                 retry = exc.code == 429 or 500 <= exc.code < 600
+                billing = _billing_error(exc)
+                wait = _retry_after(exc)
+                if billing is not None:
+                    failure += f" ({billing})"
+                    retry = False
+                elif retry and wait is not None:
+                    delay = max(delay, wait)
+                    if delay > _MAX_RETRY_AFTER_SECONDS:
+                        failure += f" and asked for a wait of {delay:.0f} seconds"
+                        retry = False
                 with suppress(OSError):
                     exc.close()
             except URLError as exc:
@@ -100,28 +138,71 @@ class OpenAIClient:
             except (OSError, HTTPException, ValueError):
                 pass
             else:
-                return _parse_response(body)
+                return _read_reply(body, model)
 
             # Raise outside the exception handler to discard the original transport error.
             if not retry or attempt == self._max_retries:
                 raise LLMError(failure)
-            self._sleep(0.5 * 2**attempt)
+            self._sleep(delay)
         raise AssertionError("OpenAI retry loop ended without a result")
 
 
-def _parse_response(body: bytes) -> LLMResponse:
+def _billing_error(exc: HTTPError) -> str | None:
+    """Return the known billing error the service reported, if any, and never other body text."""
+    with suppress(OSError, HTTPException, ValueError, RecursionError):
+        body = json.loads(exc.read())
+        error = body.get("error") if isinstance(body, dict) else None
+        if isinstance(error, dict):
+            for value in (error.get("code"), error.get("type")):
+                if isinstance(value, str) and value in _BILLING_ERRORS:
+                    return value
+    return None
+
+
+def _retry_after(exc: HTTPError) -> float | None:
+    """Seconds to wait, from a Retry-After header in seconds or as an HTTP date."""
+    value = exc.headers.get("Retry-After") if exc.headers else None
+    if value is None:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(value)
+        except ValueError:
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        seconds = when.timestamp() - time.time()
+    return None if math.isnan(seconds) else max(0.0, seconds)
+
+
+def _read_reply(body: bytes, requested: str) -> LLMResponse:
+    """Return a complete reply. The error for any other reply carries the tokens it was billed."""
     try:
         raw = json.loads(body)
     except (ValueError, RecursionError):
         raw = None
     if not isinstance(raw, dict):
         raise LLMError("malformed OpenAI Responses payload")
-    if raw.get("status") != "completed":
-        raise LLMError("OpenAI Responses request did not complete")
+    try:
+        return _parse_response(raw)
+    except LLMError as exc:
+        attach_partial(exc, _billed(raw, requested))
+        raise
 
+
+def _billed(raw: dict[str, Any], requested: str) -> LLMResponse | None:
+    try:
+        input_tokens, output_tokens = _usage(raw)
+    except LLMError:
+        return None
     model = raw.get("model")
-    if not isinstance(model, str) or model not in OPENAI_MODELS:
-        raise LLMError("unexpected OpenAI response model")
+    known = isinstance(model, str) and model in OPENAI_MODELS
+    return LLMResponse("", str(model) if known else requested, input_tokens, output_tokens)
+
+
+def _usage(raw: dict[str, Any]) -> tuple[int, int]:
     usage = raw.get("usage")
     if not isinstance(usage, dict):
         raise LLMError("missing OpenAI token usage")
@@ -131,6 +212,31 @@ def _parse_response(body: bytes) -> LLMResponse:
         raise LLMError("invalid OpenAI token usage")
     if input_tokens < 0 or output_tokens < 0:
         raise LLMError("invalid OpenAI token usage")
+    return input_tokens, output_tokens
+
+
+def _require_completed(raw: dict[str, Any]) -> None:
+    status = raw.get("status")
+    if status == "completed":
+        return
+    if status != "incomplete":
+        raise LLMError("OpenAI Responses request did not complete")
+    details = raw.get("incomplete_details")
+    reason = details.get("reason") if isinstance(details, dict) else None
+    if reason == "content_filter":
+        raise LLMRefusal("OpenAI Responses stopped the reply (content_filter)")
+    if reason == "max_output_tokens":
+        raise LLMIncomplete("OpenAI Responses stopped early (max_output_tokens)")
+    raise LLMIncomplete("OpenAI Responses stopped early")
+
+
+def _parse_response(raw: dict[str, Any]) -> LLMResponse:
+    _require_completed(raw)
+
+    model = raw.get("model")
+    if not isinstance(model, str) or model not in OPENAI_MODELS:
+        raise LLMError("unexpected OpenAI response model")
+    input_tokens, output_tokens = _usage(raw)
 
     output = raw.get("output")
     if not isinstance(output, list):
@@ -148,12 +254,12 @@ def _parse_response(body: bytes) -> LLMResponse:
             if not isinstance(part, dict):
                 raise LLMError("malformed OpenAI Responses content item")
             if part.get("type") == "refusal":
-                raise LLMError("OpenAI Responses returned a refusal")
+                raise LLMRefusal("OpenAI Responses returned a refusal")
             part_text = part.get("text")
             if part.get("type") != "output_text" or not isinstance(part_text, str):
                 raise LLMError("malformed OpenAI Responses content item")
             text.append(part_text)
     output_text = "".join(text)
     if not output_text.strip():
-        raise LLMError("OpenAI Responses returned empty text")
+        raise LLMIncomplete("OpenAI Responses returned empty text")
     return LLMResponse(output_text, model, input_tokens, output_tokens)

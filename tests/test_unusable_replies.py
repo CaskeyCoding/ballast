@@ -29,6 +29,7 @@ from ballast.core.llm import (
     LLMRefusal,
     StreamingClient,
 )
+from ballast.core.openai_client import OpenAIClient
 from ballast.core.trace import MeteredClient, Trace
 from ballast.gateway.gateway import Gateway
 from ballast.gateway.input.advice import AdviceSolicitationGuard
@@ -137,6 +138,7 @@ def test_every_client_uses_the_same_reply_limit() -> None:
         StreamingClient.stream,
         llm.ClaudeClient.complete,
         llm.ClaudeClient.stream,
+        OpenAIClient.complete,
         MeteredClient.complete,
         MeteredClient.stream,
         cache.CachingClient.complete,
