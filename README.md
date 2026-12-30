@@ -40,11 +40,18 @@ The first question reached the app with the email address removed. The second ne
 These two guards match patterns, so they are fast and free but will miss a reworded attack; see
 `docs/injection-defense.md` for the model-backed layers.
 
-To use it in your project, install from GitHub (Python 3.11 or newer), then save and run the code
-above. Ballast is not on PyPI: the `ballast` package there is an unrelated project.
+To use it in your project, install a version-pinned tag from GitHub (Python 3.11 or newer), then
+save and run the code above. The PyPI distribution name is `ballast-llm` (the `ballast` package on
+PyPI is an unrelated project); `pip install ballast-llm==0.1.0` will be available only after PyPI
+publication.
 
-```
-python -m pip install "git+https://github.com/CaskeyCoding/ballast"
+```bash
+# Version-pinned GitHub installs (once tagged)
+python -m pip install "git+https://github.com/CaskeyCoding/ballast@v0.0.2"
+python -m pip install "git+https://github.com/CaskeyCoding/ballast@v0.1.0"
+
+# PyPI install (available only after PyPI publication; import package remains `ballast`)
+python -m pip install "ballast-llm==0.1.0"
 ```
 
 ## What is inside
@@ -224,6 +231,20 @@ separate judge budget, so there is no single dollar cap for the entire eval run.
 
 ## Commands
 
+Once installed (editable or wheel), the unified `ballast` CLI exposes the main workflows directly:
+
+```bash
+ballast --version                                    # print the installed Ballast version
+ballast guard "Reply to pat@example.com" --json      # keyless offline input/policy guardrail check
+ballast ingest --offline --json                      # index corpus/*.md locally with hashing embeddings
+ballast ask "Why does diversification reduce risk?"  # full gateway + RAG (--offline, --corpus, --policy, --provider, --provenance, --stream, --show-trace, --json)
+ballast mcp --offline                                # run the stdio MCP server (when ballast.mcp.server is present)
+ballast eval --limit 5                               # delegate to ballast.eval.run_cli
+ballast guardrail-report                             # delegate to ballast.obs.guardrail_analytics
+```
+
+Makefile targets:
+
 ```bash
 make ask Q="..."   # ask the gateway-wrapped RAG a question (add --show-trace via the module)
 make ingest        # load corpus/*.md into the vector store
@@ -235,12 +256,15 @@ make local-ci      # the merge gate: secret scan, dep audit, ruff, mypy, pytest,
 
 ## Use as a library
 
-Ballast is a package, not just a CLI. "Guard your own function" above shows the install command and
-a complete example. `process` returns the answer, its citations, whether a guardrail blocked it, and
-the full audit trail.
+Ballast is a package, not just a CLI. The PyPI distribution name is `ballast-llm`, while the Python
+import package stays `ballast`. "Guard your own function" above shows the install commands and a
+complete example. `PolicyGuard.from_yaml()` reads the packaged default `policy.yaml` from both
+wheel and editable installs. `process` returns the answer, its citations, whether a guardrail
+blocked it, and the full audit trail.
 
-The full RAG stack below needs a clone and an editable install, because it reads the bundled
-`corpus/` directory. It does not take a different corpus as an argument yet.
+The full RAG stack below needs a clone and an editable install (or an explicit `--corpus` directory
+when invoked through `ballast ask` / `ballast ingest`), because the default `build_gateway` reads
+the bundled `corpus/` directory.
 
 ```python
 from ballast.core.trace import Trace
@@ -280,7 +304,10 @@ are dropped above it), `rerank`, `query_transform` (none | multi_query | hyde), 
 (memory | chroma), `embedder`, `max_retries`, and the gateway hook stack itself (`pre_hooks` / `post_hooks`, composed
 by name via `gateway.compose`). The default pre-hook stack includes both LLM-backed input
 classifiers (`injection-llm`, `advice`); the LLM-backed output guards (`toxicity`, `topicality`) are
-opt-in per deployment via `post_hooks`.
+opt-in per deployment via `post_hooks`. In the unified CLI, `--offline` switches to hashing
+embeddings and deterministic keyless pre-hooks without reading provider credentials, while
+`--corpus`, `--policy`, and `--provider` override per-command paths and provider selection where
+supported.
 
 ## A note on CI
 
