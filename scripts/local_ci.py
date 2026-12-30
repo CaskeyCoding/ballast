@@ -40,8 +40,8 @@ STEPS: list[tuple[str, list[str]]] = [
 ]
 
 LEAK_SCAN_RELAXATION = (
-    "uses public built-in terms only via --builtin-only; "
-    "private .leak_scan_terms is not required or read"
+    "relaxed from fail-closed private-terms scan to --builtin-only "
+    "(private .leak_scan_terms not required)"
 )
 PYTEST_RELAXATION = "strict lockfile version equality via BALLAST_STRICT_LOCK=1 is not applied"
 EVAL_GATE_SKIP = (

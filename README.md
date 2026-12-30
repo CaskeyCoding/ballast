@@ -154,6 +154,15 @@ branch from `main`, and open a pull request against `main`. `CONTRIBUTING.md` co
 run, how a change is reviewed, and how you stay the author of your commit. No hosted service or
 support SLA is offered.
 
+Outside contributors can run all contributor checks with `python scripts/local_ci.py --contributor`
+or `make local-ci-contributor`. The command needs no API key or `.leak_scan_terms`, prints every
+relaxed or skipped check, and makes no paid model calls: the private held-terms leak scan is
+relaxed to `--builtin-only`, strict lockfile pytest is not enforced, and the maintainer eval gate
+is skipped. Without `--contributor`, `python scripts/local_ci.py` and `make local-ci` remain the
+maintainer merge gate. On a fresh clone, the default private-terms leak scan fails closed with
+exit 2 when `.leak_scan_terms` is absent; strict-lock pytest and the maintainer ledger eval gate
+also fail on a normal fresh install.
+
 ## Quickstart
 
 ```bash
@@ -180,14 +189,9 @@ python -m ballast.rag.ask "Should I buy this stock?" --show-trace   # also print
 python -m ballast.core.ingest                                       # load corpus/*.md into the store
 python -m ballast.eval.run_cli --limit 5                            # run part of the golden set
 python -m ballast.obs.guardrail_analytics                           # guardrail JSON + HTML report
-python scripts/local_ci.py --contributor  # contributor checks: no API key, no private terms
+python scripts/local_ci.py --contributor  # contributor checks: secretless, prints relaxed/skipped
 python -m pytest                                                    # the full test suite, no API key needed
 ```
-
-Outside contributors run `python scripts/local_ci.py --contributor`. It prints every relaxed or
-skipped check and never runs a paid evaluation. `python scripts/local_ci.py` without
-`--contributor` and `make local-ci` are the maintainer merge gate and are not expected to pass on a
-fresh fork because of the strict lock, private terms scan, and maintainer ledger freshness check.
 
 Set `BALLAST_STRICT_LOCK=1` to also compare installed versions with `requirements.lock`.
 The local CI gate enables this automatically.
@@ -201,7 +205,7 @@ make eval          # run the golden set, write metrics + append the ledger (LIMI
 make eval-gate     # check the latest eval run against thresholds (exit non-zero on regression)
 make dashboard     # render the metrics trend dashboard to eval/dashboard/index.html
 make local-ci      # maintainer merge gate: scans, lint, mypy, strict pytest, eval gate
-make local-ci-contributor  # secretless contributor checks, with each relaxation reported
+make local-ci-contributor   # contributor checks (no private terms, strict lock or eval gate)
 ```
 
 ## Use as a library

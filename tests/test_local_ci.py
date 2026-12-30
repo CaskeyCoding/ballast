@@ -57,7 +57,7 @@ def _install_fake_run(
     local_ci: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
     failed_argvs: list[list[str]] | None = None,
-    warn_leak_scan: bool = False,
+    fail_closed_leak_scan: bool = False,
 ) -> list[Call]:
     calls: list[Call] = []
     failures = failed_argvs or []
@@ -67,8 +67,12 @@ def _install_fake_run(
     ) -> subprocess.CompletedProcess[list[str]]:
         assert cwd == ROOT
         calls.append((list(argv), None if env is None else dict(env)))
-        if warn_leak_scan and argv == MAINTAINER_STEPS[1][1]:
-            print("leak-scan WARNING: private terms unavailable; continuing")
+        if fail_closed_leak_scan and argv == MAINTAINER_STEPS[1][1]:
+            print(
+                "LEAK SCAN FAILED: .leak_scan_terms is missing; "
+                "the scan cannot prove the tree clean"
+            )
+            return subprocess.CompletedProcess(argv, 2)
         returncode = 1 if list(argv) in failures else 0
         return subprocess.CompletedProcess(argv, returncode)
 
@@ -103,6 +107,7 @@ def test_contributor_happy_path_relaxes_only_documented_checks(
     assert "=== eval gate [SKIPPED] ===" in output
     summary = output.split("Contributor mode relaxed or skipped checks:", 1)[1]
     assert "leak scan" in summary
+    assert "fail-closed private-terms scan" in summary
     assert "--builtin-only" in summary
     assert ".leak_scan_terms" in summary
     assert "pytest" in summary
@@ -146,7 +151,7 @@ def test_default_mode_preserves_maintainer_plan_and_fresh_clone_failures(
         local_ci,
         monkeypatch,
         failed_argvs=[MAINTAINER_STEPS[6][1], MAINTAINER_STEPS[7][1]],
-        warn_leak_scan=True,
+        fail_closed_leak_scan=True,
     )
 
     result = local_ci.main([])
@@ -159,8 +164,8 @@ def test_default_mode_preserves_maintainer_plan_and_fresh_clone_failures(
     assert pytest_env["BALLAST_STRICT_LOCK"] == "1"
     assert calls[7][0] == [sys.executable, "-m", "ballast.eval.gate"]
     output = capsys.readouterr().out
-    assert "leak-scan WARNING" in output
-    assert "local-ci FAILED: pytest, eval gate" in output
+    assert "LEAK SCAN FAILED: .leak_scan_terms is missing" in output
+    assert "local-ci FAILED: leak scan, pytest, eval gate" in output
     assert "Contributor mode relaxed or skipped checks:" not in output
 
 
@@ -235,8 +240,32 @@ def test_contributor_documentation_and_make_target_are_consistent() -> None:
     contributing = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
     makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
 
-    assert "scripts/local_ci.py --contributor" in readme
-    assert "scripts/local_ci.py --contributor" in contributing
+    for document in (readme, contributing):
+        assert "scripts/local_ci.py --contributor" in document
+        assert "make local-ci-contributor" in document
+
+    support_section = re.search(r"## Support and contribution\n(.*?)\n## Quickstart", readme, re.S)
+    assert support_section is not None
+    support_text = support_section.group(1)
+    assert "scripts/local_ci.py --contributor" in support_text
+    assert "make local-ci-contributor" in support_text
+    assert ".leak_scan_terms" in support_text
+    assert "--builtin-only" in support_text
+    assert "strict lockfile pytest" in support_text
+    assert "maintainer eval gate" in support_text
+    assert "fails closed" in support_text
+    assert "exit 2" in support_text
+    assert "fails closed" in contributing
+
+    module_forms = re.search(
+        r"### No `make`\? Use the module forms\n(.*?)\n## Commands", readme, re.S
+    )
+    assert module_forms is not None
+    assert "Outside contributors" not in module_forms.group(1)
+    assert (
+        "python scripts/local_ci.py --contributor  "
+        "# contributor checks: secretless, prints relaxed/skipped" in module_forms.group(1)
+    )
     original_commands = (
         "python scripts/secret_scan.py",
         "python scripts/leak_scan.py --builtin-only",
@@ -254,4 +283,7 @@ def test_contributor_documentation_and_make_target_are_consistent() -> None:
     assert "\tpython scripts/local_ci.py --contributor" in makefile
     commands_block = re.search(r"## Commands\s+```bash\n(.*?)```", readme, re.S)
     assert commands_block is not None
-    assert "make local-ci-contributor" in commands_block.group(1)
+    assert (
+        "make local-ci-contributor   # contributor checks "
+        "(no private terms, strict lock or eval gate)" in commands_block.group(1)
+    )

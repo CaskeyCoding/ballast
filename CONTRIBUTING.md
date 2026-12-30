@@ -40,6 +40,8 @@ Run all contributor checks with one command:
 python scripts/local_ci.py --contributor
 ```
 
+With `make`, `make local-ci-contributor` runs the same command.
+
 Contributor mode relaxes the private held-terms leak scan to `--builtin-only`, does not enforce
 `BALLAST_STRICT_LOCK=1`, and skips the maintainer eval gate. It prints every relaxed or skipped
 check. No API key or `.leak_scan_terms` is needed, and no paid model calls are made.
@@ -62,11 +64,11 @@ To compare installed versions too, set `BALLAST_STRICT_LOCK=1` before running py
 The default maintainer mode of `scripts/local_ci.py` enables this check for its pytest step.
 
 Do not expect `python scripts/local_ci.py` without `--contributor` to pass on your clone. This
-default maintainer mode uses a private terms file for full leak-scan coverage, although the leak
-scan itself warns and continues when that file is absent. Its strict pytest step fails after a
-normal install because package versions differ from `requirements.lock`, and its eval gate fails
-without a current ledger entry from the maintainer's own history. The maintainer runs these checks
-separately and never runs outside code in a folder that holds the private terms file.
+default maintainer mode fails closed with exit 2 when its private-terms leak scan has no
+`.leak_scan_terms` file. Its strict pytest step also fails after a normal install because package
+versions differ from `requirements.lock`, and its maintainer ledger eval gate fails without a
+current entry from the maintainer's own history. The maintainer runs these checks separately and
+never runs outside code in a folder that holds the private terms file.
 
 ### Review and merge
 
