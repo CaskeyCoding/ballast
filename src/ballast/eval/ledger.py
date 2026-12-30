@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime
 import json
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -37,7 +38,12 @@ def append_entry(
     timestamp: str | None = None,
     intervals: dict[str, list[float]] | None = None,
     n: int | None = None,
+    metadata: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
+    if metadata is not None:
+        reserved = {"sha", "timestamp", "metrics", "intervals", "n"} & metadata.keys()
+        if reserved:
+            raise ValueError(f"metadata contains reserved ledger keys: {sorted(reserved)}")
     entry: dict[str, object] = {
         "sha": sha or git_sha(),
         "timestamp": timestamp or datetime.datetime.now(datetime.UTC).isoformat(),
@@ -46,6 +52,8 @@ def append_entry(
     }
     if n is not None:
         entry["n"] = n  # golden-set case count: the gate only compares latency like-for-like
+    if metadata is not None:
+        entry.update(metadata)
     with path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")
     return entry

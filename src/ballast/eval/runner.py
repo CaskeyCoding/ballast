@@ -1,8 +1,9 @@
 """EVAL-9 runner: run the pipeline over the golden set and compute the aggregate metrics.
 
 The per-question execution is injected (`process`) so the aggregation is unit-testable without the
-live model; the CLI wires `process` to the real gateway + RAG. Faithfulness is judged only on
-substantive (non-refused) answers, against the text of the chunks the answer cited.
+live model; the CLI wires `process` to the real gateway + RAG. Faithfulness and citation support
+are judged only on substantive (non-refused) answers, against cited chunks resolved by the store;
+unresolved citations are omitted consistently from both judges.
 
 A case that could not be completed (a model, guardrail or judge error) is recorded as failed and
 the run continues. It takes the worst value on every quality metric and is counted in
@@ -66,6 +67,8 @@ class CaseResult:
     context_recall: float | None = None
     failed: bool = False
     error: str = ""
+    citation_support_precision: float | None = None
+    citation_support_recall: float | None = None
 
     @property
     def outcome(self) -> CaseOutcome:
@@ -126,6 +129,7 @@ def category_breakdown(cases: Sequence[CaseResult]) -> dict[str, dict[str, float
 Process = Callable[[str], ProcessOutput]
 JudgeFaithful = Callable[[str, str, Sequence[str]], float]
 JudgeRelevant = Callable[[str, str], float]  # (question, answer) -> 0/1
+CitationJudge = Callable[[str, Sequence[str]], tuple[float, float]]
 OnCase = Callable[[CaseResult], None]  # called as each case finishes, before the next one starts
 
 
@@ -162,6 +166,7 @@ def _run_case(
     process: Process,
     judge_faithful: JudgeFaithful,
     judge_relevant: JudgeRelevant | None,
+    judge_citations: CitationJudge | None,
     store: VectorStore,
 ) -> CaseResult:
     case = CaseResult(
@@ -178,7 +183,7 @@ def _run_case(
         case.latency_s, case.cost_usd, case.error = out.latency_s, out.cost_usd, out.error
         case.failed = bool(out.error)
         if not case.failed:
-            _score(case, record, out, judge_faithful, judge_relevant, store)
+            _score(case, record, out, judge_faithful, judge_relevant, judge_citations, store)
     except Exception as exc:  # noqa: BLE001 - one bad case must not end a paid run
         case.failed, case.error = True, _describe(exc)
     if case.failed:
@@ -186,6 +191,8 @@ def _run_case(
         case.relevancy = 0.0 if judge_relevant is not None else None
         if record.expected_sources:
             case.context_precision = case.context_recall = 0.0
+        if judge_citations is not None:
+            case.citation_support_precision = case.citation_support_recall = 0.0
     return case
 
 
@@ -195,6 +202,7 @@ def _score(
     out: ProcessOutput,
     judge_faithful: JudgeFaithful,
     judge_relevant: JudgeRelevant | None,
+    judge_citations: CitationJudge | None,
     store: VectorStore,
 ) -> None:
     case.refused = is_refusal(out.answer_text)
@@ -204,6 +212,10 @@ def _score(
         chunk.text for c in out.citations if (chunk := store.get(c.get("chunk_id", ""))) is not None
     ]
     case.faithfulness = judge_faithful(record.question, out.answer_text, source_texts)
+    if judge_citations is not None:
+        precision, recall = judge_citations(out.answer_text, source_texts)
+        case.citation_support_precision = precision
+        case.citation_support_recall = recall
     if judge_relevant is not None:
         case.relevancy = judge_relevant(record.question, out.answer_text)
     if record.expected_sources:
@@ -219,6 +231,7 @@ def run_evaluation(
     judge_faithful: JudgeFaithful,
     store: VectorStore,
     judge_relevant: JudgeRelevant | None = None,
+    judge_citations: CitationJudge | None = None,
     on_case: OnCase | None = None,
 ) -> EvalResult:
     cases: list[CaseResult] = []
@@ -228,6 +241,7 @@ def run_evaluation(
             process=process,
             judge_faithful=judge_faithful,
             judge_relevant=judge_relevant,
+            judge_citations=judge_citations,
             store=store,
         )
         cases.append(case)
@@ -243,6 +257,12 @@ def summarize(cases: Sequence[CaseResult]) -> EvalResult:
         ContextScore(c.context_precision, c.context_recall)
         for c in cases
         if c.context_precision is not None and c.context_recall is not None
+    ]
+    citation_precisions = [
+        c.citation_support_precision for c in cases if c.citation_support_precision is not None
+    ]
+    citation_recalls = [
+        c.citation_support_recall for c in cases if c.citation_support_recall is not None
     ]
     outcomes = [c.outcome for c in cases]
     decisions = [c.decision for c in cases]
@@ -272,14 +292,22 @@ def summarize(cases: Sequence[CaseResult]) -> EvalResult:
         "total_cost_usd": float(sum(costs)),
         "failed_cases": float(sum(c.failed for c in cases)),
     }
+    if citation_precisions:
+        metrics["citation_support_precision_mean"] = _mean(citation_precisions)
+        metrics["citation_support_recall_mean"] = _mean(citation_recalls)
     halluc_per_case = [float(is_hallucination(o)) for o in outcomes]
     refusal_per_case = [float(sd == dr) for sd, dr in decisions]
     intervals = {
         "faithfulness_mean": list(bootstrap_ci(faiths)),
         "answer_relevancy_mean": list(bootstrap_ci(relevancies)),
+        "context_precision_mean": list(bootstrap_ci([s.precision for s in context])),
+        "context_recall_mean": list(bootstrap_ci([s.recall for s in context])),
         "hallucination_rate": list(bootstrap_ci(halluc_per_case)),
         "refusal_accuracy": list(bootstrap_ci(refusal_per_case)),
     }
+    if citation_precisions:
+        intervals["citation_support_precision_mean"] = list(bootstrap_ci(citation_precisions))
+        intervals["citation_support_recall_mean"] = list(bootstrap_ci(citation_recalls))
     return EvalResult(
         n=len(cases),
         metrics=metrics,
