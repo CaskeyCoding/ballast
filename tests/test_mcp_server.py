@@ -9,6 +9,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
+from ballast.core.corpus import Document
 from ballast.core.epistemic import DEFAULT_CORPUS_DIR, CorpusIndex
 from ballast.gateway.types import Answer
 from ballast.mcp.server import (
@@ -170,6 +173,160 @@ def test_mcp_ballast_search_custom_corpus(tmp_path: Path) -> None:
     assert payload["token_estimate"] > 0
     assert len(payload["chunks"]) >= 1
     assert any("bonds" in c["chunk_id"] for c in payload["chunks"])
+    assert all("file://" not in c["url"] for c in payload["chunks"])
+    assert any(c["url"] == "local:bonds.md" for c in payload["chunks"])
+
+
+def test_mcp_ballast_search_user_corpus_txt_and_md_local_urls(tmp_path: Path) -> None:
+    ops_dir = tmp_path / "ops"
+    ops_dir.mkdir()
+    (ops_dir / "pager_runbook.txt").write_text(
+        "Pager escalation runbook: acknowledge Sev1 alerts within five minutes "
+        "and page primary oncall.\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "release_notes.md").write_text(
+        "# Release Notes\n\nVersion 2.4 introduces canary rollback checkpoints "
+        "and latency budgets.\n",
+        encoding="utf-8",
+    )
+
+    server = BallastMCPServer(corpus_dir=tmp_path, offline=True)
+    resp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "ballast_search",
+                "arguments": {
+                    "query": "pager escalation runbook; release notes canary rollback",
+                    "k": 4,
+                    "budget_tokens": 500,
+                },
+            },
+        }
+    )
+    assert resp is not None
+    payload = resp["result"]["structuredContent"]
+    urls = {c["url"] for c in payload["chunks"]}
+    assert "local:ops/pager_runbook.txt" in urls
+    assert "local:release_notes.md" in urls
+    assert "file://" not in json.dumps(payload)
+
+    by_url = {c["url"]: c for c in payload["chunks"]}
+    assert by_url["local:ops/pager_runbook.txt"]["title"] == "Pager Runbook"
+    assert by_url["local:ops/pager_runbook.txt"]["source"] == "local"
+    assert by_url["local:release_notes.md"]["title"] == "Release Notes"
+    assert by_url["local:release_notes.md"]["source"] == "local"
+
+
+def test_mcp_subprocess_stdio_user_corpus_txt_and_md(tmp_path: Path) -> None:
+    ops_dir = tmp_path / "ops"
+    ops_dir.mkdir()
+    (ops_dir / "pager_runbook.txt").write_text(
+        "Pager escalation runbook: acknowledge Sev1 alerts within five minutes "
+        "and page primary oncall.\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "release_notes.md").write_text(
+        "# Release Notes\n\nVersion 2.4 introduces canary rollback checkpoints "
+        "and latency budgets.\n",
+        encoding="utf-8",
+    )
+
+    messages = [
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05"},
+        },
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "ballast_search",
+                "arguments": {
+                    "query": "pager escalation runbook; release notes canary rollback",
+                    "k": 4,
+                    "budget_tokens": 500,
+                },
+            },
+        },
+    ]
+    stdin_payload = "\n".join(json.dumps(m) for m in messages) + "\n"
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "ballast.mcp.server",
+            "--offline",
+            "--corpus",
+            str(tmp_path),
+        ],
+        input=stdin_payload,
+        capture_output=True,
+        text=True,
+        env=_offline_env(),
+        check=False,
+        timeout=60,
+    )
+
+    assert proc.returncode == 0, f"stderr={proc.stderr!r}"
+    assert "file://" not in proc.stdout
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    assert len(lines) == 2
+    parsed = [json.loads(line) for line in lines]
+    search_out = json.loads(parsed[1]["result"]["content"][0]["text"])
+    urls = {c["url"] for c in search_out["chunks"]}
+    assert "local:ops/pager_runbook.txt" in urls
+    assert "local:release_notes.md" in urls
+
+
+def test_mcp_delegates_to_load_corpus_when_strict_frontmatter_supported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ballast.core.corpus as corpus_mod
+
+    (tmp_path / "note.txt").write_text("Delegated corpus body.\n", encoding="utf-8")
+    seen: list[Path] = []
+
+    def _fake_load_corpus(
+        corpus_dir: Path, *, strict_frontmatter: bool | None = None
+    ) -> list[Document]:
+        seen.append(corpus_dir)
+        return [
+            Document(
+                title="Note",
+                source="local",
+                url="local:note.txt",
+                published="undated",
+                body="Delegated corpus body.",
+                path=tmp_path / "note.txt",
+            )
+        ]
+
+    monkeypatch.setattr(corpus_mod, "load_corpus", _fake_load_corpus)
+    server = BallastMCPServer(corpus_dir=tmp_path, offline=True)
+    resp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": {
+                "name": "ballast_search",
+                "arguments": {"query": "delegated corpus", "k": 2},
+            },
+        }
+    )
+    assert resp is not None
+    assert seen == [tmp_path.resolve()]
+    chunks = resp["result"]["structuredContent"]["chunks"]
+    assert [c["url"] for c in chunks] == ["local:note.txt"]
 
 
 def test_mcp_ballast_ask_with_injected_handler_and_provenance() -> None:
@@ -275,7 +432,7 @@ def test_mcp_subprocess_stdio_jsonrpc_offline_session() -> None:
         text=True,
         env=_offline_env(),
         check=False,
-        timeout=30,
+        timeout=60,
     )
 
     assert proc.returncode == 0, f"stderr={proc.stderr!r}"

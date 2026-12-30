@@ -14,8 +14,11 @@ Stdout is strictly reserved for JSON-RPC 2.0 messages; all logs and diagnostics 
 from __future__ import annotations
 
 import argparse
+import importlib
+import inspect
 import json
 import logging
+import re
 import sys
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -24,7 +27,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from ballast.core.chunk import Chunk, chunk_document
-from ballast.core.corpus import Document, load_document
+from ballast.core.corpus import Document
 from ballast.core.embed import HashingEmbedder
 from ballast.core.epistemic import CorpusIndex, EpistemicEnvelope, EpistemicGrade
 from ballast.core.ingest import CORPUS_DIR
@@ -64,38 +67,108 @@ class _IndexedCorpus:
     epistemic_index: CorpusIndex
 
 
-def _load_markdown_documents(corpus_dir: Path) -> list[Document]:
-    """Load markdown files from `corpus_dir`, synthesizing fallback metadata when absent."""
+_H1_RE = re.compile(r"^#\s+(.+?)\s*$")
+_SUPPORTED_CORPUS_SUFFIXES = frozenset({".md", ".txt"})
+
+
+def _split_frontmatter_stdlib(text: str) -> tuple[dict[str, str], str]:
+    """Parse simple YAML-style key/value frontmatter using pure stdlib."""
+    stripped = text.lstrip()
+    if not stripped.startswith("---"):
+        return {}, text.strip()
+    parts = stripped.split("---", 2)
+    if len(parts) < 3:
+        return {}, text.strip()
+    meta: dict[str, str] = {}
+    for raw_line in parts[1].splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        clean_value = value.strip()
+        if len(clean_value) >= 2 and clean_value[0] == clean_value[-1] and clean_value[0] in "'\"":
+            clean_value = clean_value[1:-1]
+        meta[key.strip()] = clean_value
+    return meta, parts[2].strip()
+
+
+def _humanize_stem(stem: str) -> str:
+    cleaned = re.sub(r"[_-]+", " ", stem).strip()
+    return cleaned.title() if cleaned else stem
+
+
+def _first_markdown_h1(body: str) -> str | None:
+    for line in body.splitlines():
+        match = _H1_RE.match(line.strip())
+        if match:
+            return match.group(1).strip()
+    return None
+
+
+def _is_user_corpus_file(path: Path, rel_path: Path) -> bool:
+    if not path.is_file():
+        return False
+    if path.suffix.lower() not in _SUPPORTED_CORPUS_SUFFIXES:
+        return False
+    if path.name.lower() == "readme.md" or path.name.startswith("_"):
+        return False
+    return not any(part.startswith(".") for part in rel_path.parts)
+
+
+def _load_corpus_documents(corpus_dir: Path) -> list[Document]:
+    """Load bundled or external user `.md`/`.txt` corpora with portable `local:` provenance."""
     if not corpus_dir.is_dir():
         raise ValueError(f"corpus directory does not exist: {corpus_dir}")
-    paths = [
-        p
-        for p in sorted(corpus_dir.glob("*.md"))
-        if p.name.lower() != "readme.md" and not p.name.startswith("_")
-    ]
-    if not paths:
-        raise ValueError(f"no corpus markdown files found under {corpus_dir}")
+
+    corpus_mod = importlib.import_module("ballast.core.corpus")
+    load_corpus_fn = corpus_mod.load_corpus
+    if "strict_frontmatter" in inspect.signature(load_corpus_fn).parameters:
+        return list(load_corpus_fn(corpus_dir))
+
+    resolved_root = corpus_dir.resolve()
+    if resolved_root == CORPUS_DIR.resolve():
+        return list(load_corpus_fn(corpus_dir))
+
+    candidates: list[tuple[str, Path]] = []
+    for path in resolved_root.rglob("*"):
+        rel = path.relative_to(resolved_root)
+        if _is_user_corpus_file(path, rel):
+            candidates.append((rel.as_posix(), path))
+    candidates.sort(key=lambda item: item[0])
+
+    if not candidates:
+        raise ValueError(f"no corpus documents (.md, .txt) found under {corpus_dir}")
+
     docs: list[Document] = []
-    for path in paths:
-        try:
-            docs.append(load_document(path))
-        except ValueError:
-            body = path.read_text(encoding="utf-8").strip()
-            docs.append(
-                Document(
-                    title=path.stem,
-                    source=path.stem,
-                    url=path.resolve().as_uri(),
-                    published="local",
-                    body=body,
-                    path=path,
-                )
+    for rel_posix, path in candidates:
+        raw_text = path.read_text(encoding="utf-8")
+        is_markdown = path.suffix.lower() == ".md"
+        if is_markdown:
+            meta, body = _split_frontmatter_stdlib(raw_text)
+        else:
+            meta, body = {}, raw_text.strip()
+
+        title = meta.get("title") or (
+            (_first_markdown_h1(body) if is_markdown else None) or _humanize_stem(path.stem)
+        )
+        source = meta.get("source") or "local"
+        published = meta.get("published") or "undated"
+        url = meta.get("url") or f"local:{rel_posix}"
+        docs.append(
+            Document(
+                title=title,
+                source=source,
+                url=url,
+                published=published,
+                body=body,
+                path=path,
             )
+        )
     return docs
 
 
 def _index_corpus_dir(corpus_dir: Path) -> _IndexedCorpus:
-    docs = _load_markdown_documents(corpus_dir)
+    docs = _load_corpus_documents(corpus_dir)
     chunks: list[Chunk] = []
     for doc in docs:
         chunks.extend(chunk_document(doc))
@@ -221,7 +294,10 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     },
                     "corpus_dir": {
                         "type": "string",
-                        "description": "Optional directory of markdown documents to search.",
+                        "description": (
+                            "Optional directory of markdown or text (.md, .txt) "
+                            "documents to search."
+                        ),
                     },
                 },
                 "required": ["query"],
@@ -687,7 +763,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--corpus",
         type=Path,
         default=None,
-        help="Path to corpus directory of markdown documents (defaults to bundled corpus/).",
+        help=(
+            "Path to corpus directory of markdown or text (.md, .txt) documents "
+            "(defaults to bundled corpus/)."
+        ),
     )
     parser.add_argument(
         "--policy",
