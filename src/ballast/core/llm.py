@@ -154,11 +154,39 @@ class ClaudeClient:
             kwargs["system"] = system
         try:
             with self._client.messages.stream(**kwargs) as stream:
-                yield from stream.text_stream
-                final = stream.get_final_message()
+                try:
+                    yield from stream.text_stream
+                    final = stream.get_final_message()
+                except BaseException as exc:  # includes GeneratorExit, when the caller stops early
+                    attach_partial(exc, _partial_response(stream, model))
+                    raise
                 return _parse_response(final, model)
         except Exception as exc:  # noqa: BLE001 - normalize to our typed error
-            raise LLMError(f"streaming failed for model {model!r}: {exc}") from exc
+            error = LLMError(f"streaming failed for model {model!r}: {exc}")
+            attach_partial(error, partial_of(exc))
+            raise error from exc
+
+
+def attach_partial(exc: BaseException, partial: LLMResponse | None) -> None:
+    """Let the exception that ends a stream carry what the stream had used by then.
+
+    An interrupted generator cannot return a value, so this is how a streaming client tells
+    `MeteredClient` about the tokens it already spent.
+    """
+    exc.__dict__["partial_response"] = partial
+
+
+def partial_of(exc: BaseException) -> LLMResponse | None:
+    partial = getattr(exc, "partial_response", None)
+    return partial if isinstance(partial, LLMResponse) else None
+
+
+def _partial_response(stream: Any, model: str) -> LLMResponse | None:
+    """What the SDK knows about an unfinished message, or None before its first event."""
+    try:
+        return _parse_response(stream.current_message_snapshot, model)
+    except Exception:  # noqa: BLE001 - never replace the error that ended the stream
+        return None
 
 
 def _parse_response(raw: Any, model: str) -> LLMResponse:

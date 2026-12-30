@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -162,3 +163,129 @@ def test_claude_stream_wraps_final_message_failure() -> None:
     with pytest.raises(LLMError, match="streaming failed.*final message unavailable") as raised:
         next(stream)
     assert raised.value.__cause__ is failure
+
+
+MODEL = "claude-haiku-4-5-20251001"
+QUESTION = [{"role": "user", "content": "hello there"}]
+
+
+def _claude(
+    chunks: list[str | Exception], *, usage: tuple[int, int] | None = (1000, 1)
+) -> ClaudeClient:
+    """A ClaudeClient over a fake SDK stream. The usage is what the SDK knows before the end."""
+
+    class Stream:
+        def __init__(self) -> None:
+            self.text_stream = self._text()
+
+        def _text(self) -> Iterator[str]:
+            for chunk in chunks:
+                if isinstance(chunk, Exception):
+                    raise chunk
+                yield chunk
+
+        @property
+        def current_message_snapshot(self) -> Any:
+            assert usage is not None, "no message_start event yet"
+            tokens = SimpleNamespace(input_tokens=usage[0], output_tokens=usage[1])
+            return SimpleNamespace(content=[], model=MODEL, usage=tokens)
+
+        def get_final_message(self) -> Any:
+            tokens = SimpleNamespace(input_tokens=1000, output_tokens=500)
+            return SimpleNamespace(content=[], model=MODEL, usage=tokens, stop_reason="end_turn")
+
+    @contextmanager
+    def sdk_stream(**_: Any) -> Iterator[Stream]:
+        yield Stream()
+
+    sdk = SimpleNamespace(messages=SimpleNamespace(stream=sdk_stream))
+    return ClaudeClient("sk-test", client_factory=lambda _key: sdk)
+
+
+def _metered(base: Any, cap_usd: float = 1.0) -> tuple[MeteredClient, CostMeter, Trace]:
+    meter, trace = CostMeter(cap_usd=cap_usd), Trace(run_id="partial")
+    return MeteredClient(base, meter, trace), meter, trace
+
+
+def test_closing_a_stream_early_records_partial_usage_once() -> None:
+    client, meter, trace = _metered(_claude(["Hel", "lo"]))
+    stream = client.stream(QUESTION, model=MODEL)
+    assert next(stream) == "Hel"
+    stream.close()
+    stream.close()
+
+    (call,) = trace.calls
+    assert (call.model, call.input_tokens, call.output_tokens) == (MODEL, 1000, 1)
+    assert call.partial is True
+    assert meter.spent_usd == call.cost_usd == cost_usd(MODEL, 1000, 1)
+
+
+def test_dropping_a_stream_without_closing_it_records_partial_usage() -> None:
+    client, _, trace = _metered(_claude(["Hel", "lo"]))
+    for _chunk in client.stream(QUESTION, model=MODEL):
+        break
+    gc.collect()
+    assert [call.input_tokens for call in trace.calls] == [1000]
+
+
+def test_a_stream_that_fails_partway_records_partial_usage_and_keeps_its_error() -> None:
+    failure = ConnectionError("connection reset")
+    client, meter, trace = _metered(_claude(["Hel", failure]))
+    stream = client.stream(QUESTION, model=MODEL)
+    assert next(stream) == "Hel"
+    with pytest.raises(LLMError, match="streaming failed.*connection reset") as raised:
+        next(stream)
+
+    assert raised.value.__cause__ is failure
+    (call,) = trace.calls
+    assert (call.input_tokens, call.partial) == (1000, True)
+    assert meter.spent_usd == call.cost_usd > 0
+
+
+def test_received_text_raises_an_output_count_the_service_has_not_updated_yet() -> None:
+    # Output usage only arrives near the end, so a long partial answer still reports 1 token.
+    client, _, trace = _metered(_claude(["x" * 4000, "more"]))
+    stream = client.stream(QUESTION, model=MODEL)
+    next(stream)
+    stream.close()
+    assert trace.calls[0].output_tokens == 1000
+
+
+def test_abandoned_streams_count_toward_the_budget() -> None:
+    client, meter, trace = _metered(_claude(["Hel", "lo"]), cap_usd=0.0015)
+    started = 0
+    with pytest.raises(BudgetExceeded):
+        for _ in range(20):
+            stream = client.stream(QUESTION, model=MODEL)
+            next(stream)
+            started += 1
+            stream.close()
+    assert started == len(trace.calls) == 2  # each costs just over 0.001, so the third is refused
+    assert meter.spent_usd == pytest.approx(2 * cost_usd(MODEL, 1000, 1))
+
+
+def test_usage_is_estimated_when_the_client_reports_none() -> None:
+    client, _, trace = _metered(FakeLLMClient(["a grounded reply"]))
+    stream = client.stream(QUESTION, model=MODEL, system="be precise")
+    assert next(stream) == "a ground"
+    stream.close()
+    (call,) = trace.calls
+    assert (call.input_tokens, call.output_tokens, call.partial) == (5, 2, True)
+
+
+def test_a_stream_that_never_produced_anything_records_nothing() -> None:
+    client, meter, trace = _metered(_claude([ConnectionError("refused")], usage=None))
+    client.stream(QUESTION, model=MODEL).close()  # never started, so no request was made
+    with pytest.raises(LLMError, match="refused"):
+        next(client.stream(QUESTION, model=MODEL))
+    assert trace.calls == []
+    assert meter.spent_usd == 0.0
+
+
+def test_a_finished_stream_is_recorded_once_with_its_final_usage() -> None:
+    client, _, trace = _metered(_claude(["Hel", "lo"]))
+    stream = client.stream(QUESTION, model=MODEL)
+    _exhaust(stream)
+    stream.close()
+    (call,) = trace.calls
+    assert (call.input_tokens, call.output_tokens, call.partial) == (1000, 500, False)

@@ -11,13 +11,21 @@ and tracing are automatic rather than something each node must remember to do.
 
 from __future__ import annotations
 
+import contextlib
 import time
 from collections.abc import Callable, Generator, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from ballast.core.cost import CostMeter
-from ballast.core.llm import LLMClient, LLMError, LLMResponse, Message, StreamingClient
+from ballast.core.llm import (
+    LLMClient,
+    LLMError,
+    LLMResponse,
+    Message,
+    StreamingClient,
+    partial_of,
+)
 from ballast.core.redact import redact
 
 
@@ -28,6 +36,7 @@ class LLMCall:
     output_tokens: int
     cost_usd: float
     latency_s: float
+    partial: bool = False  # the stream was closed or failed early, so tokens may be estimated
 
 
 @dataclass
@@ -145,17 +154,46 @@ class MeteredClient:
         max_tokens: int = 1024,
         temperature: float = 0.0,
     ) -> Generator[str, None, LLMResponse]:
+        """Stream a reply and record its usage, even if it is closed early or fails partway.
+
+        Limits: the service reports output tokens only near the end of a stream, so an interrupted
+        one is recorded with the larger of that count and an estimate from the text received. It can
+        still be billed for more, because the service may have written text that never arrived.
+        Latency includes any time the caller spends between chunks.
+        """
         self._meter.check()
         if not isinstance(self._base, StreamingClient):
             raise LLMError("base client does not support streaming")
         start = self._clock()
-        resp = yield from self._base.stream(
+        inner = self._base.stream(
             messages,
             model=model,
             system=system,
             max_tokens=max_tokens,
             temperature=temperature,
         )
+        received: list[str] = []
+        try:
+            while True:
+                try:
+                    chunk = next(inner)
+                except StopIteration as finished:
+                    resp: LLMResponse = finished.value
+                    break
+                received.append(chunk)
+                try:
+                    yield chunk
+                except BaseException as exc:
+                    # Stop the base stream too, so it closes its connection and reports its usage.
+                    with contextlib.suppress(StopIteration):
+                        inner.throw(exc)
+                    raise
+        except BaseException as exc:
+            prompt = (system or "") + "".join(m.get("content", "") for m in messages)
+            self._record_partial(
+                partial_of(exc), model, prompt, received, latency_s=self._clock() - start
+            )
+            raise
         latency = self._clock() - start
         cost = self._meter.add(resp.model, resp.input_tokens, resp.output_tokens)
         self._trace.record_call(
@@ -168,3 +206,30 @@ class MeteredClient:
             )
         )
         return resp
+
+    def _record_partial(
+        self,
+        partial: LLMResponse | None,
+        model: str,
+        prompt: str,
+        received: list[str],
+        *,
+        latency_s: float,
+    ) -> None:
+        if partial is None and not received:
+            return  # nothing came back, so there is no usage to record (the same as `complete`)
+        output_tokens = _estimate_tokens("".join(received))
+        if partial is None:
+            input_tokens = _estimate_tokens(prompt)
+        else:
+            model, input_tokens = partial.model, partial.input_tokens
+            output_tokens = max(partial.output_tokens, output_tokens)
+        cost = self._meter.add(model, input_tokens, output_tokens)
+        self._trace.record_call(
+            LLMCall(model, input_tokens, output_tokens, cost, latency_s, partial=True)
+        )
+
+
+def _estimate_tokens(text: str) -> int:
+    """Roughly four characters per token, for streams whose real count never arrived."""
+    return len(text) // 4

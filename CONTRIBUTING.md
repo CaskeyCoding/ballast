@@ -51,19 +51,20 @@ To compare installed versions too, set `BALLAST_STRICT_LOCK=1` before running py
 `scripts/local_ci.py` enables this check for its pytest step.
 
 Do not expect `python scripts/local_ci.py` to pass on your clone. Its leak scan needs a private
-terms file and its eval gate expects a ledger entry from the maintainer's own history. The
-maintainer runs these checks separately and never runs outside code in a folder that holds the
-private terms file.
+terms file, its eval gate expects a ledger entry from the maintainer's own history, and its strict
+pytest step fails after a normal install because its package versions differ
+from `requirements.lock`. The maintainer runs these checks separately and never runs outside code in a
+folder that holds the private terms file.
 
 ### Review and merge
 
 1. The maintainer reads the whole diff before running any of it, then runs the checks in a separate
    clone that holds no credentials. This repository has no GitHub Actions workflow, so do not expect
    automatic checks on your pull request.
-2. The maintainer runs the private leak scan, the full tests with the versions in
-   `requirements.lock`, and a live model evaluation if the change needs one (see "When a live
-   evaluation is needed"). You never need to pay for one. `PUBLISHING.md` has the safe steps for each,
-   under "Review an outside pull request".
+2. The maintainer runs the private leak scan, the full tests with `BALLAST_STRICT_LOCK=1` and the
+   versions in `requirements.lock`, and a live model evaluation if the change needs one (see "When a
+   live evaluation is needed"). You never need to pay for one. `PUBLISHING.md` has the safe steps for
+   each, under "Review an outside pull request".
 3. Requested changes go on the pull request. There is no promised response time.
 4. An accepted pull request is squash-merged into `main` on GitHub. You are the author of that
    commit, and co-authors keep their `Co-authored-by` lines. To keep your email address private, turn
