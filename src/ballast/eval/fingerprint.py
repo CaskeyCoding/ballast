@@ -33,8 +33,8 @@ def _behavior_paths(root: Path) -> list[Path]:
     ]
     paths.extend(
         path
-        for path in (root / "corpus").glob("**/*")
-        if path.is_file() and path.suffix in {".md", ".txt"}
+        for path in (root / "corpus").glob("*.md")
+        if path.is_file() and path.name.lower() != "readme.md" and not path.name.startswith("_")
     )
     explicit = (root / "eval" / "golden.jsonl", root / "thresholds.yaml")
     paths.extend(path for path in explicit if path.is_file())

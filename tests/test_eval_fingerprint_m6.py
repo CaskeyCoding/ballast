@@ -10,6 +10,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from ballast.core.config import ModelRegistry
+from ballast.core.corpus import load_corpus
 from ballast.eval.ledger import append_entry, read_history
 
 
@@ -23,11 +24,26 @@ def _write(root: Path, relative: str, content: str) -> None:
     path.write_text(content, encoding="utf-8")
 
 
+def _corpus_document(title: str, body: str) -> str:
+    return (
+        "---\n"
+        f"title: {title}\n"
+        "source: Example\n"
+        "url: https://example.com/corpus\n"
+        "published: 2026-01-01\n"
+        "---\n"
+        f"{body}\n"
+    )
+
+
 def _behavior_tree(root: Path) -> None:
     _write(root, "src/ballast/rag/grader.py", "GRADER_PROMPT = 'grounded'\n")
     _write(root, "src/ballast/gateway/policy.yaml", "advice: block\n")
-    _write(root, "corpus/diversification.md", "Diversification spreads risk.\n")
-    _write(root, "corpus/notes.txt", "A text corpus input.\n")
+    _write(
+        root,
+        "corpus/diversification.md",
+        _corpus_document("Diversification", "Diversification spreads risk."),
+    )
     _write(root, "eval/golden.jsonl", '{"id": "q1"}\n')
     _write(root, "thresholds.yaml", "hallucination_rate_max: 0.05\n")
     _write(root, "README.md", "Documentation only.\n")
@@ -42,7 +58,9 @@ def test_same_content_in_different_roots_has_identical_fingerprint(tmp_path: Pat
     _behavior_tree(second)
 
     module = _fingerprint()
-    assert module.behavior_fingerprint(first) == module.behavior_fingerprint(second)
+    fingerprint = module.behavior_fingerprint(first)
+    assert module.behavior_fingerprint(first) == fingerprint
+    assert module.behavior_fingerprint(second) == fingerprint
 
 
 def test_docs_tests_and_ledger_do_not_change_fingerprint(tmp_path: Path) -> None:
@@ -66,8 +84,6 @@ def test_docs_tests_and_ledger_do_not_change_fingerprint(tmp_path: Path) -> None
     [
         ("src/ballast/rag/grader.py", "GRADER_PROMPT = 'stricter'\n"),
         ("src/ballast/gateway/policy.yaml", "advice: allow\n"),
-        ("corpus/diversification.md", "Diversification changes risk.\n"),
-        ("corpus/notes.txt", "Changed text corpus input.\n"),
         ("eval/golden.jsonl", '{"id": "q2"}\n'),
         ("thresholds.yaml", "hallucination_rate_max: 0.04\n"),
     ],
@@ -82,6 +98,72 @@ def test_behavior_input_change_changes_fingerprint(
     _write(tmp_path, relative, changed)
 
     assert module.behavior_fingerprint(tmp_path) != before
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "corpus/README.md",
+        "corpus/readme.md",
+        "corpus/_scratch.md",
+        "corpus/notes.txt",
+        "corpus/nested/scratch.md",
+    ],
+    ids=["readme", "readme-lowercase", "underscore", "text", "nested"],
+)
+def test_ignored_corpus_files_do_not_change_fingerprint(tmp_path: Path, relative: str) -> None:
+    _behavior_tree(tmp_path)
+    module = _fingerprint()
+    before = module.behavior_fingerprint(tmp_path)
+
+    _write(tmp_path, relative, "Draft corpus notes.\n")
+    assert module.behavior_fingerprint(tmp_path) == before
+
+    _write(tmp_path, relative, "Updated draft corpus notes.\n")
+    assert module.behavior_fingerprint(tmp_path) == before
+
+
+def test_top_level_corpus_body_and_frontmatter_changes_change_fingerprint(
+    tmp_path: Path,
+) -> None:
+    _behavior_tree(tmp_path)
+    module = _fingerprint()
+    before = module.behavior_fingerprint(tmp_path)
+
+    _write(
+        tmp_path,
+        "corpus/diversification.md",
+        _corpus_document("Diversification", "Diversification changes risk."),
+    )
+    body_changed = module.behavior_fingerprint(tmp_path)
+    assert body_changed != before
+
+    _write(
+        tmp_path,
+        "corpus/diversification.md",
+        _corpus_document("Spreading risk", "Diversification spreads risk."),
+    )
+    frontmatter_changed = module.behavior_fingerprint(tmp_path)
+    assert frontmatter_changed != before
+    assert frontmatter_changed != body_changed
+
+
+def test_new_top_level_corpus_document_changes_fingerprint_and_loader_set(
+    tmp_path: Path,
+) -> None:
+    _behavior_tree(tmp_path)
+    module = _fingerprint()
+    before = module.behavior_fingerprint(tmp_path)
+    before_count = len(load_corpus(tmp_path / "corpus"))
+
+    _write(
+        tmp_path,
+        "corpus/new-method.md",
+        _corpus_document("New method", "A new method for diversification."),
+    )
+
+    assert module.behavior_fingerprint(tmp_path) != before
+    assert len(load_corpus(tmp_path / "corpus")) == before_count + 1
 
 
 def _settings() -> SimpleNamespace:
