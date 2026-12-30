@@ -85,6 +85,21 @@ def test_env_first_never_probes_aws_when_secret_id_is_none(
     )  # type: ignore[call-arg]
     assert with_both.resolve_api_key(fetch=_fail) == "fake-ambient-key"
 
+    # Under credential_source="env_only", missing env key forbids AWS even if secret_id is set
+    # and reports credential_source='env_only' without suggesting any *_SECRET_ID.
+    env_only = Settings(
+        _env_file=None,
+        llm_provider=provider,
+        credential_source="env_only",
+        **{secret_field: "explicit/secret-id"},
+    )  # type: ignore[call-arg]
+    with pytest.raises(RuntimeError, match="env_only") as env_only_exc:
+        env_only.resolve_api_key(fetch=_fail)
+    env_only_msg = str(env_only_exc.value)
+    assert env_var in env_only_msg
+    assert "Settings.offline()" in env_only_msg
+    assert "SECRET_ID" not in env_only_msg
+
 
 @pytest.mark.parametrize(
     ("provider", "secret_field", "secret_id", "payload"),

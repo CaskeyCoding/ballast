@@ -416,7 +416,13 @@ class Settings(BaseSettings):
                 if not stripped_key:
                     raise RuntimeError(f"{label} API key resolved to an empty value.")
                 return stripped_key
-            if self.credential_source == "env_only" or not secret_id_clean:
+            if self.credential_source == "env_only":
+                raise RuntimeError(
+                    f"no API key configured for provider {target!r} "
+                    f"(credential_source='env_only'): set {env_var}, "
+                    "or run offline without keys via Settings.offline()."
+                )
+            if not secret_id_clean:
                 raise RuntimeError(
                     f"no API key configured for provider {target!r}: set {env_var} "
                     f"(or opt into AWS Secrets Manager with {secret_env_var}), "
