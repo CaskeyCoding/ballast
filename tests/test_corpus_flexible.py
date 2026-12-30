@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -9,6 +12,7 @@ import pytest
 from ballast.core import corpus as corpus_mod
 from ballast.core.corpus import (
     BUNDLED_CORPUS_DIR,
+    iter_corpus_paths,
     load_corpus,
     load_document,
     resolve_strict_frontmatter,
@@ -161,3 +165,92 @@ def test_ingest_and_retrieve_user_txt_and_md_cites_local_relpath(tmp_path: Path)
     assert md_hits
     assert md_hits[0].chunk.url == "local:guides/backups.md"
     assert md_hits[0].chunk.title == "Backup Verification"
+
+
+def test_out_of_tree_directory_junction_is_skipped_without_crash_or_leak(tmp_path: Path) -> None:
+    corpus_dir = tmp_path / "corpus_root"
+    outside_dir = tmp_path / "outside_secrets"
+    corpus_dir.mkdir()
+    outside_dir.mkdir()
+
+    (corpus_dir / "inside.txt").write_text("Approved in-tree handbook content.", encoding="utf-8")
+    (outside_dir / "leaked.txt").write_text("TOP SECRET OUTSIDE CONTENT", encoding="utf-8")
+    (outside_dir / "leaked.md").write_text(
+        "# Secret\n\nDo not index outside files.", encoding="utf-8"
+    )
+
+    junction = corpus_dir / "linked_outside"
+    if sys.platform == "win32":
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junction), str(outside_dir)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    else:
+        junction.symlink_to(outside_dir, target_is_directory=True)
+
+    try:
+        paths = iter_corpus_paths(corpus_dir)
+        assert [p.name for p in paths] == ["inside.txt"]
+
+        docs = load_corpus(corpus_dir)
+        assert [d.url for d in docs] == ["local:inside.txt"]
+        assert all("TOP SECRET" not in d.body for d in docs)
+    finally:
+        if sys.platform == "win32":
+            os.rmdir(junction)
+        else:
+            junction.unlink()
+
+
+def test_out_of_tree_file_symlink_simulated_via_resolve_is_skipped_and_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    corpus_dir = tmp_path / "corpus_root"
+    outside_dir = tmp_path / "outside_target"
+    corpus_dir.mkdir()
+    outside_dir.mkdir()
+
+    in_tree = corpus_dir / "safe.md"
+    in_tree.write_text("# Safe Doc\n\nIn-tree knowledge.", encoding="utf-8")
+    escaped_entry = corpus_dir / "escaped_link.txt"
+    escaped_entry.write_text("placeholder", encoding="utf-8")
+    outside_target = outside_dir / "private.txt"
+    outside_target.write_text("OUTSIDE PRIVATE TEXT", encoding="utf-8")
+
+    real_resolve = Path.resolve
+    escaped_real = real_resolve(escaped_entry)
+    outside_real = real_resolve(outside_target)
+
+    def fake_resolve(self: Path, strict: bool = False) -> Path:
+        resolved = real_resolve(self, strict=strict)
+        if resolved == escaped_real:
+            return outside_real
+        return resolved
+
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+
+    paths = iter_corpus_paths(corpus_dir)
+    assert [p.name for p in paths] == ["safe.md"]
+
+    docs = load_corpus(corpus_dir)
+    assert [d.url for d in docs] == ["local:safe.md"]
+    assert all("OUTSIDE PRIVATE" not in d.body for d in docs)
+
+    with pytest.raises(ValueError, match="outside corpus_dir"):
+        load_document(escaped_entry, strict_frontmatter=False, corpus_dir=corpus_dir)
+
+
+def test_bundled_corpus_returns_exact_24_sorted_documents() -> None:
+    paths = iter_corpus_paths(BUNDLED_CORPUS_DIR)
+    docs = load_corpus(BUNDLED_CORPUS_DIR)
+    expected_names = sorted(
+        p.name
+        for p in BUNDLED_CORPUS_DIR.glob("*.md")
+        if p.name.lower() != "readme.md" and not p.name.startswith("_")
+    )
+    assert len(paths) == 24
+    assert len(docs) == 24
+    assert [p.name for p in paths] == expected_names
+    assert [d.path.name for d in docs] == expected_names

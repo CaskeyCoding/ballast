@@ -73,12 +73,24 @@ def _first_markdown_heading(body: str) -> str | None:
     return None
 
 
+def _resolved_relative(path: Path, resolved_root: Path) -> Path | None:
+    """Return `path.resolve()` relative to `resolved_root`, or None if outside or unresolvable."""
+    try:
+        return path.resolve().relative_to(resolved_root)
+    except (OSError, ValueError):
+        return None
+
+
 def _relative_posix(path: Path, corpus_dir: Path | None) -> str:
     if corpus_dir is not None:
         try:
-            return path.resolve().relative_to(corpus_dir.resolve()).as_posix()
-        except ValueError:
-            pass
+            resolved_root = corpus_dir.resolve()
+        except OSError as exc:
+            raise ValueError(f"{path.name} resolves outside corpus_dir") from exc
+        rel = _resolved_relative(path, resolved_root)
+        if rel is None:
+            raise ValueError(f"{path.name} resolves outside corpus_dir")
+        return rel.as_posix()
     return path.name
 
 
@@ -101,6 +113,9 @@ def load_document(
     corpus_dir: Path | None = None,
 ) -> Document:
     doc_path = Path(path)
+    rel_posix: str | None = None
+    if corpus_dir is not None:
+        rel_posix = _relative_posix(doc_path, corpus_dir)
     meta, body = _split_frontmatter(doc_path.read_text(encoding="utf-8-sig"))
     if strict_frontmatter:
         missing = [f for f in REQUIRED_FIELDS if not meta.get(f)]
@@ -117,7 +132,8 @@ def load_document(
             path=doc_path,
         )
 
-    rel_posix = _relative_posix(doc_path, corpus_dir)
+    if rel_posix is None:
+        rel_posix = doc_path.name
     title = meta.get("title")
     if not title:
         if doc_path.suffix.lower() == ".md":
@@ -136,7 +152,10 @@ def load_document(
 
 def _is_content(path: Path, corpus_dir: Path | None = None) -> bool:
     # README and underscore/dot-prefixed files or dirs are docs/metadata, not knowledge to ingest.
-    if not path.is_file():
+    try:
+        if not path.is_file():
+            return False
+    except OSError:
         return False
     if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
         return False
@@ -144,9 +163,19 @@ def _is_content(path: Path, corpus_dir: Path | None = None) -> bool:
         return False
     if corpus_dir is not None:
         try:
-            rel_parts = path.resolve().relative_to(corpus_dir.resolve()).parts
+            resolved_root = corpus_dir.resolve()
+        except OSError:
+            return False
+        resolved_rel = _resolved_relative(path, resolved_root)
+        if resolved_rel is None:
+            return False
+        rel_parts = resolved_rel.parts
+        try:
+            lexical_parts = path.relative_to(corpus_dir).parts
         except ValueError:
-            rel_parts = (path.name,)
+            lexical_parts = ()
+        if any(part.startswith(("_", ".")) for part in lexical_parts):
+            return False
     else:
         rel_parts = (path.name,)
     return not any(part.startswith(("_", ".")) for part in rel_parts)
@@ -155,11 +184,48 @@ def _is_content(path: Path, corpus_dir: Path | None = None) -> bool:
 def iter_corpus_paths(corpus_dir: Path | str) -> list[Path]:
     """Return every knowledge `.md` / `.txt` under `corpus_dir`, sorted by relative POSIX path."""
     root = Path(corpus_dir)
-    if not root.is_dir():
+    try:
+        if not root.is_dir():
+            return []
+        resolved_root = root.resolve()
+    except OSError:
         return []
-    resolved_root = root.resolve()
-    paths = [p for p in root.rglob("*") if _is_content(p, resolved_root)]
-    return sorted(paths, key=lambda p: p.resolve().relative_to(resolved_root).as_posix())
+
+    contained: list[tuple[str, Path]] = []
+    visited_dirs: set[Path] = {resolved_root}
+    stack: list[Path] = [root]
+
+    while stack:
+        current = stack.pop()
+        try:
+            entries = list(current.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name.startswith(("_", ".")):
+                continue
+            try:
+                is_dir = entry.is_dir()
+            except OSError:
+                continue
+            if is_dir:
+                dir_rel = _resolved_relative(entry, resolved_root)
+                if dir_rel is None or any(part.startswith(("_", ".")) for part in dir_rel.parts):
+                    continue
+                resolved_dir = resolved_root / dir_rel
+                if resolved_dir not in visited_dirs:
+                    visited_dirs.add(resolved_dir)
+                    stack.append(entry)
+                continue
+
+            rel = _resolved_relative(entry, resolved_root)
+            if rel is None:
+                continue
+            if _is_content(entry, root):
+                contained.append((rel.as_posix(), entry))
+
+    contained.sort(key=lambda item: item[0])
+    return [path for _, path in contained]
 
 
 def load_corpus(
