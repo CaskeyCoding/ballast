@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 from ballast.core.config import ModelRegistry, Settings
 from ballast.core.llm import LLMClient
@@ -30,6 +31,7 @@ class HookContext:
     client: LLMClient
     registry: ModelRegistry
     settings: Settings
+    policy_path: Path | str | None = None
 
 
 PRE_HOOKS: dict[str, Callable[[HookContext], PreHook]] = {
@@ -43,7 +45,7 @@ PRE_HOOKS: dict[str, Callable[[HookContext], PreHook]] = {
 
 POST_HOOKS: dict[str, Callable[[HookContext], PostHook]] = {
     "schema": lambda ctx: SchemaGuard(),
-    "policy": lambda ctx: PolicyGuard.from_yaml(),
+    "policy": lambda ctx: PolicyGuard.from_yaml(ctx.policy_path),
     "toxicity": lambda ctx: ToxicityGuard(ctx.client, ctx.registry),
     "topicality": lambda ctx: TopicalityGuard(ctx.client, ctx.registry),
 }
@@ -58,10 +60,20 @@ def compose_pre(names: Sequence[str], ctx: HookContext) -> list[PreHook]:
     return out
 
 
-def compose_post(names: Sequence[str], ctx: HookContext) -> list[PostHook]:
+def compose_post(
+    names: Sequence[str],
+    ctx: HookContext,
+    *,
+    policy_path: Path | str | None = None,
+) -> list[PostHook]:
+    effective_ctx = (
+        HookContext(ctx.client, ctx.registry, ctx.settings, policy_path=policy_path)
+        if policy_path is not None
+        else ctx
+    )
     out: list[PostHook] = []
     for name in names:
         if name not in POST_HOOKS:
             raise ValueError(f"unknown post-hook {name!r}; known: {', '.join(sorted(POST_HOOKS))}")
-        out.append(POST_HOOKS[name](ctx))
+        out.append(POST_HOOKS[name](effective_ctx))
     return out

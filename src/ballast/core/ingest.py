@@ -20,25 +20,35 @@ CORPUS_DIR = REPO_ROOT / "corpus"
 
 
 def chunk_corpus(
-    corpus_dir: Path, *, max_tokens: int = 256, overlap_tokens: int = 40
+    corpus_dir: Path | str,
+    *,
+    max_tokens: int = 256,
+    overlap_tokens: int = 40,
+    strict_frontmatter: bool | None = None,
 ) -> list[Chunk]:
     """Load and chunk the corpus once. Shared by the vector index and the BM25 keyword index."""
     chunks: list[Chunk] = []
-    for doc in load_corpus(corpus_dir):
+    for doc in load_corpus(Path(corpus_dir), strict_frontmatter=strict_frontmatter):
         chunks.extend(chunk_document(doc, max_tokens=max_tokens, overlap_tokens=overlap_tokens))
     return chunks
 
 
 def build_index(
-    corpus_dir: Path,
+    corpus_dir: Path | str,
     embedder: Embedder,
     *,
     max_tokens: int = 256,
     overlap_tokens: int = 40,
     store: VectorStore | None = None,
+    strict_frontmatter: bool | None = None,
 ) -> VectorStore:
     store = store if store is not None else InMemoryVectorStore()
-    chunks = chunk_corpus(corpus_dir, max_tokens=max_tokens, overlap_tokens=overlap_tokens)
+    chunks = chunk_corpus(
+        corpus_dir,
+        max_tokens=max_tokens,
+        overlap_tokens=overlap_tokens,
+        strict_frontmatter=strict_frontmatter,
+    )
     store.upsert([(c, embedder.embed(c.text)) for c in chunks])
     return store
 
