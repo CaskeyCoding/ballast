@@ -42,7 +42,9 @@ def test_factories_preserve_anthropic_default(monkeypatch: pytest.MonkeyPatch) -
     assert providers.create_client(settings) is fake
 
 
-@pytest.mark.parametrize("model", [OPENAI_MODEL, OPENAI_DATED])
+@pytest.mark.parametrize(
+    "model", ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", OPENAI_MODEL, OPENAI_DATED]
+)
 def test_openai_factories_map_all_roles_and_use_only_openai_credentials(
     monkeypatch: pytest.MonkeyPatch, model: str
 ) -> None:
@@ -68,6 +70,41 @@ def test_openai_factories_map_all_roles_and_use_only_openai_credentials(
         "classifier": model,
     }
     assert providers.create_client(settings) is fake
+
+
+def test_openai_defaults_split_roles_like_the_claude_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ballast.core import providers
+
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
+    settings = Settings(_env_file=None, llm_provider="openai")  # type: ignore[call-arg]
+    registry = providers.create_registry(settings)
+    assert registry.models == {
+        "generation": "gpt-6.2-sol",
+        "critic": "gpt-6-luna",
+        "grader": "gpt-6-luna",
+        "judge": "gpt-6-luna",
+        "classifier": "gpt-6-luna",
+    }
+
+    def shares_the_generation_model(models: dict[str, str]) -> dict[str, bool]:
+        return {role: model == models["generation"] for role, model in models.items()}
+
+    assert shares_the_generation_model(registry.models) == shares_the_generation_model(
+        DEFAULT_MODELS
+    )
+
+
+@pytest.mark.parametrize("role", list(DEFAULT_MODELS))
+def test_each_openai_role_can_be_overridden(monkeypatch: pytest.MonkeyPatch, role: str) -> None:
+    from ballast.core import providers
+
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
+    settings = Settings(_env_file=None, llm_provider="openai")  # type: ignore[call-arg]
+    base = providers.create_registry(settings)
+    changed = base.with_override(role, "gpt-6.1-terra").models
+    assert changed == base.models | {role: "gpt-6.1-terra"}
 
 
 def test_settings_reject_unknown_provider(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -207,3 +244,34 @@ def test_calibration_uses_selected_judge(
     )
     calibration.main()
     assert [call["model"] for call in openai_runtime.calls] == [OPENAI_MODEL]
+
+
+def test_openai_matrix_changes_only_the_generation_model(
+    monkeypatch: pytest.MonkeyPatch, openai_runtime: FakeLLMClient
+) -> None:
+    monkeypatch.delenv("OPENAI_MODEL")
+    monkeypatch.setenv("PRE_HOOKS", "[]")
+    monkeypatch.setenv("POST_HOOKS", "[]")
+    monkeypatch.setattr(sys, "argv", ["matrix", "--matrix", "sol,terra,luna,mini", "--limit", "1"])
+    roles: list[dict[str, str]] = []
+
+    def pipeline(
+        settings: Settings, client: Any, registry: Any, trace: Trace, **kwargs: Any
+    ) -> Any:
+        roles.append(dict(registry.models))
+        return SimpleNamespace(invoke=lambda _: {"answer": "offline", "citations": []})
+
+    def evaluate(records: Any, *, process: Any, **kwargs: Any) -> Any:
+        process(records[0].question)
+        return SimpleNamespace(metrics={}, per_category={}, cases=[])
+
+    monkeypatch.setattr(matrix, "build_pipeline", pipeline)
+    monkeypatch.setattr(matrix, "run_evaluation", evaluate)
+    matrix.main()
+    assert [r.pop("generation") for r in roles] == [
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
+        "gpt-6-luna",
+        "gpt-5.4-mini",
+    ]
+    assert {model for r in roles for model in r.values()} == {"gpt-6-luna"}

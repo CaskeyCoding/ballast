@@ -42,6 +42,8 @@ class LLMCall:
     cost_usd: float
     latency_s: float
     partial: bool = False  # the stream was closed or failed early, so tokens may be estimated
+    cached_input_tokens: int = 0
+    cache_write_tokens: int = 0
 
 
 @dataclass
@@ -230,7 +232,13 @@ class MeteredClient:
         return resp
 
     def _record(self, resp: LLMResponse, latency_s: float) -> None:
-        cost = self._meter.add(resp.model, resp.input_tokens, resp.output_tokens)
+        cost = self._meter.add(
+            resp.model,
+            resp.input_tokens,
+            resp.output_tokens,
+            cached_input_tokens=resp.cached_input_tokens,
+            cache_write_tokens=resp.cache_write_tokens,
+        )
         self._trace.record_call(
             LLMCall(
                 model=resp.model,
@@ -238,6 +246,8 @@ class MeteredClient:
                 output_tokens=resp.output_tokens,
                 cost_usd=cost,
                 latency_s=latency_s,
+                cached_input_tokens=resp.cached_input_tokens,
+                cache_write_tokens=resp.cache_write_tokens,
             )
         )
 

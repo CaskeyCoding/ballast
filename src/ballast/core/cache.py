@@ -56,6 +56,8 @@ class ResponseCache:
                 "input_tokens": v.input_tokens,
                 "output_tokens": v.output_tokens,
                 "stop_reason": v.stop_reason,
+                "cached_input_tokens": v.cached_input_tokens,
+                "cache_write_tokens": v.cache_write_tokens,
             }
             for k, v in self._store.items()
         }

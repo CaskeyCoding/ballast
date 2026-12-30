@@ -13,7 +13,7 @@ import argparse
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 
-from ballast.core.config import OPENAI_MODEL, OPENAI_MODELS, Settings
+from ballast.core.config import OPENAI_MODELS, Settings
 from ballast.core.cost import CostMeter
 from ballast.core.embed import get_embedder
 from ballast.core.ingest import CORPUS_DIR, build_index, chunk_corpus
@@ -40,6 +40,12 @@ MODEL_ALIASES = {
     "haiku": "claude-haiku-5-5",
     "sonnet": "claude-sonnet-5-5",
     "opus": "claude-opus-5-5",
+}
+OPENAI_ALIASES = {
+    "sol": "gpt-6.2-sol",
+    "terra": "gpt-6.1-terra",
+    "luna": "gpt-6-luna",
+    "mini": "gpt-5.4-mini",
 }
 
 _DIFF_KEYS = (
@@ -84,7 +90,7 @@ def main() -> None:
     args = parser.parse_args()
 
     settings = Settings()
-    aliases = {"mini": OPENAI_MODEL} if settings.llm_provider == "openai" else MODEL_ALIASES
+    aliases = OPENAI_ALIASES if settings.llm_provider == "openai" else MODEL_ALIASES
     names = parse_models(args.matrix)
     if not names:
         parser.error("select at least one matrix model")

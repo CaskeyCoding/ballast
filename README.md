@@ -190,8 +190,8 @@ The local CI gate enables this automatically.
 
 ### Opt in to OpenAI
 
-Anthropic is the default for ask, eval, the model matrix, and judge calibration. To use GPT-5.4
-mini for all roles in the current PowerShell session:
+Anthropic is the default for ask, eval, the model matrix, and judge calibration. To use OpenAI
+instead in the current PowerShell session:
 
 ```powershell
 $env:LLM_PROVIDER = "openai"
@@ -202,9 +202,18 @@ python -m ballast.rag.ask "Why does diversification reduce risk?"
 
 With AWS credentials configured, Ballast reads the raw `ai-blog/openai-api-key` secret from
 Secrets Manager. An explicitly supplied `OPENAI_API_KEY` takes precedence.
-`OPENAI_MODEL` can select `gpt-5.4-mini-2026-03-17` instead of the default `gpt-5.4-mini`.
-OpenAI calls use the provider's default sampling and omit the temperature parameter.
-The OpenAI matrix accepts `mini`, `gpt-5.4-mini`, and `gpt-5.4-mini-2026-03-17`.
+
+`gpt-6.2-sol` writes the answers, and `gpt-6-luna` does the critic, grader, judge and classifier
+work. This is the same larger and smaller split as the Claude defaults. To change it:
+
+- Set `OPENAI_MODEL` to use one model for every role: `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna`,
+  `gpt-5.4-mini` or `gpt-5.4-mini-2026-03-17`.
+- In code, override one role with `ModelRegistry.with_override`, as for Claude.
+- The model matrix swaps the generation model. It accepts those names, and `sol`, `terra`, `luna`
+  and `mini`.
+
+GPT-6 calls use low reasoning effort. No OpenAI call sends a temperature. Ballast never switches
+provider on its own: when the OpenAI account is out of credit, the call fails and says so.
 To switch back in the current shell, set `$env:LLM_PROVIDER = "anthropic"`.
 
 Metered calls check spend between calls, after the provider reports token usage. A completed

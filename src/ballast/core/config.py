@@ -63,8 +63,17 @@ DEFAULT_MODELS: dict[str, str] = {
     "classifier": "claude-haiku-5-5",
 }
 
-OPENAI_MODEL = "gpt-5.4-mini"
-OPENAI_MODELS = frozenset({OPENAI_MODEL, "gpt-5.4-mini-2026-03-17"})
+# The same split for OpenAI: the larger model writes answers, the smaller one checks them.
+OPENAI_DEFAULT_MODELS: dict[str, str] = {
+    "generation": "gpt-6.2-sol",
+    "critic": "gpt-6-luna",
+    "grader": "gpt-6-luna",
+    "judge": "gpt-6-luna",
+    "classifier": "gpt-6-luna",
+}
+OPENAI_MODELS = frozenset(
+    {"gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.4-mini", "gpt-5.4-mini-2026-03-17"}
+)
 
 DEFAULT_THRESHOLDS: dict[str, float] = {
     # Eval gate (EVAL-13). A run breaching any of these fails the local CI gate.
@@ -108,7 +117,7 @@ class Settings(BaseSettings):
     openai_api_key: str | None = Field(default=None, repr=False, exclude=True)
     openai_secret_id: str = "ai-blog/openai-api-key"
     openai_region: str = "us-east-1"
-    openai_model: str = OPENAI_MODEL
+    openai_model: str | None = None  # one model for every role, instead of the defaults
     chroma_dir: Path = Path(".chroma")
     run_budget_usd: float = 1.0  # per-run hard cost cap (CORE-6 enforces it)
     embedder: str = "sentence-transformers"  # or "hashing" (no torch); CLI default is semantic

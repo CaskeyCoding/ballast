@@ -47,6 +47,37 @@ def test_openai_mini_prices_and_context_limits(model: str) -> None:
     assert context_limit_for(model) == 272_000  # the most input it accepts
 
 
+@pytest.mark.parametrize(
+    ("model", "prices", "long_prices"),
+    [
+        # input, cached input, cache write, output (OpenAI list prices, 2026-12-30)
+        ("gpt-6.2-sol", (2.0, 0.10, 2.50, 10.0), (4.0, 0.20, 5.0, 15.0)),
+        ("gpt-6.1-terra", (1.0, 0.05, 1.25, 5.0), (2.0, 0.10, 2.50, 7.50)),
+        ("gpt-6-luna", (0.10, 0.01, 0.125, 0.50), (0.20, 0.02, 0.25, 0.75)),
+        ("gpt-5.4-mini", (0.75, 0.075, 0.75, 4.50), (0.75, 0.075, 0.75, 4.50)),
+    ],
+)
+def test_openai_list_prices(
+    model: str, prices: tuple[float, ...], long_prices: tuple[float, ...]
+) -> None:
+    # The whole request moves to the long price, but only above 272,000 input tokens.
+    for tokens, (plain, cached, stored, out) in ((272_000, prices), (272_001, long_prices)):
+        share = tokens / 1_000_000
+        assert cost_usd(model, tokens, 0) == pytest.approx(share * plain)
+        assert cost_usd(model, tokens, 0, cached_input_tokens=tokens) == pytest.approx(
+            share * cached
+        )
+        assert cost_usd(model, tokens, 0, cache_write_tokens=tokens) == pytest.approx(
+            share * stored
+        )
+        assert cost_usd(model, tokens, 1_000_000) == pytest.approx(share * plain + out)
+
+
+@pytest.mark.parametrize("model", ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"])
+def test_gpt_6_input_limit(model: str) -> None:
+    assert context_limit_for(model) == 922_000  # the most input it accepts
+
+
 def test_unknown_model_not_free() -> None:
     # Operational Lesson 1: an unpriced model must not look free.
     assert price_for("some-future-model") == (3.0, 15.0)

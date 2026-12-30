@@ -13,7 +13,13 @@ from urllib.request import Request
 
 import pytest
 
-from ballast.core.llm import LLMClient, LLMError, LLMIncomplete, LLMRefusal
+from ballast.core.llm import (
+    LLMClient,
+    LLMCreditExhausted,
+    LLMError,
+    LLMIncomplete,
+    LLMRefusal,
+)
 
 MODEL = "gpt-5.4-mini"
 DATED = "gpt-5.4-mini-2026-03-17"
@@ -359,3 +365,160 @@ def test_a_billing_error_is_named_and_not_retried(error: dict[str, Any]) -> None
 )
 def test_an_unknown_error_body_is_retried_and_not_shown(body: bytes) -> None:
     assert _rate_limited(429, {}, body)[1:] == (3, [0.5, 1.0])
+
+
+@pytest.mark.parametrize("code_only", [False, True])
+def test_exhausted_credit_is_its_own_error_and_is_not_retried(code_only: bool) -> None:
+    from ballast.core.openai_client import OpenAIClient
+
+    calls: list[Request] = []
+    detail = {"code": "credit_balance_exhausted", "message": "private-text"}
+    error = detail if code_only else detail | {"type": "insufficient_quota"}
+    body = json.dumps({"error": error}).encode()
+
+    def request(req: Request, **_: Any) -> Any:
+        calls.append(req)
+        raise HTTPError(req.full_url, 429, "private", {"Retry-After": "1"}, io.BytesIO(body))  # type: ignore[arg-type]
+
+    client = OpenAIClient("private-key", request=request, sleep=lambda _: pytest.fail("waited"))
+    says = "out of credit.*429.*credit_balance_exhausted"
+    with pytest.raises(LLMCreditExhausted, match=says) as caught:
+        client.complete([], model="gpt-6.2-sol")
+    assert len(calls) == 1
+    assert caught.value.__context__ is None
+    assert "private" not in "".join(traceback.format_exception(caught.value))
+
+
+@pytest.mark.parametrize("body", [b'{"error": {"code": "project_spend_limit_exceeded"}}', b"{}"])
+def test_other_failures_are_not_reported_as_exhausted_credit(body: bytes) -> None:
+    from ballast.core.openai_client import OpenAIClient
+
+    def request(req: Request, **_: Any) -> Any:
+        raise HTTPError(req.full_url, 429, "", {}, io.BytesIO(body))  # type: ignore[arg-type]
+
+    with pytest.raises(LLMError) as caught:
+        OpenAIClient("k", request=request, sleep=lambda _: None).complete([], model=MODEL)
+    assert not isinstance(caught.value, LLMCreditExhausted)
+
+
+def test_the_service_can_say_not_to_retry() -> None:
+    assert _rate_limited(503, {"x-should-retry": "false"})[1:] == (1, [])
+    assert _rate_limited(503, {"x-should-retry": "true"})[1:] == (3, [0.5, 1.0])
+
+
+def _complete(reply: dict[str, Any], model: str, **kwargs: Any) -> tuple[Any, dict[str, Any], Any]:
+    """The result, the request body and the recorded call for one metered completion."""
+    from ballast.core.cost import CostMeter
+    from ballast.core.openai_client import OpenAIClient
+    from ballast.core.trace import MeteredClient, Trace
+
+    sent: list[dict[str, Any]] = []
+
+    def request(req: Request, *, timeout: float) -> io.BytesIO:
+        sent.append(json.loads(req.data))  # type: ignore[arg-type]
+        return io.BytesIO(json.dumps(reply).encode())
+
+    trace = Trace("gpt-6")
+    client = MeteredClient(OpenAIClient("test", request=request), CostMeter(cap_usd=1.0), trace)
+    return client.complete([], model=model, **kwargs), sent[0], trace.calls[0]
+
+
+@pytest.mark.parametrize(
+    ("model", "effort"),
+    [
+        ("gpt-6.2-sol", "low"),  # it rejects "none"
+        ("gpt-6.1-terra", "low"),
+        ("gpt-6-luna", "low"),
+        (MODEL, "none"),
+        (DATED, "none"),
+    ],
+)
+def test_each_model_gets_settings_it_accepts(model: str, effort: str) -> None:
+    result, sent, _ = _complete(response() | {"model": model}, model, temperature=0.7)
+    assert result.model == sent["model"] == model
+    assert sent["reasoning"] == {"effort": effort}
+    assert sent["max_output_tokens"] == 4096
+    assert not {"temperature", "top_p"} & sent.keys()
+
+
+def test_a_dated_reply_model_is_accepted_and_priced_as_the_requested_one() -> None:
+    from ballast.core.cost import cost_usd
+
+    result, _, call = _complete(response() | {"model": "gpt-6.2-sol-2026-11-17"}, "gpt-6.2-sol")
+    assert result.model == call.model == "gpt-6.2-sol"
+    assert call.cost_usd == cost_usd("gpt-6.2-sol", 100, 20)
+    for other in ("gpt-6.2-sol-pro", "gpt-6.2-astra-2026-11-17", "gpt-6.2-sol-2026-11-17-x", None):
+        with pytest.raises(LLMError, match="unexpected OpenAI response model"):
+            _complete(response() | {"model": other}, "gpt-6.2-sol")
+
+
+def _usage(details: Any) -> dict[str, Any]:
+    return {
+        "model": "gpt-6.2-sol",
+        "usage": {"input_tokens": 12_000, "output_tokens": 100, "input_tokens_details": details},
+    }
+
+
+def test_cached_and_stored_input_have_their_own_prices() -> None:
+    details = {"cached_tokens": 4000, "cache_write_tokens": 7000}
+    result, _, call = _complete(response() | _usage(details), "gpt-6.2-sol")
+    assert (call.input_tokens, call.cached_input_tokens, call.cache_write_tokens) == (
+        12_000,
+        4000,
+        7000,
+    )
+    assert (result.text, result.cached_input_tokens) == ("onetwo", 4000)
+    # 1,000 plain, 4,000 cached and 7,000 stored input tokens, then 100 output tokens
+    expected = (1000 * 2.0 + 4000 * 0.10 + 7000 * 2.50 + 100 * 10.0) / 1_000_000
+    assert call.cost_usd == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        None,
+        [],
+        {},
+        {"cached_tokens": None},
+        {"cached_tokens": -1},
+        {"cached_tokens": True},
+        {"cached_tokens": 9000, "cache_write_tokens": 9000},
+    ],
+)
+def test_unreadable_cache_counts_are_charged_at_the_full_price(details: Any) -> None:
+    from ballast.core.cost import cost_usd
+
+    _, _, call = _complete(response() | _usage(details), "gpt-6.2-sol")
+    assert call.cost_usd == cost_usd("gpt-6.2-sol", 12_000, 100)
+
+
+def test_an_unusable_reply_keeps_its_cached_token_price() -> None:
+    from ballast.core.llm import partial_of
+    from ballast.core.openai_client import OpenAIClient
+
+    raw = response() | _usage({"cached_tokens": 4000}) | {"status": "incomplete"}
+    client = OpenAIClient("t", request=lambda *_, **__: io.BytesIO(json.dumps(raw).encode()))
+    with pytest.raises(LLMIncomplete) as caught:
+        client.complete([], model="gpt-6.2-sol")
+    billed = partial_of(caught.value)
+    assert billed is not None
+    assert (billed.model, billed.cached_input_tokens) == ("gpt-6.2-sol", 4000)
+
+
+def test_a_reply_limit_above_the_model_maximum_fails_before_any_request() -> None:
+    from ballast.core.openai_client import OpenAIClient
+
+    client = OpenAIClient("test", request=lambda *_, **__: pytest.fail("request must not run"))
+    with pytest.raises(LLMError, match="128000"):
+        client.complete([], model="gpt-6.2-sol", max_tokens=128_001)
+
+
+def test_a_saved_reply_keeps_its_cached_token_counts(tmp_path: Any) -> None:
+    from ballast.core.cache import ResponseCache
+    from ballast.core.llm import LLMResponse
+
+    saved = LLMResponse("t", "gpt-6.2-sol", 10, 2, cached_input_tokens=4, cache_write_tokens=5)
+    cache = ResponseCache()
+    cache.put("k", saved)
+    cache.save(tmp_path / "cache.json")
+    assert ResponseCache.load(tmp_path / "cache.json").get("k") == saved

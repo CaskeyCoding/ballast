@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import ssl
 import time
 import urllib.request
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, suppress
+from dataclasses import replace
 from datetime import UTC
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
@@ -19,6 +21,7 @@ from urllib.request import Request
 from ballast.core.config import OPENAI_MODELS
 from ballast.core.llm import (
     DEFAULT_MAX_TOKENS,
+    LLMCreditExhausted,
     LLMError,
     LLMIncomplete,
     LLMRefusal,
@@ -28,17 +31,31 @@ from ballast.core.llm import (
 )
 
 _RESPONSES_URL = "https://api.openai.com/v1/responses"
-_TIMEOUT_SECONDS = 60.0
+_TIMEOUT_SECONDS = 120.0  # a full-length reply arrives all at once, so allow time to write it
+_MAX_OUTPUT_TOKENS = 128_000  # the same for every supported model
+
+# GPT-6.2 Sol rejects "none", and OpenAI's guide says to use "low" in its place. The other GPT-6
+# models use it too, so that one setting covers the family. Reasoning counts toward the reply limit.
+# No request sends a temperature, which GPT-6 models do not take with reasoning on.
+_REASONING_EFFORT = {
+    "gpt-6.2-sol": "low",
+    "gpt-6.1-terra": "low",
+    "gpt-6-luna": "low",
+    "gpt-5.4-mini": "none",
+    "gpt-5.4-mini-2026-03-17": "none",
+}
 
 # OpenAI asks clients to wait at least as long as Retry-After says. A longer wait than this fails
 # the call instead, because retrying sooner would only be refused again.
 _MAX_RETRY_AFTER_SECONDS = 60.0
 
+_OUT_OF_CREDIT = "credit_balance_exhausted"
+
 # Errors that a retry cannot fix: the account is out of credit or at a spending limit.
 _BILLING_ERRORS = frozenset(
     {
         "insufficient_quota",
-        "credit_balance_exhausted",
+        _OUT_OF_CREDIT,
         "organization_spend_limit_exceeded",
         "project_spend_limit_exceeded",
         "api_key_spend_limit_exceeded",
@@ -59,7 +76,7 @@ class _RejectRedirects(urllib.request.HTTPRedirectHandler):
 
 
 class OpenAIClient:
-    """Complete a request with GPT-5.4 mini. Inject transport and sleep for offline tests."""
+    """Complete a request with a supported GPT model. Inject transport and sleep for tests."""
 
     def __init__(
         self,
@@ -89,12 +106,13 @@ class OpenAIClient:
     ) -> LLMResponse:
         if model not in OPENAI_MODELS:
             raise LLMError("unsupported OpenAI model")
-        # Use provider default sampling for this supported model family.
+        if max_tokens > _MAX_OUTPUT_TOKENS:
+            raise LLMError(f"OpenAI replies are limited to {_MAX_OUTPUT_TOKENS} tokens")
         payload: dict[str, Any] = {
             "model": model,
             "input": list(messages),
             "max_output_tokens": max(16, max_tokens),
-            "reasoning": {"effort": "none"},
+            "reasoning": {"effort": _REASONING_EFFORT[model]},
             "store": False,
         }
         if system is not None:
@@ -110,6 +128,7 @@ class OpenAIClient:
         )
 
         for attempt in range(self._max_retries + 1):
+            error = LLMError
             failure = "OpenAI Responses transport failed"
             retry = False
             delay = 0.5 * 2**attempt
@@ -121,8 +140,14 @@ class OpenAIClient:
                 retry = exc.code == 429 or 500 <= exc.code < 600
                 billing = _billing_error(exc)
                 wait = _retry_after(exc)
-                if billing is not None:
+                if billing == _OUT_OF_CREDIT:
+                    error = LLMCreditExhausted
+                    failure = f"the OpenAI account is out of credit (HTTP {exc.code}, {billing})"
+                    retry = False
+                elif billing is not None:
                     failure += f" ({billing})"
+                    retry = False
+                elif exc.headers and exc.headers.get("x-should-retry") == "false":
                     retry = False
                 elif retry and wait is not None:
                     delay = max(delay, wait)
@@ -142,7 +167,7 @@ class OpenAIClient:
 
             # Raise outside the exception handler to discard the original transport error.
             if not retry or attempt == self._max_retries:
-                raise LLMError(failure)
+                raise error(failure)
             self._sleep(delay)
         raise AssertionError("OpenAI retry loop ended without a result")
 
@@ -186,7 +211,7 @@ def _read_reply(body: bytes, requested: str) -> LLMResponse:
     if not isinstance(raw, dict):
         raise LLMError("malformed OpenAI Responses payload")
     try:
-        return _parse_response(raw)
+        return _parse_response(raw, requested)
     except LLMError as exc:
         attach_partial(exc, _billed(raw, requested))
         raise
@@ -194,15 +219,24 @@ def _read_reply(body: bytes, requested: str) -> LLMResponse:
 
 def _billed(raw: dict[str, Any], requested: str) -> LLMResponse | None:
     try:
-        input_tokens, output_tokens = _usage(raw)
+        return _usage(raw, _reply_model(raw, requested) or requested)
     except LLMError:
         return None
+
+
+def _reply_model(raw: dict[str, Any], requested: str) -> str | None:
+    """The supported model that answered. A dated version of the requested one is priced like it."""
     model = raw.get("model")
-    known = isinstance(model, str) and model in OPENAI_MODELS
-    return LLMResponse("", str(model) if known else requested, input_tokens, output_tokens)
+    if not isinstance(model, str):
+        return None
+    if model in OPENAI_MODELS:
+        return model
+    dated = re.fullmatch(re.escape(requested) + r"-\d{4}-\d{2}-\d{2}", model)
+    return requested if dated else None
 
 
-def _usage(raw: dict[str, Any]) -> tuple[int, int]:
+def _usage(raw: dict[str, Any], model: str) -> LLMResponse:
+    """A reply with its token counts and no text yet."""
     usage = raw.get("usage")
     if not isinstance(usage, dict):
         raise LLMError("missing OpenAI token usage")
@@ -212,7 +246,21 @@ def _usage(raw: dict[str, Any]) -> tuple[int, int]:
         raise LLMError("invalid OpenAI token usage")
     if input_tokens < 0 or output_tokens < 0:
         raise LLMError("invalid OpenAI token usage")
-    return input_tokens, output_tokens
+    details = usage.get("input_tokens_details")
+    details = details if isinstance(details, dict) else {}
+    cached, stored = details.get("cached_tokens", 0), details.get("cache_write_tokens", 0)
+    if not (type(cached) is int and type(stored) is int and cached >= 0 and stored >= 0):
+        cached = stored = 0  # unreadable, so charge every input token at the full price
+    if cached + stored > input_tokens:
+        cached = stored = 0
+    return LLMResponse(
+        "",
+        model,
+        input_tokens,
+        output_tokens,
+        cached_input_tokens=cached,
+        cache_write_tokens=stored,
+    )
 
 
 def _require_completed(raw: dict[str, Any]) -> None:
@@ -230,13 +278,13 @@ def _require_completed(raw: dict[str, Any]) -> None:
     raise LLMIncomplete("OpenAI Responses stopped early")
 
 
-def _parse_response(raw: dict[str, Any]) -> LLMResponse:
+def _parse_response(raw: dict[str, Any], requested: str) -> LLMResponse:
     _require_completed(raw)
 
-    model = raw.get("model")
-    if not isinstance(model, str) or model not in OPENAI_MODELS:
+    model = _reply_model(raw, requested)
+    if model is None:
         raise LLMError("unexpected OpenAI response model")
-    input_tokens, output_tokens = _usage(raw)
+    reply = _usage(raw, model)
 
     output = raw.get("output")
     if not isinstance(output, list):
@@ -262,4 +310,4 @@ def _parse_response(raw: dict[str, Any]) -> LLMResponse:
     output_text = "".join(text)
     if not output_text.strip():
         raise LLMIncomplete("OpenAI Responses returned empty text")
-    return LLMResponse(output_text, model, input_tokens, output_tokens)
+    return replace(reply, text=output_text)

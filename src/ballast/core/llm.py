@@ -34,6 +34,9 @@ class LLMResponse:
     output_tokens: int
     stop_reason: str | None = None
     raw: Any = field(default=None, repr=False, compare=False)
+    # Parts of input_tokens that a prompt cache served or stored, which some providers price apart.
+    cached_input_tokens: int = 0
+    cache_write_tokens: int = 0
 
 
 class LLMError(RuntimeError):
@@ -46,6 +49,10 @@ class LLMIncomplete(LLMError):
 
 class LLMRefusal(LLMError):
     """The model declined the request."""
+
+
+class LLMCreditExhausted(LLMError):
+    """The provider account has no credit left, so no call can work until someone adds some."""
 
 
 class ContextOverflow(LLMError):
