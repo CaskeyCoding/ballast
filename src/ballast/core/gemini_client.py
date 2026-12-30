@@ -25,7 +25,7 @@ import ssl
 import time
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, suppress
 from datetime import UTC
 from email.utils import parsedate_to_datetime
@@ -34,7 +34,9 @@ from typing import Any, BinaryIO, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
+from ballast.core import tokens as _tokens
 from ballast.core.llm import (
+    LLMCreditExhausted,
     LLMError,
     LLMIncomplete,
     LLMRefusal,
@@ -73,19 +75,36 @@ _REFUSAL_FINISH_REASONS = frozenset(
 
 _FINISHED_REASONS = frozenset({"STOP"})
 
-# Non-transient billing/quota error codes or ErrorInfo reasons that retrying cannot resolve.
-_EXHAUSTION_REASONS = frozenset(
+# Explicit credit/billing exhaustion reasons that raise LLMCreditExhausted (never retried).
+_CREDIT_EXHAUSTION_REASONS = frozenset(
     {
         "BILLING_DISABLED",
         "BILLING_NOT_ACTIVE",
         "ACCOUNT_STATE_INVALID",
+        "CREDIT_BALANCE_EXHAUSTED",
+        "SPEND_LIMIT_EXCEEDED",
+        "CONSUMER_SUSPENDED",
+    }
+)
+
+_CREDIT_EXHAUSTION_MESSAGE_MARKERS = (
+    "billing_disabled",
+    "billing disabled",
+    "billing not active",
+    "billing is not enabled",
+    "credit_balance_exhausted",
+    "out of credit",
+    "payment required",
+    "spend limit",
+)
+
+# Non-transient billing/quota error codes or ErrorInfo reasons that retrying cannot resolve.
+_EXHAUSTION_REASONS = _CREDIT_EXHAUSTION_REASONS | frozenset(
+    {
         "INSUFFICIENT_QUOTA",
         "QUOTA_EXCEEDED",
         "DAILY_QUOTA_EXCEEDED",
         "FREE_TIER_QUOTA_EXCEEDED",
-        "CONSUMER_SUSPENDED",
-        "SPEND_LIMIT_EXCEEDED",
-        "CREDIT_BALANCE_EXHAUSTED",
         "RESOURCE_EXHAUSTED_QUOTA",
     }
 )
@@ -162,6 +181,8 @@ def _validate_model(model: str) -> str:
 
 class GeminiLLMClient:
     """`LLMClient` and `StreamingClient` backed by the Gemini REST API over stdlib HTTPS."""
+
+    provider: str = "gemini"
 
     def __init__(
         self,
@@ -249,6 +270,7 @@ class GeminiLLMClient:
 
     def _open_with_retries(self, req: Request, *, model: str) -> AbstractContextManager[BinaryIO]:
         for attempt in range(self._max_retries + 1):
+            error_cls: type[LLMError] = LLMError
             failure = f"Gemini API transport failed for model {model!r}"
             retry = False
             delay = self._base_delay * (2**attempt)
@@ -256,7 +278,9 @@ class GeminiLLMClient:
                 ctx = self._request(req, timeout=self._timeout)
                 return ctx
             except HTTPError as exc:
-                failure, retry, delay = self._classify_http_error(exc, delay=delay, model=model)
+                error_cls, failure, retry, delay = self._classify_http_error(
+                    exc, delay=delay, model=model
+                )
                 with suppress(OSError):
                     exc.close()
             except URLError as exc:
@@ -271,7 +295,7 @@ class GeminiLLMClient:
             safe_failure = self._sanitize(failure)
             if not retry or attempt == self._max_retries:
                 logger.warning("%s", safe_failure)
-                raise LLMError(safe_failure) from None
+                raise error_cls(safe_failure)
             logger.info(
                 "Gemini API transient failure for model %r (attempt %d/%d); retrying in %.2fs",
                 model,
@@ -284,15 +308,30 @@ class GeminiLLMClient:
 
     def _classify_http_error(
         self, exc: HTTPError, *, delay: float, model: str
-    ) -> tuple[str, bool, float]:
+    ) -> tuple[type[LLMError], str, bool, float]:
         code = exc.code
         if 300 <= code < 400:
-            return f"Gemini API refused HTTP redirect ({code}) for model {model!r}", False, delay
+            return (
+                LLMError,
+                f"Gemini API refused HTTP redirect ({code}) for model {model!r}",
+                False,
+                delay,
+            )
 
         raw_body = _read_error_body(exc)
         if code == 402:
             return (
+                LLMCreditExhausted,
                 f"Gemini API returned HTTP 402 (quota/billing exhausted) for model {model!r}",
+                False,
+                delay,
+            )
+
+        credit = _credit_exhaustion_error(raw_body)
+        if credit is not None:
+            return (
+                LLMCreditExhausted,
+                f"Gemini API returned HTTP {code} ({credit}) for model {model!r}",
                 False,
                 delay,
             )
@@ -300,6 +339,7 @@ class GeminiLLMClient:
         exhaustion = _quota_or_billing_error(raw_body)
         if exhaustion is not None:
             return (
+                LLMError,
                 f"Gemini API returned HTTP {code} ({exhaustion}) for model {model!r}",
                 False,
                 delay,
@@ -313,6 +353,7 @@ class GeminiLLMClient:
                 if math.isinf(wait) or wait > _MAX_RETRY_AFTER_SECONDS:
                     wait_desc = "inf" if math.isinf(wait) else f"{wait:.0f}"
                     return (
+                        LLMError,
                         f"{failure} and asked for a wait of {wait_desc} seconds (limit 60s)",
                         False,
                         delay,
@@ -320,11 +361,12 @@ class GeminiLLMClient:
                 delay = max(delay, wait)
                 if delay > _MAX_RETRY_AFTER_SECONDS:
                     return (
+                        LLMError,
                         f"{failure} and asked for a wait of {delay:.0f} seconds (limit 60s)",
                         False,
                         delay,
                     )
-        return failure, retry, delay
+        return LLMError, failure, retry, delay
 
     def complete(
         self,
@@ -354,6 +396,7 @@ class GeminiLLMClient:
         )
 
         for attempt in range(self._max_retries + 1):
+            error_cls: type[LLMError] = LLMError
             failure = f"Gemini API transport failed for model {safe_model!r}"
             retry = False
             delay = self._base_delay * (2**attempt)
@@ -364,7 +407,7 @@ class GeminiLLMClient:
             except LLMError:
                 raise
             except HTTPError as exc:
-                failure, retry, delay = self._classify_http_error(
+                error_cls, failure, retry, delay = self._classify_http_error(
                     exc, delay=delay, model=safe_model
                 )
                 with suppress(OSError):
@@ -383,7 +426,7 @@ class GeminiLLMClient:
             safe_failure = self._sanitize(failure)
             if not retry or attempt == self._max_retries:
                 logger.warning("%s", safe_failure)
-                raise LLMError(safe_failure) from None
+                raise error_cls(safe_failure)
             logger.info(
                 "Gemini API transient failure for model %r (attempt %d/%d); retrying in %.2fs",
                 safe_model,
@@ -428,11 +471,12 @@ class GeminiLLMClient:
         candidates_tokens = 0
         thoughts_tokens = 0
         has_usage = False
+        has_prompt_tokens = False
         finish_reason: str | None = None
         last_event: dict[str, Any] | None = None
 
         def _current_partial() -> LLMResponse | None:
-            if not has_usage:
+            if not has_usage or not has_prompt_tokens:
                 return None
             return LLMResponse(
                 text="".join(collected_text),
@@ -459,11 +503,20 @@ class GeminiLLMClient:
                         attach_partial(err, _current_partial())
                         raise err
                     if "error" in event:
-                        err = LLMError(
-                            self._sanitize(
-                                f"Gemini stream returned an error for model {response_model!r}"
+                        credit = _credit_exhaustion_error(event)
+                        if credit is not None:
+                            err = LLMCreditExhausted(
+                                self._sanitize(
+                                    f"Gemini stream returned an error ({credit}) "
+                                    f"for model {response_model!r}"
+                                )
                             )
-                        )
+                        else:
+                            err = LLMError(
+                                self._sanitize(
+                                    f"Gemini stream returned an error for model {response_model!r}"
+                                )
+                            )
                         attach_partial(err, _current_partial())
                         raise err
                     last_event = event
@@ -479,6 +532,12 @@ class GeminiLLMClient:
                         candidates_tokens = max(candidates_tokens, c_tok)
                         thoughts_tokens = max(thoughts_tokens, t_tok)
                         has_usage = True
+                        raw_usage = event.get("usageMetadata")
+                        if (
+                            isinstance(raw_usage, dict)
+                            and raw_usage.get("promptTokenCount") is not None
+                        ):
+                            has_prompt_tokens = True
 
                     block_reason = _prompt_block_reason(event)
                     if block_reason is not None:
@@ -525,6 +584,18 @@ class GeminiLLMClient:
             raise stream_error
 
         final_text = "".join(collected_text)
+        if not has_usage or not has_prompt_tokens:
+            _raise_if_unusable_without_usage(
+                final_text=final_text,
+                finish_reason=finish_reason,
+                model=response_model,
+                api_key=self._api_key,
+            )
+            raise LLMError(
+                self._sanitize(
+                    f"missing Gemini usageMetadata in completed stream for model {response_model!r}"
+                )
+            )
         final_resp = LLMResponse(
             text=final_text,
             model=response_model,
@@ -546,8 +617,35 @@ def _check_response_redirect(response: Any, model: str) -> None:
         raise LLMError(f"Gemini API refused HTTP redirect ({status}) for model {model!r}")
 
 
+def _normalize_message_content(msg: Mapping[str, Any]) -> str:
+    """Normalize string or list-of-text-blocks message content consistently across providers."""
+    content = msg.get("content", "")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, Mapping):
+                block_type = block.get("type")
+                if block_type is not None and block_type != "text":
+                    raise LLMError(f"unsupported Gemini message content block type: {block_type!r}")
+                text = block.get("text")
+                if not isinstance(text, str):
+                    raise LLMError("invalid Gemini message content block: expected string text")
+                parts.append(text)
+            elif isinstance(block, str):
+                parts.append(block)
+            else:
+                raise LLMError("invalid Gemini message content block")
+        helper = getattr(_tokens, "message_text", None)
+        if callable(helper):
+            return str(helper(msg))
+        return "".join(parts)
+    raise LLMError("invalid Gemini message content: expected string or list of text blocks")
+
+
 def _encode_messages(
-    messages: Sequence[Message], system: str | None
+    messages: Sequence[Mapping[str, Any]], system: str | None
 ) -> tuple[list[dict[str, Any]], list[str]]:
     system_parts: list[str] = []
     if system is not None and system != "":
@@ -555,7 +653,7 @@ def _encode_messages(
     contents: list[dict[str, Any]] = []
     for msg in messages:
         role = msg.get("role")
-        text = msg.get("content", "")
+        text = _normalize_message_content(msg)
         if role == "system":
             if text:
                 system_parts.append(text)
@@ -578,6 +676,36 @@ def _read_error_body(exc: HTTPError) -> dict[str, Any] | None:
         parsed = json.loads(raw)
         if isinstance(parsed, dict):
             return parsed
+    return None
+
+
+def _credit_exhaustion_error(body: dict[str, Any] | None) -> str | None:
+    """Return a safe reason string for explicit credit/billing exhaustion, else None."""
+    if not isinstance(body, dict):
+        return None
+    error = body.get("error")
+    if not isinstance(error, dict):
+        return None
+
+    for key in ("reason", "code", "status"):
+        val = error.get(key)
+        if isinstance(val, str) and val.upper() in _CREDIT_EXHAUSTION_REASONS:
+            return f"quota/billing exhausted: {val.upper()}"
+
+    details = error.get("details")
+    if isinstance(details, list):
+        for detail in details:
+            if not isinstance(detail, dict):
+                continue
+            reason = detail.get("reason")
+            if isinstance(reason, str) and reason.upper() in _CREDIT_EXHAUSTION_REASONS:
+                return f"quota/billing exhausted: {reason.upper()}"
+
+    msg = error.get("message")
+    if isinstance(msg, str):
+        lower = msg.lower()
+        if any(marker in lower for marker in _CREDIT_EXHAUSTION_MESSAGE_MARKERS):
+            return "quota/billing exhausted"
     return None
 
 
@@ -738,6 +866,34 @@ def _extract_candidate(raw: dict[str, Any]) -> tuple[str, str | None]:
                 raise LLMError("malformed Gemini part text")
             chunks.append(text)
     return "".join(chunks), finish_reason
+
+
+def _raise_if_unusable_without_usage(
+    *, final_text: str, finish_reason: str | None, model: str, api_key: str
+) -> None:
+    """Raise refusal/incomplete errors with partial=None when stream never reported usage."""
+    if finish_reason in _REFUSAL_FINISH_REASONS:
+        raise LLMRefusal(
+            redact_gemini_secret(
+                f"Gemini refused the reply ({finish_reason}) for model {model!r}",
+                api_key,
+            )
+        )
+    if finish_reason not in _FINISHED_REASONS:
+        reason = finish_reason or "missing finishReason"
+        raise LLMIncomplete(
+            redact_gemini_secret(
+                f"Gemini stopped early ({reason}) for model {model!r}",
+                api_key,
+            )
+        )
+    if not final_text.strip():
+        raise LLMIncomplete(
+            redact_gemini_secret(
+                f"Gemini returned empty text for model {model!r}",
+                api_key,
+            )
+        )
 
 
 def _require_usable_reply(resp: LLMResponse, *, api_key: str) -> LLMResponse:

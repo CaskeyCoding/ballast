@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import io
 import json
 import logging
@@ -36,6 +37,7 @@ from ballast.core.llm import (
     ClaudeClient,
     ContextOverflow,
     LLMClient,
+    LLMCreditExhausted,
     LLMError,
     LLMIncomplete,
     LLMRefusal,
@@ -1307,3 +1309,322 @@ def test_resolve_gemini_api_key_delegates_when_multi_provider_resolve_api_key_ex
     settings = _MultiProviderSettings(_env_file=None, llm_provider="gemini")  # type: ignore[call-arg]
     assert settings.resolve_gemini_api_key(fetch=_custom_fetch) == "delegated-gemini-key"
     assert delegated == [("gemini", _custom_fetch)]
+
+
+# ---------------------------------------------------------------------------
+# 11. Independent review findings regressions (F-04, F-10, F-11)
+# ---------------------------------------------------------------------------
+
+
+def test_f04_stream_completed_without_usage_metadata_raises_llm_error_with_none_partial() -> None:
+    sse_no_usage = _sse_bytes(
+        [
+            {
+                "candidates": [
+                    {
+                        "content": {"role": "model", "parts": [{"text": "Hello world"}]},
+                        "finishReason": "STOP",
+                    }
+                ],
+                "modelVersion": MODEL,
+            }
+        ]
+    )
+    client = GeminiLLMClient(
+        TEST_KEY, request=lambda req, *, timeout: _FakeBinaryResponse(sse_no_usage)
+    )
+    stream = client.stream([{"role": "user", "content": "hi"}], model=MODEL)
+    assert next(stream) == "Hello world"
+    with pytest.raises(LLMError, match="missing Gemini usageMetadata") as caught:
+        next(stream)
+
+    assert partial_of(caught.value) is None
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    assert TEST_KEY not in "".join(traceback.format_exception(caught.value))
+
+    # usageMetadata present but missing promptTokenCount must also raise with partial=None.
+    sse_no_prompt = _sse_bytes(
+        [
+            {
+                "candidates": [
+                    {
+                        "content": {"role": "model", "parts": [{"text": "Hello"}]},
+                        "finishReason": "STOP",
+                    }
+                ],
+                "usageMetadata": {"candidatesTokenCount": 5},
+                "modelVersion": MODEL,
+            }
+        ]
+    )
+    client2 = GeminiLLMClient(
+        TEST_KEY, request=lambda req, *, timeout: _FakeBinaryResponse(sse_no_prompt)
+    )
+    stream2 = client2.stream([{"role": "user", "content": "hi"}], model=MODEL)
+    assert next(stream2) == "Hello"
+    with pytest.raises(LLMError, match="missing Gemini usageMetadata") as caught2:
+        next(stream2)
+    assert partial_of(caught2.value) is None
+    assert caught2.value.__cause__ is None
+    assert caught2.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    ("events", "expected_text"),
+    [
+        (
+            [
+                {
+                    "candidates": [
+                        {
+                            "content": {"role": "model", "parts": [{"text": "truncated"}]},
+                            "finishReason": "MAX_TOKENS",
+                        }
+                    ]
+                }
+            ],
+            "truncated",
+        ),
+        (
+            [{"candidates": [{"content": {"role": "model", "parts": [{"text": "halfway"}]}}]}],
+            "halfway",
+        ),
+        (
+            [
+                {
+                    "candidates": [
+                        {
+                            "content": {"role": "model", "parts": [{"text": ""}]},
+                            "finishReason": "STOP",
+                        }
+                    ]
+                }
+            ],
+            None,
+        ),
+    ],
+    ids=["max_tokens_no_usage", "missing_finish_no_usage", "empty_text_no_usage"],
+)
+def test_f04_stream_incomplete_without_usage_metadata_raises_incomplete_with_none_partial(
+    events: list[dict[str, Any]], expected_text: str | None
+) -> None:
+    sse = _sse_bytes(events)
+    client = GeminiLLMClient(TEST_KEY, request=lambda req, *, timeout: _FakeBinaryResponse(sse))
+    stream = client.stream([{"role": "user", "content": "hi"}], model=MODEL)
+    if expected_text is not None:
+        assert next(stream) == expected_text
+    with pytest.raises(LLMIncomplete) as caught:
+        next(stream)
+    assert partial_of(caught.value) is None
+
+
+def test_f04_stream_completed_with_valid_usage_metadata_succeeds() -> None:
+    sse = _sse_bytes(
+        [
+            {
+                "candidates": [
+                    {
+                        "content": {"role": "model", "parts": [{"text": "Complete."}]},
+                        "finishReason": "STOP",
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 42,
+                    "candidatesTokenCount": 7,
+                    "thoughtsTokenCount": 3,
+                },
+                "modelVersion": MODEL,
+            }
+        ]
+    )
+    client = GeminiLLMClient(TEST_KEY, request=lambda req, *, timeout: _FakeBinaryResponse(sse))
+    chunks, resp = _exhaust(client.stream([{"role": "user", "content": "hi"}], model=MODEL))
+    assert chunks == ["Complete."]
+    assert (resp.input_tokens, resp.output_tokens) == (42, 10)
+
+
+def test_f10_gemini_client_exposes_provider_attribute() -> None:
+    client = GeminiLLMClient(TEST_KEY)
+    assert client.provider == "gemini"
+    assert GeminiLLMClient.provider == "gemini"
+
+
+def test_f11_max_tokens_default_preserved_at_1024() -> None:
+    assert inspect.signature(GeminiLLMClient.complete).parameters["max_tokens"].default == 1024
+    assert inspect.signature(GeminiLLMClient.stream).parameters["max_tokens"].default == 1024
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (402, {"error": {"message": f"Payment required for {TEST_KEY}"}}),
+        (
+            429,
+            {
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "details": [
+                        {
+                            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                            "reason": "BILLING_DISABLED",
+                        }
+                    ],
+                }
+            },
+        ),
+        (
+            429,
+            {
+                "error": {
+                    "code": 429,
+                    "reason": "CREDIT_BALANCE_EXHAUSTED",
+                    "message": f"Out of credit ({TEST_KEY})",
+                }
+            },
+        ),
+        (
+            403,
+            {
+                "error": {
+                    "code": 403,
+                    "details": [{"reason": "BILLING_DISABLED"}],
+                }
+            },
+        ),
+    ],
+    ids=[
+        "http_402",
+        "429_billing_disabled",
+        "429_credit_balance_exhausted",
+        "403_billing_disabled",
+    ],
+)
+def test_f11_credit_and_billing_exhaustion_raises_llm_credit_exhausted_without_retry(
+    status: int, body: dict[str, Any]
+) -> None:
+    calls = 0
+    sleeps: list[float] = []
+
+    def transport(req: Request, *, timeout: float) -> Any:
+        nonlocal calls
+        calls += 1
+        raise _http_error(req.full_url, status, body=body, headers={"Retry-After": "1"})
+
+    client = GeminiLLMClient(TEST_KEY, request=transport, sleep=sleeps.append, max_retries=3)
+    with pytest.raises(LLMCreditExhausted) as caught:
+        client.complete([{"role": "user", "content": "hi"}], model=MODEL)
+
+    assert calls == 1
+    assert sleeps == []
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    assert TEST_KEY not in "".join(traceback.format_exception(caught.value))
+
+
+def test_f11_ordinary_429_rate_limit_retries_and_never_raises_credit_exhausted() -> None:
+    calls = 0
+    sleeps: list[float] = []
+
+    def transport(req: Request, *, timeout: float) -> Any:
+        nonlocal calls
+        calls += 1
+        raise _http_error(
+            req.full_url,
+            429,
+            body={
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "message": "Rate limit exceeded; please retry shortly.",
+                }
+            },
+        )
+
+    client = GeminiLLMClient(
+        TEST_KEY, request=transport, sleep=sleeps.append, max_retries=2, base_delay=0.25
+    )
+    with pytest.raises(LLMError) as caught:
+        client.complete([{"role": "user", "content": "hi"}], model=MODEL)
+
+    assert not isinstance(caught.value, LLMCreditExhausted)
+    assert calls == 3
+    assert sleeps == [0.25, 0.5]
+
+
+@pytest.mark.parametrize("reason", ["BILLING_DISABLED", "CREDIT_BALANCE_EXHAUSTED"])
+def test_f11_sse_error_billing_exhaustion_raises_llm_credit_exhausted(reason: str) -> None:
+    ev1 = _sse_event(
+        {
+            "candidates": [{"content": {"parts": [{"text": "Start"}]}}],
+            "usageMetadata": {
+                "promptTokenCount": 50,
+                "candidatesTokenCount": 2,
+                "thoughtsTokenCount": 4,
+            },
+        }
+    )
+    ev2 = _sse_event(
+        {
+            "error": {
+                "code": 429,
+                "message": f"billing error {TEST_KEY}",
+                "details": [{"reason": reason}],
+            }
+        }
+    )
+    client = GeminiLLMClient(
+        TEST_KEY, request=lambda req, *, timeout: _IteratingStreamResponse([ev1, ev2])
+    )
+    stream = client.stream([{"role": "user", "content": "hi"}], model=MODEL)
+    assert next(stream) == "Start"
+    with pytest.raises(LLMCreditExhausted) as caught:
+        next(stream)
+
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    assert TEST_KEY not in "".join(traceback.format_exception(caught.value))
+    partial = partial_of(caught.value)
+    assert partial is not None
+    assert (partial.input_tokens, partial.output_tokens) == (50, 6)
+
+
+def test_f11_encode_messages_supports_list_text_blocks_and_rejects_invalid_payloads() -> None:
+    captured: list[dict[str, Any]] = []
+
+    def transport(req: Request, *, timeout: float) -> _FakeBinaryResponse:
+        assert req.data is not None
+        captured.append(json.loads(req.data.decode("utf-8")))
+        return _FakeBinaryResponse(json.dumps(_ok_payload("ok")).encode("utf-8"))
+
+    client = GeminiLLMClient(TEST_KEY, request=transport)
+    messages: list[Any] = [
+        {"role": "system", "content": [{"type": "text", "text": "System block"}]},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Hello "},
+                {"type": "text", "text": "Gemini!"},
+            ],
+        },
+        {"role": "assistant", "content": [{"type": "text", "text": "Hi there."}]},
+    ]
+    resp = client.complete(messages, model=MODEL, system="Base system")
+    assert resp.text == "ok"
+    assert captured[0]["systemInstruction"] == {"parts": [{"text": "Base system\n\nSystem block"}]}
+    assert captured[0]["contents"] == [
+        {"role": "user", "parts": [{"text": "Hello Gemini!"}]},
+        {"role": "model", "parts": [{"text": "Hi there."}]},
+    ]
+
+    for bad_content in (
+        [{"type": "image", "url": "https://example.test/a.png"}],
+        [{"type": "text", "text": 123}],
+        42,
+    ):
+        with pytest.raises(LLMError, match="content"):
+            client.complete(
+                [{"role": "user", "content": bad_content}],  # type: ignore[list-item]
+                model=MODEL,
+            )
