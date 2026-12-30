@@ -353,8 +353,8 @@ def test_command_exits_cleanly_when_every_case_ran(workspace: Path) -> None:
     assert len(entry["behavior_fingerprint"]) == 64
     assert isinstance(entry["models"], dict)
     assert entry["eval_cache_enabled"] is True
-    assert isinstance(entry["cached_reply_count"], int)
-    assert entry["cached_reply_count"] >= 0
+    assert isinstance(entry["cached_replies"], int)
+    assert entry["cached_replies"] >= 0
 
 
 def test_full_run_fails_closed_when_calibration_fails(
@@ -363,7 +363,7 @@ def test_full_run_fails_closed_when_calibration_fails(
     def fail_calibration(*args: object) -> float:
         raise LLMError("calibration unavailable")
 
-    monkeypatch.setattr(run_cli, "agreement", fail_calibration, raising=False)
+    monkeypatch.setattr("ballast.eval.calibration.agreement", fail_calibration)
     with pytest.raises(SystemExit) as stop:
         run_cli.main()
 

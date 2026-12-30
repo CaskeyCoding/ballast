@@ -57,7 +57,7 @@ def run_metadata(
     registry: ModelRegistry,
     *,
     provider: str | None = None,
-    cached_reply_count: int | None = None,
+    cached_replies: int | None = None,
 ) -> dict[str, object]:
     """Describe a run; append_entry merges these schema v2 fields at the entry top level."""
     metadata: dict[str, object] = {
@@ -67,8 +67,11 @@ def run_metadata(
         "behavior_fingerprint": behavior_fingerprint(),
         "eval_cache_enabled": bool(getattr(settings, "eval_cache", False)),
     }
-    if cached_reply_count is not None:
-        metadata["cached_reply_count"] = cached_reply_count
+    judge_model = registry.models.get("judge") or registry.models.get("grader")
+    if judge_model is not None:
+        metadata["judge_model"] = judge_model
+    if cached_replies is not None:
+        metadata["cached_replies"] = cached_replies
     for name in _CONFIG_FIELDS:
         if not hasattr(settings, name):
             continue

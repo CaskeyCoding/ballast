@@ -1,8 +1,7 @@
 """`make eval` / `python -m ballast.eval.run_cli`: the real eval run over the golden set.
 
-Wires the live gateway + RAG as the per-question process, judges faithfulness and citation support
-with a cheap model, calibrates the faithfulness judge on full runs, writes a results file, appends
-the metrics ledger, and prints a summary. `--limit N`, `--only ids`
+Wires the live gateway + RAG as the per-question process, judges faithfulness with a cheap model,
+writes a results file, appends the metrics ledger, and prints a summary. `--limit N`, `--only ids`
 and `--category cat` run a subset (cheaper and faster for a quick check); subset runs write a
 results file but do NOT touch the committed ledger, since their metrics are not comparable to a
 full-set baseline. The cache and budget guard keep cost bounded.
@@ -25,10 +24,7 @@ from ballast.core.ingest import CORPUS_DIR, build_index, chunk_corpus
 from ballast.core.llm import ClaudeClient, LLMClient
 from ballast.core.store import get_store
 from ballast.core.trace import MeteredClient, Trace
-from ballast.eval.calibration import agreement, load_labels
-from ballast.eval.fingerprint import run_metadata
 from ballast.eval.ledger import append_entry, git_sha
-from ballast.eval.metrics.citation_accuracy import citation_accuracy_score
 from ballast.eval.metrics.faithfulness import faithfulness_score
 from ballast.eval.metrics.relevancy import relevancy_score
 from ballast.eval.runner import (
@@ -66,6 +62,10 @@ def main() -> None:
     cache = ResponseCache.load(settings.eval_cache_path) if settings.eval_cache else None
     base: LLMClient = CachingClient(raw, cache) if cache else raw
     judge_client = MeteredClient(base, CostMeter(settings.run_budget_usd * 100), Trace("judge"))
+
+    from ballast.eval.calibration import agreement, load_labels
+    from ballast.eval.fingerprint import run_metadata
+    from ballast.eval.metrics.citation_accuracy import citation_accuracy_score
 
     ctx = HookContext(base, registry, settings)
     pre = compose_pre(settings.pre_hooks, ctx)
@@ -161,7 +161,7 @@ def main() -> None:
             metadata=run_metadata(
                 settings,
                 registry,
-                cached_reply_count=base.hits if isinstance(base, CachingClient) else None,
+                cached_replies=base.hits if isinstance(base, CachingClient) else None,
             ),
         )
 

@@ -114,6 +114,7 @@ def test_run_metadata_is_json_serializable_and_covers_run_configuration(
     assert metadata["schema_version"] == 2
     assert metadata["provider"] == "anthropic"
     assert metadata["models"] == {"generation": "model-g", "judge": "model-j"}
+    assert metadata["judge_model"] == "model-j"
     assert metadata["behavior_fingerprint"] == "behavior-123"
     assert metadata["retrieval"] == "hybrid"
     assert metadata["embedder"] == "hashing"
@@ -125,7 +126,7 @@ def test_run_metadata_is_json_serializable_and_covers_run_configuration(
     assert metadata["context_budget_tokens"] == 6000
     assert metadata["max_retries"] == 2
     assert metadata["eval_cache_enabled"] is False
-    assert "cached_reply_count" not in metadata
+    assert "cached_replies" not in metadata
     assert metadata["pre_hooks"] == ["size", "injection"]
     assert metadata["post_hooks"] == ["schema", "policy"]
     json.dumps(metadata)
@@ -134,6 +135,11 @@ def test_run_metadata_is_json_serializable_and_covers_run_configuration(
     assert module.run_metadata(settings, registry)["provider"] == "bedrock"
     explicit = module.run_metadata(settings, registry, provider="local")
     assert explicit["provider"] == "local"
+
+    grader_only = ModelRegistry(models={"grader": "model-grader"})
+    assert module.run_metadata(settings, grader_only)["judge_model"] == "model-grader"
+    no_judge = ModelRegistry(models={"generation": "model-g"})
+    assert "judge_model" not in module.run_metadata(settings, no_judge)
 
 
 def test_run_metadata_records_eval_cache_provenance(
@@ -144,10 +150,10 @@ def test_run_metadata_records_eval_cache_provenance(
     settings = _settings()
     settings.eval_cache = True
 
-    metadata = module.run_metadata(settings, ModelRegistry(), cached_reply_count=3)
+    metadata = module.run_metadata(settings, ModelRegistry(), cached_replies=3)
 
     assert metadata["eval_cache_enabled"] is True
-    assert metadata["cached_reply_count"] == 3
+    assert metadata["cached_replies"] == 3
 
 
 def test_ledger_metadata_merges_at_top_level(tmp_path: Path) -> None:
