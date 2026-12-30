@@ -26,12 +26,12 @@ import sys
 import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, get_args, get_origin
 
 from ballast import __version__
 
 if TYPE_CHECKING:
-    from ballast.core.config import Settings
+    from ballast.core.config import ModelRegistry, Settings
     from ballast.core.epistemic import EpistemicEnvelope
     from ballast.core.llm import LLMClient
     from ballast.core.trace import Trace
@@ -49,14 +49,30 @@ def _offline_pre_hooks() -> list[str]:
     return [name for name in candidates if name in PRE_HOOKS]
 
 
+def _allowed_provider_choices(annotation: Any) -> tuple[str, ...] | None:
+    if get_origin(annotation) is Literal:
+        choices = tuple(str(arg).lower() for arg in get_args(annotation) if isinstance(arg, str))
+        return choices or None
+    return None
+
+
 def _apply_provider(settings: Settings, provider: str | None) -> Settings:
     if provider is None:
         return settings
     normalized = provider.strip().lower()
     if not normalized:
         raise ValueError("--provider must be a non-empty provider name")
-    if "provider" in type(settings).model_fields:
-        return settings.model_copy(update={"provider": normalized})
+    fields = type(settings).model_fields
+    for field_name in ("llm_provider", "provider"):
+        if field_name in fields:
+            choices = _allowed_provider_choices(fields[field_name].annotation)
+            if choices is not None and normalized not in choices:
+                known = ", ".join(choices)
+                raise ValueError(
+                    f"provider {provider!r} is not configured in this build; "
+                    f"supported providers: {known}"
+                )
+            return settings.model_copy(update={field_name: normalized})
     if normalized in {"anthropic", "claude"}:
         return settings
     raise ValueError(
@@ -85,29 +101,71 @@ def _build_settings(*, offline: bool = False, provider: str | None = None) -> Se
     return _apply_provider(Settings(), provider)
 
 
+def _provider_factory_modules(provider_name: str | None) -> tuple[str, ...]:
+    if provider_name == "gemini":
+        return ("ballast.core.llm", "ballast.core.providers")
+    return ("ballast.core.providers", "ballast.core.llm")
+
+
 def _build_live_client(settings: Settings, *, provider: str | None = None) -> LLMClient:
-    """Build a live LLM client, bridging multi-provider factories when present."""
+    """Build a live LLM client, bridging provider factories (`#30`, `#35`) when present."""
     from ballast.core.llm import ClaudeClient, LLMClient
 
-    llm_mod = importlib.import_module("ballast.core.llm")
-    for factory_name in ("build_llm_client", "get_llm_client", "create_llm_client"):
-        factory = getattr(llm_mod, factory_name, None)
-        if callable(factory):
-            sig = inspect.signature(factory)
-            kwargs: dict[str, Any] = {}
-            if "settings" in sig.parameters:
-                kwargs["settings"] = settings
-            if provider is not None and "provider" in sig.parameters:
-                kwargs["provider"] = provider
-            client = factory(**kwargs) if kwargs else factory(settings)
-            if isinstance(client, LLMClient):
-                return client
-    if provider is not None and provider.strip().lower() not in {"anthropic", "claude"}:
+    active_provider = (
+        provider.strip().lower()
+        if provider is not None
+        else str(getattr(settings, "llm_provider", "anthropic")).strip().lower()
+    )
+    for mod_name in _provider_factory_modules(active_provider):
+        try:
+            mod = importlib.import_module(mod_name)
+        except ModuleNotFoundError:
+            continue
+        for factory_name in (
+            "create_client",
+            "build_llm_client",
+            "get_llm_client",
+            "create_llm_client",
+        ):
+            factory = getattr(mod, factory_name, None)
+            if callable(factory):
+                sig = inspect.signature(factory)
+                kwargs: dict[str, Any] = {}
+                if "settings" in sig.parameters:
+                    kwargs["settings"] = settings
+                if provider is not None and "provider" in sig.parameters:
+                    kwargs["provider"] = provider
+                client = factory(**kwargs) if kwargs else factory(settings)
+                if isinstance(client, LLMClient):
+                    return client
+    if active_provider not in {"anthropic", "claude"}:
         raise ValueError(
-            f"provider {provider!r} is not configured in this build; "
+            f"provider {active_provider!r} is not configured in this build; "
             "only 'anthropic' is available until optional provider support is installed"
         )
-    return ClaudeClient(settings.resolve_api_key())
+    claude_kwargs: dict[str, Any] = {}
+    claude_sig = inspect.signature(ClaudeClient.__init__)
+    if "prompt_caching" in claude_sig.parameters and hasattr(settings, "prompt_caching"):
+        claude_kwargs["prompt_caching"] = bool(getattr(settings, "prompt_caching", False))
+    return ClaudeClient(settings.resolve_api_key(), **claude_kwargs)
+
+
+def _build_model_registry(settings: Settings) -> ModelRegistry:
+    """Build a ModelRegistry, bridging provider-specific `create_registry` when present."""
+    from ballast.core.config import ModelRegistry
+
+    active_provider = str(getattr(settings, "llm_provider", "anthropic")).strip().lower()
+    for mod_name in _provider_factory_modules(active_provider):
+        try:
+            mod = importlib.import_module(mod_name)
+        except ModuleNotFoundError:
+            continue
+        factory = getattr(mod, "create_registry", None)
+        if callable(factory):
+            registry = factory(settings)
+            if isinstance(registry, ModelRegistry):
+                return registry
+    return ModelRegistry()
 
 
 def _resolve_corpus_dir(explicit: Path | None, *, required: bool = True) -> Path | None:
@@ -338,7 +396,6 @@ def _build_live_ask_gateway(
     policy_path: Path | None,
     include_provenance: bool,
 ) -> Gateway:
-    from ballast.core.config import ModelRegistry
     from ballast.core.cost import CostMeter
     from ballast.core.embed import get_embedder
     from ballast.core.ingest import CORPUS_DIR, chunk_corpus
@@ -375,7 +432,7 @@ def _build_live_ask_gateway(
     store = get_store(settings.vector_store, chroma_dir=settings.chroma_dir)
     ingest_build_index(corpus_dir, embedder, store=store)
     pairs = [(c.chunk_id, c.text) for c in chunk_corpus(corpus_dir)]
-    registry = ModelRegistry()
+    registry = _build_model_registry(settings)
     graph = build_pipeline(
         settings, client, registry, trace, store=store, embedder=embedder, chunks=pairs
     )

@@ -278,6 +278,41 @@ def test_ask_unknown_provider_fails_cleanly(
     assert "not configured in this build" in capsys.readouterr().err
 
 
+def test_cli_bridges_llm_provider_field_and_provider_factories(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typing import Literal
+
+    import ballast.core.llm as llm_mod
+    from ballast.core.config import ModelRegistry
+    from ballast.core.testing import FakeLLMClient
+
+    class MultiProviderSettings(Settings):
+        llm_provider: Literal["anthropic", "openai", "gemini"] = "anthropic"
+
+    base = MultiProviderSettings(_env_file=None, embedder="hashing")  # type: ignore[call-arg]
+    updated = cli._apply_provider(base, "gemini")
+    assert updated.model_dump()["llm_provider"] == "gemini"
+
+    with pytest.raises(ValueError, match="not configured in this build"):
+        cli._apply_provider(base, "unknown-provider")
+
+    fake_gemini = FakeLLMClient(default="gemini-reply")
+    fake_openai = FakeLLMClient(default="openai-reply")
+    fake_registry = ModelRegistry(models={"generation": "gemini-2.5-flash"})
+
+    monkeypatch.setattr(llm_mod, "create_client", lambda s: fake_gemini, raising=False)
+    monkeypatch.setattr(llm_mod, "create_registry", lambda s: fake_registry, raising=False)
+
+    fake_providers = types.ModuleType("ballast.core.providers")
+    fake_providers.create_client = lambda s: fake_openai  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "ballast.core.providers", fake_providers)
+
+    assert cli._build_live_client(updated, provider="gemini") is fake_gemini
+    assert cli._build_model_registry(updated) is fake_registry
+    assert cli._build_live_client(base, provider="openai") is fake_openai
+
+
 def test_invoke_gateway_bridges_stream_method() -> None:
     @dataclass
     class FakeEvent:
