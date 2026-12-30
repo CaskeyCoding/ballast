@@ -27,8 +27,10 @@ from ballast.core.llm import (
     LLMClient,
     LLMIncomplete,
     LLMRefusal,
+    LLMResponse,
     StreamingClient,
     _accepts_temperature,
+    attach_partial,
 )
 from ballast.core.tokens import min_prompt_cache_tokens
 from ballast.core.trace import MeteredClient, Trace
@@ -394,8 +396,48 @@ def test_refused_and_cutoff_calls_still_meter_provider_cache_tokens(
         cache_read_input_tokens=8_000,
     )
     [call] = trace.calls
+    assert call.partial is False
     assert call.cache_creation_input_tokens == 2_000
     assert call.cache_read_input_tokens == 8_000
+    assert call.cost_usd == pytest.approx(expected)
+    assert meter.spent_usd == pytest.approx(expected)
+
+
+def test_stream_eof_llm_incomplete_with_none_stop_reason_records_partial_true() -> None:
+    model = "claude-sonnet-5-5"
+
+    class _EOFStreamingClient:
+        def complete(self, *_args: Any, **_kwargs: Any) -> LLMResponse:
+            raise AssertionError("not used")
+
+        def stream(self, *_args: Any, **_kwargs: Any) -> Iterator[str]:
+            yield "partial text"
+            err = LLMIncomplete("stream ended at EOF without stop_reason")
+            attach_partial(
+                err,
+                LLMResponse(
+                    text="partial text",
+                    model=model,
+                    input_tokens=500,
+                    output_tokens=120,
+                    stop_reason=None,
+                    cache_read_input_tokens=4_000,
+                ),
+            )
+            raise err
+
+    meter, trace = CostMeter(cap_usd=1.0), Trace("eof-truncated-stream")
+    client = MeteredClient(_EOFStreamingClient(), meter, trace)  # type: ignore[arg-type]
+
+    with pytest.raises(LLMIncomplete, match="EOF"):
+        list(client.stream(_ASK, model=model))
+
+    [call] = trace.calls
+    assert call.partial is True
+    assert call.input_tokens == 500
+    assert call.output_tokens == 120
+    assert call.cache_read_input_tokens == 4_000
+    expected = cost_usd(model, 500, 120, cache_read_input_tokens=4_000)
     assert call.cost_usd == pytest.approx(expected)
     assert meter.spent_usd == pytest.approx(expected)
 

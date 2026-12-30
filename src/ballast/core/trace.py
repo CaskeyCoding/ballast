@@ -241,7 +241,7 @@ class MeteredClient:
             if isinstance(exc, LLMRefusal | LLMIncomplete):
                 unusable = partial_of(exc)
                 if unusable is not None:
-                    self._record(unusable, latency)
+                    self._record(unusable, latency, partial=unusable.stop_reason is None)
                     raise
             prompt = (system or "") + "".join(message_text(m) for m in messages)
             self._record_partial(partial_of(exc), model, prompt, received, latency_s=latency)
@@ -249,7 +249,7 @@ class MeteredClient:
         self._record(resp, self._clock() - start)
         return resp
 
-    def _record(self, resp: LLMResponse, latency_s: float) -> None:
+    def _record(self, resp: LLMResponse, latency_s: float, *, partial: bool = False) -> None:
         if resp.cached:
             cost = 0.0
         else:
@@ -269,6 +269,7 @@ class MeteredClient:
                 output_tokens=resp.output_tokens,
                 cost_usd=cost,
                 latency_s=latency_s,
+                partial=partial,
                 cached_input_tokens=resp.cached_input_tokens,
                 cache_write_tokens=resp.cache_write_tokens,
                 cache_creation_input_tokens=resp.cache_creation_input_tokens,

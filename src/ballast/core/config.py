@@ -33,6 +33,30 @@ PROVIDER_ENV_VARS: dict[str, str] = {
     "gemini": "GEMINI_API_KEY",
 }
 
+PROVIDER_LABELS: dict[str, str] = {
+    "anthropic": "Anthropic",
+    "openai": "OpenAI",
+    "gemini": "Gemini",
+}
+
+PROVIDER_JSON_KEYS: dict[str, tuple[str, ...]] = {
+    "anthropic": ("ANTHROPIC_API_KEY", "api_key", "anthropic_api_key"),
+    "openai": ("OPENAI_API_KEY", "api_key", "openai_api_key"),
+    "gemini": ("GEMINI_API_KEY", "api_key", "gemini_api_key"),
+}
+
+ALL_PROVIDER_JSON_KEYS: frozenset[str] = frozenset(
+    {
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "anthropic_api_key",
+        "openai_api_key",
+        "gemini_api_key",
+    }
+)
+
 PROVIDER_SECRET_ID_ENV_VARS: dict[str, str] = {
     "anthropic": "ANTHROPIC_SECRET_ID",
     "openai": "OPENAI_SECRET_ID",
@@ -86,18 +110,32 @@ def fetch_secret(
     return raw
 
 
-def _extract_secret_value(raw: str, json_keys: Sequence[str]) -> str:
+def _extract_secret_value(raw: str, target: str) -> str:
+    label = PROVIDER_LABELS[target]
     stripped = raw.strip()
     if stripped.startswith("{"):
         try:
             data = json.loads(stripped)
         except json.JSONDecodeError:
-            return stripped
-        if isinstance(data, dict) and data:
-            for name in json_keys:
-                if data.get(name):
-                    return str(data[name]).strip()
-            return str(next(iter(data.values()))).strip()
+            raise RuntimeError(f"{label} API key secret contains invalid JSON.") from None
+        if not isinstance(data, dict) or not data:
+            raise RuntimeError(f"{label} API key not found in JSON secret.")
+        allowed = PROVIDER_JSON_KEYS[target]
+        saw_allowed = False
+        for name in allowed:
+            if name in data:
+                saw_allowed = True
+                value = data[name]
+                if value is not None and str(value).strip():
+                    return str(value).strip()
+        if saw_allowed:
+            return ""
+        if len(data) == 1:
+            only_key, only_val = next(iter(data.items()))
+            if str(only_key) in ALL_PROVIDER_JSON_KEYS:
+                raise RuntimeError(f"{label} API key not found in JSON secret.")
+            return "" if only_val is None else str(only_val).strip()
+        raise RuntimeError(f"{label} API key not found in JSON secret.")
     return stripped
 
 
@@ -369,11 +407,15 @@ class Settings(BaseSettings):
         """
         target = provider or self.llm_provider
         env_key, secret_id, region, env_var, secret_env_var = self._provider_fields(target)
+        label = PROVIDER_LABELS[target]
         secret_id_clean = secret_id.strip() if secret_id else None
 
         if self.credential_source in ("env_first", "env_only"):
-            if env_key is not None and env_key.strip():
-                return env_key.strip()
+            if env_key is not None:
+                stripped_key = env_key.strip()
+                if not stripped_key:
+                    raise RuntimeError(f"{label} API key resolved to an empty value.")
+                return stripped_key
             if self.credential_source == "env_only" or not secret_id_clean:
                 raise RuntimeError(
                     f"no API key configured for provider {target!r}: set {env_var} "
@@ -394,17 +436,17 @@ class Settings(BaseSettings):
             raw = fetcher(secret_id_clean, region)
         except Exception as exc:  # noqa: BLE001 - discard potentially sensitive exception details
             raise RuntimeError(
-                f"could not read the {target} key from AWS Secrets Manager "
+                f"could not read the {label} key from AWS Secrets Manager "
                 f"(secret {secret_id_clean!r}): {type(exc).__name__}. Set {env_var} for local "
                 "env-first execution, check AWS credentials, or use Settings.offline() "
                 "without keys."
             ) from None
 
-        resolved = _extract_secret_value(raw, (env_var, "api_key"))
+        resolved = _extract_secret_value(raw, target)
         if not resolved:
             raise RuntimeError(
-                f"AWS Secrets Manager secret {secret_id_clean!r} for provider {target!r} "
-                f"resolved to an empty value. Set {env_var} or use Settings.offline()."
+                f"{label} API key resolved to an empty value from AWS Secrets Manager "
+                f"(secret {secret_id_clean!r}). Set {env_var} or use Settings.offline()."
             )
         return resolved
 
