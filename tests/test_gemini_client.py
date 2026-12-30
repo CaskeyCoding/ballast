@@ -1178,17 +1178,16 @@ def test_create_client_rejects_unsupported_provider_and_forwards_prompt_caching(
 ) -> None:
     _clear_cloud_env(monkeypatch)
 
-    # Unsupported provider (e.g. "openai" when PR #30 is not merged) must raise LLMError,
-    # never fall through to ClaudeClient.
-    openai_like = SimpleNamespace(
-        llm_provider="openai",
+    # Unsupported provider must raise LLMError, never fall through to ClaudeClient.
+    unknown_like = SimpleNamespace(
+        llm_provider="unknown",
         resolve_api_key=lambda **_: pytest.fail("must not resolve Anthropic credentials"),
         resolve_gemini_api_key=lambda **_: pytest.fail("must not resolve Gemini credentials"),
     )
-    with pytest.raises(LLMError, match="unsupported llm_provider: 'openai'"):
-        create_client(openai_like)  # type: ignore[arg-type]
-    with pytest.raises(LLMError, match="unsupported llm_provider: 'openai'"):
-        create_registry(openai_like)  # type: ignore[arg-type]
+    with pytest.raises(LLMError, match="unsupported llm_provider: 'unknown'"):
+        create_client(unknown_like)  # type: ignore[arg-type]
+    with pytest.raises(LLMError, match="unsupported llm_provider: 'unknown'"):
+        create_registry(unknown_like)  # type: ignore[arg-type]
 
     # When ClaudeClient accepts prompt_caching, create_client forwards settings.prompt_caching.
     captured_init: list[tuple[str, bool]] = []

@@ -13,7 +13,7 @@ import argparse
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 
-from ballast.core.config import OPENAI_MODELS, Settings
+from ballast.core.config import GEMINI_MODELS, OPENAI_MODELS, Settings
 from ballast.core.cost import CostMeter
 from ballast.core.embed import get_embedder
 from ballast.core.ingest import CORPUS_DIR, build_index, chunk_corpus
@@ -46,6 +46,11 @@ OPENAI_ALIASES = {
     "terra": "gpt-6.1-terra",
     "luna": "gpt-6-luna",
     "mini": "gpt-5.4-mini",
+}
+GEMINI_ALIASES = {
+    "pro": "gemini-2.5-pro",
+    "flash": "gemini-2.5-flash",
+    "flash-lite": "gemini-2.5-flash-lite",
 }
 
 _DIFF_KEYS = (
@@ -90,17 +95,23 @@ def main() -> None:
     args = parser.parse_args()
 
     settings = Settings()
-    aliases = OPENAI_ALIASES if settings.llm_provider == "openai" else MODEL_ALIASES
+    if settings.llm_provider == "openai":
+        aliases = OPENAI_ALIASES
+    elif settings.llm_provider == "gemini":
+        aliases = GEMINI_ALIASES
+    else:
+        aliases = MODEL_ALIASES
     names = parse_models(args.matrix)
     if not names:
         parser.error("select at least one matrix model")
     for name in names:
         model = aliases.get(name, name)
-        compatible = (
-            model in OPENAI_MODELS
-            if settings.llm_provider == "openai"
-            else model.startswith("claude-")
-        )
+        if settings.llm_provider == "openai":
+            compatible = model in OPENAI_MODELS
+        elif settings.llm_provider == "gemini":
+            compatible = model in GEMINI_MODELS
+        else:
+            compatible = model.startswith("claude-")
         if not compatible:
             parser.error(
                 f"matrix model {name!r} is incompatible with LLM_PROVIDER={settings.llm_provider}"
