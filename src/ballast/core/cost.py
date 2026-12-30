@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from ballast.core.tokens import GEMINI_CONTEXT_LIMITS
+
 # (input_usd_per_mtok, output_usd_per_mtok). Claude 5.5 rows: first-party list prices as of 2026-10.
 # GPT rows: OpenAI standard list prices as of 2026-12-30, without the 10% regional surcharge.
 PRICE_TABLE: dict[str, tuple[float, float]] = {
@@ -24,6 +26,11 @@ PRICE_TABLE: dict[str, tuple[float, float]] = {
     "gpt-6-luna": (0.10, 0.50),
     "gpt-5.4-mini": (0.75, 4.50),
     "gpt-5.4-mini-2026-03-17": (0.75, 4.50),
+    "gemini-2.5-pro": (1.25, 10.0),
+    "gemini-2.5-flash": (0.30, 2.50),
+    "gemini-2.5-flash-lite": (0.10, 0.40),
+    "gemini-2.0-flash": (0.10, 0.40),
+    "gemini-2.0-flash-lite": (0.075, 0.30),
     "fake-model": (0.0, 0.0),
 }
 
@@ -63,6 +70,7 @@ CONTEXT_LIMITS: dict[str, int] = {
     "gpt-6-luna": 922_000,
     "gpt-5.4-mini": 272_000,
     "gpt-5.4-mini-2026-03-17": 272_000,
+    **GEMINI_CONTEXT_LIMITS,
     "fake-model": 8_000,
 }
 
