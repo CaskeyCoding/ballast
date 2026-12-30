@@ -5,13 +5,18 @@ from __future__ import annotations
 import io
 import json
 import logging
+import os
 import ssl
+import subprocess
+import sys
 import time
 import traceback
 import urllib.request
 from collections.abc import Generator
 from email.message import Message as EmailMessage
 from email.utils import formatdate
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
@@ -19,6 +24,7 @@ from urllib.request import Request
 import pytest
 from pydantic import ValidationError
 
+from ballast.core import llm as llm_module
 from ballast.core.config import DEFAULT_MODELS, GEMINI_MODEL, GEMINI_MODELS, Settings
 from ballast.core.cost import CostMeter, context_limit_for, cost_usd, price_for
 from ballast.core.gemini_client import (
@@ -1117,3 +1123,188 @@ def test_stream_in_band_error_and_invalid_message_role() -> None:
 
     with pytest.raises(LLMError, match="unsupported message role"):
         client.complete([{"role": "tool", "content": "x"}], model=MODEL)
+
+
+# ---------------------------------------------------------------------------
+# 10. Integration gap regressions: circular imports, create_client guards, credential_source
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        (
+            "import sys, ballast.core.tokens; "
+            "assert 'ballast.core.llm' not in sys.modules; "
+            "import ballast.core.llm"
+        ),
+        "import ballast.core.llm, ballast.core.tokens",
+        "import ballast.core.cost, ballast.core.llm, ballast.core.tokens",
+    ],
+    ids=["tokens_then_llm", "llm_then_tokens", "cost_then_llm_then_tokens"],
+)
+def test_tokens_and_llm_import_cleanly_in_any_order_without_circular_import(
+    script: str,
+) -> None:
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in {
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AWS_PROFILE",
+        }
+    }
+    env["PYTHONPATH"] = src_dir
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, f"stderr: {result.stderr}\nstdout: {result.stdout}"
+
+
+def test_create_client_rejects_unsupported_provider_and_forwards_prompt_caching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_cloud_env(monkeypatch)
+
+    # Unsupported provider (e.g. "openai" when PR #30 is not merged) must raise LLMError,
+    # never fall through to ClaudeClient.
+    openai_like = SimpleNamespace(
+        llm_provider="openai",
+        resolve_api_key=lambda **_: pytest.fail("must not resolve Anthropic credentials"),
+        resolve_gemini_api_key=lambda **_: pytest.fail("must not resolve Gemini credentials"),
+    )
+    with pytest.raises(LLMError, match="unsupported llm_provider: 'openai'"):
+        create_client(openai_like)  # type: ignore[arg-type]
+    with pytest.raises(LLMError, match="unsupported llm_provider: 'openai'"):
+        create_registry(openai_like)  # type: ignore[arg-type]
+
+    # When ClaudeClient accepts prompt_caching, create_client forwards settings.prompt_caching.
+    captured_init: list[tuple[str, bool]] = []
+
+    class _CachingClaudeClient:
+        def __init__(self, api_key: str, *, prompt_caching: bool = False) -> None:
+            captured_init.append((api_key, prompt_caching))
+
+    monkeypatch.setattr(llm_module, "ClaudeClient", _CachingClaudeClient)
+    caching_settings = SimpleNamespace(
+        llm_provider="anthropic",
+        prompt_caching=True,
+        resolve_api_key=lambda *, fetch=None: "anthropic-caching-key",
+    )
+    client = create_client(caching_settings)  # type: ignore[arg-type]
+    assert isinstance(client, _CachingClaudeClient)
+    assert captured_init == [("anthropic-caching-key", True)]
+
+
+def test_resolve_gemini_api_key_honors_credential_source_modes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_cloud_env(monkeypatch)
+
+    class _CredSettings(Settings):
+        credential_source: str = "env_first"
+
+    def _fail_aws(*_: Any) -> str:
+        raise AssertionError("AWS fetcher must not be called")
+
+    # env_only: uses GEMINI_API_KEY and never calls AWS even if gemini_secret_id is set.
+    s_env_only_ok = _CredSettings(
+        _env_file=None,  # type: ignore[call-arg]
+        llm_provider="gemini",
+        credential_source="env_only",
+        gemini_api_key=f"  {TEST_KEY}  ",
+        gemini_secret_id="ballast/gemini-key",
+    )
+    assert s_env_only_ok.resolve_gemini_api_key(fetch=_fail_aws) == TEST_KEY
+
+    s_env_only_missing = _CredSettings(
+        _env_file=None,  # type: ignore[call-arg]
+        llm_provider="gemini",
+        credential_source="env_only",
+        gemini_api_key=None,
+        gemini_secret_id="ballast/gemini-key",
+    )
+    with pytest.raises(RuntimeError, match="env_only"):
+        s_env_only_missing.resolve_gemini_api_key(fetch=_fail_aws)
+
+    s_env_only_blank = _CredSettings(
+        _env_file=None,  # type: ignore[call-arg]
+        llm_provider="gemini",
+        credential_source="env_only",
+        gemini_api_key="   ",
+        gemini_secret_id="ballast/gemini-key",
+    )
+    with pytest.raises(RuntimeError, match="empty"):
+        s_env_only_blank.resolve_gemini_api_key(fetch=_fail_aws)
+
+    # aws_only: ignores GEMINI_API_KEY, requires explicit gemini_secret_id, fetches via AWS.
+    s_aws_only_no_secret = _CredSettings(
+        _env_file=None,  # type: ignore[call-arg]
+        llm_provider="gemini",
+        credential_source="aws_only",
+        gemini_api_key="env-must-be-ignored",
+        gemini_secret_id=None,
+    )
+    with pytest.raises(RuntimeError, match="aws_only"):
+        s_aws_only_no_secret.resolve_gemini_api_key(fetch=_fail_aws)
+
+    fetched: list[tuple[str, str | None]] = []
+
+    def _aws_fetch(secret_id: str, region: str | None) -> str:
+        fetched.append((secret_id, region))
+        return json.dumps({"GEMINI_API_KEY": "from-aws-only-secret"})
+
+    s_aws_only = _CredSettings(
+        _env_file=None,  # type: ignore[call-arg]
+        llm_provider="gemini",
+        credential_source="aws_only",
+        gemini_api_key="env-must-be-ignored",
+        gemini_secret_id="ballast/gemini-prod",
+        aws_region="us-west-2",
+    )
+    assert s_aws_only.resolve_gemini_api_key(fetch=_aws_fetch) == "from-aws-only-secret"
+    assert fetched == [("ballast/gemini-prod", "us-west-2")]
+
+    # env_first: rejects whitespace-only GEMINI_API_KEY without touching AWS.
+    s_env_first_blank = _CredSettings(
+        _env_file=None,  # type: ignore[call-arg]
+        llm_provider="gemini",
+        credential_source="env_first",
+        gemini_api_key=" \t ",
+        gemini_secret_id="ballast/gemini-prod",
+    )
+    with pytest.raises(RuntimeError, match="empty"):
+        s_env_first_blank.resolve_gemini_api_key(fetch=_fail_aws)
+
+
+def test_resolve_gemini_api_key_delegates_when_multi_provider_resolve_api_key_exists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_cloud_env(monkeypatch)
+    delegated: list[tuple[str | None, Any]] = []
+
+    class _MultiProviderSettings(Settings):
+        def resolve_api_key(  # type: ignore[override]
+            self, provider: str | None = None, *, fetch: Any = None
+        ) -> str:
+            delegated.append((provider, fetch))
+            return "delegated-gemini-key"
+
+    def _custom_fetch(_id: str, _region: str | None) -> str:
+        return "unused"
+
+    settings = _MultiProviderSettings(_env_file=None, llm_provider="gemini")  # type: ignore[call-arg]
+    assert settings.resolve_gemini_api_key(fetch=_custom_fetch) == "delegated-gemini-key"
+    assert delegated == [("gemini", _custom_fetch)]

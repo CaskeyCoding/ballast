@@ -8,6 +8,7 @@ built and unit-tested against the FakeLLMClient with no key at all.
 
 from __future__ import annotations
 
+import inspect
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -202,17 +203,48 @@ class Settings(BaseSettings):
     def resolve_gemini_api_key(self, *, fetch: SecretFetcher | None = None) -> str:
         """Resolve GEMINI_API_KEY or optional GEMINI_SECRET_ID with zero cross-provider fallback.
 
-        Never falls back to Anthropic/OpenAI credentials and never touches AWS when
-        `gemini_api_key` is provided or when `gemini_secret_id` is unset.
+        Delegates to `resolve_api_key("gemini", fetch=fetch)` when a multi-provider
+        `resolve_api_key(provider, ...)` implementation is present; otherwise honors
+        `credential_source` (`"env_first"`, `"env_only"`, `"aws_only"`). Never falls back to
+        Anthropic/OpenAI credentials and never touches AWS offline when unconfigured.
         """
-        if self.gemini_api_key is not None:
-            key = self.gemini_api_key.strip()
-            if not key:
-                raise RuntimeError("Gemini API key resolved to an empty value.")
-            return key
+        resolve_api_key = getattr(self, "resolve_api_key", None)
+        if callable(resolve_api_key):
+            params = list(inspect.signature(resolve_api_key).parameters.values())
+            has_provider_arg = any(
+                p.kind
+                in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.VAR_POSITIONAL,
+                )
+                for p in params
+            )
+            if has_provider_arg:
+                return str(resolve_api_key("gemini", fetch=fetch))
+
+        credential_source = getattr(self, "credential_source", "env_first")
+        if credential_source not in ("env_first", "env_only", "aws_only"):
+            raise RuntimeError(f"unsupported credential_source: {credential_source!r}")
+
+        if credential_source != "aws_only":
+            if self.gemini_api_key is not None:
+                key = self.gemini_api_key.strip()
+                if not key:
+                    raise RuntimeError("Gemini API key resolved to an empty value.")
+                return key
+            if credential_source == "env_only":
+                raise RuntimeError(
+                    "Gemini API key is not configured. Set GEMINI_API_KEY "
+                    "(credential_source='env_only')."
+                )
 
         secret_id = self.gemini_secret_id.strip() if self.gemini_secret_id else ""
         if not secret_id:
+            if credential_source == "aws_only":
+                raise RuntimeError(
+                    "credential_source='aws_only' for Gemini requires an explicit GEMINI_SECRET_ID."
+                )
             raise RuntimeError(
                 "Gemini API key is not configured. Set GEMINI_API_KEY or GEMINI_SECRET_ID."
             )

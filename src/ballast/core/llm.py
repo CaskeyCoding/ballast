@@ -10,6 +10,7 @@ exponential backoff over the transient anthropic error classes so we add no extr
 
 from __future__ import annotations
 
+import inspect
 import re
 import time
 from collections.abc import Callable, Generator, Sequence
@@ -283,19 +284,28 @@ def _gemini_model(settings: Settings) -> str:
 
 def create_client(settings: Settings, *, fetch: SecretFetcher | None = None) -> LLMClient:
     """Build the configured provider client without cross-provider credential fallback."""
-    if settings.llm_provider == "gemini":
+    provider: str = settings.llm_provider
+    if provider == "anthropic":
+        kwargs: dict[str, Any] = {}
+        if "prompt_caching" in inspect.signature(ClaudeClient).parameters:
+            kwargs["prompt_caching"] = bool(getattr(settings, "prompt_caching", False))
+        return ClaudeClient(settings.resolve_api_key(fetch=fetch), **kwargs)
+    if provider == "gemini":
         from ballast.core.gemini_client import GeminiLLMClient
 
         _gemini_model(settings)
         return GeminiLLMClient(settings.resolve_gemini_api_key(fetch=fetch))
-    return ClaudeClient(settings.resolve_api_key(fetch=fetch))
+    raise LLMError(f"unsupported llm_provider: {provider!r}")
 
 
 def create_registry(settings: Settings) -> ModelRegistry:
     """Build the role-to-model registry for the configured LLM provider."""
     from ballast.core.config import DEFAULT_MODELS, ModelRegistry
 
-    if settings.llm_provider == "gemini":
+    provider: str = settings.llm_provider
+    if provider == "anthropic":
+        return ModelRegistry()
+    if provider == "gemini":
         model = _gemini_model(settings)
         return ModelRegistry(models=dict.fromkeys(DEFAULT_MODELS, model))
-    return ModelRegistry()
+    raise LLMError(f"unsupported llm_provider: {provider!r}")
