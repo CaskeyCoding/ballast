@@ -1,4 +1,4 @@
-"""Shared gateway contracts: the request/answer envelope and the hook result.
+"""Shared gateway contracts: request/answer envelopes, hook results, responses, and stream events.
 
 A hook returns a `HookResult` that either allows the message through, blocks it (short-circuiting
 to a safe fallback), or modifies it (a redacted request, or a corrected answer). This one small type
@@ -10,7 +10,18 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal
 
+from ballast.core.epistemic import EpistemicEnvelope
+
 Action = Literal["allow", "block", "modify"]
+StreamEventType = Literal["phase", "delta", "complete", "blocked"]
+StreamPhase = Literal[
+    "input_guards",
+    "retrieve",
+    "grade",
+    "generate",
+    "critique",
+    "output_guards",
+]
 
 
 @dataclass
@@ -48,3 +59,31 @@ class HookResult:
     @classmethod
     def modify_answer(cls, answer: Answer, rule: str, reason: str) -> HookResult:
         return cls(action="modify", rule=rule, reason=reason, answer=answer)
+
+
+@dataclass
+class AuditEntry:
+    stage: str  # "input" | "output" | "provenance"
+    hook: str
+    action: str
+    rule: str = ""
+    reason: str = ""
+
+
+@dataclass
+class GatewayResponse:
+    answer: Answer
+    blocked: bool
+    audit: list[AuditEntry] = field(default_factory=list)
+    provenance: EpistemicEnvelope | None = None
+
+
+@dataclass(frozen=True)
+class StreamEvent:
+    """Typed event yielded by `Gateway.stream` and `Gateway.astream`."""
+
+    type: StreamEventType
+    phase: StreamPhase | None = None
+    delta: str = ""
+    detail: str = ""
+    response: GatewayResponse | None = None
