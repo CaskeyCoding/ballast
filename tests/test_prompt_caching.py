@@ -142,6 +142,35 @@ def test_default_off_preserves_plain_string_system_and_base_pricing(streaming: b
     assert trace.calls[0].cached is False
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+def test_default_off_strips_internal_cache_markers_without_altering_plain_messages(
+    streaming: bool,
+) -> None:
+    sdk = _SDK(lambda _req: _raw("Answer.", model="claude-sonnet-5-5"))
+    client = _claude(sdk, prompt_caching=False)
+    messages: list[dict[str, Any]] = [
+        {"role": "user", "content": "stable context", "cacheable": True},
+        {"role": "assistant", "content": "ok", "stable_prefix": True},
+        {"role": "user", "content": "plain question"},
+    ]
+
+    if streaming:
+        assert (
+            "".join(client.stream(messages, model="claude-sonnet-5-5", system="sys")) == "Answer."
+        )
+    else:
+        assert client.complete(messages, model="claude-sonnet-5-5", system="sys").text == "Answer."
+
+    [req] = sdk.requests
+    assert req["system"] == "sys"
+    assert req["messages"] == [
+        {"role": "user", "content": "stable context"},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "plain question"},
+    ]
+    assert _count_cache_markers(req) == 0
+
+
 # --- 2. Opt-in thresholds, stable prefixes only, volatile turn excluded, max 4 breakpoints ------
 
 

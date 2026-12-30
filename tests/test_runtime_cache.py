@@ -764,3 +764,61 @@ def test_empty_text_errors_and_interrupted_streams_remain_excluded(
             next(gen)
     assert len(cache) == 0
     assert interrupted.calls == 2
+
+
+# --- 7. Review findings F-10 and F-12 -----------------------------------------------------------
+
+
+def test_infer_provider_maps_known_client_class_names_without_provider_attr() -> None:
+    class OpenAIClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(self, *_args: Any, model: str, **_kw: Any) -> LLMResponse:
+            self.calls += 1
+            return LLMResponse(f"oai-{self.calls}", model, 10, 5, "completed")
+
+    class GeminiLLMClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(self, *_args: Any, model: str, **_kw: Any) -> LLMResponse:
+            self.calls += 1
+            return LLMResponse(f"gem-{self.calls}", model, 10, 5, "STOP")
+
+    cache = ResponseCache()
+    msgs = [{"role": "user", "content": "same prompt"}]
+
+    oai_base = OpenAIClient()
+    oai_inferred = CachingClient(oai_base, cache)
+    oai_explicit = CachingClient(OpenAIClient(), cache, provider="openai")
+    assert oai_inferred.provider == "openai"
+    r1 = oai_inferred.complete(msgs, model="gpt-6.2-sol")
+    r2 = oai_explicit.complete(msgs, model="gpt-6.2-sol")
+    assert r2 == r1 and r2.cached is True
+    assert oai_explicit.hits == 1 and oai_base.calls == 1
+
+    gem_base = GeminiLLMClient()
+    gem_inferred = CachingClient(gem_base, cache)
+    gem_explicit = CachingClient(GeminiLLMClient(), cache, provider="gemini")
+    assert gem_inferred.provider == "gemini"
+    g1 = gem_inferred.complete(msgs, model="gemini-2.5-flash")
+    g2 = gem_explicit.complete(msgs, model="gemini-2.5-flash")
+    assert g2 == g1 and g2.cached is True
+    assert gem_explicit.hits == 1 and gem_base.calls == 1
+
+
+def test_disabled_caches_skip_disk_load_on_corrupt_files(tmp_path: Path) -> None:
+    corrupt_llm = tmp_path / "llm_cache.json"
+    corrupt_emb = tmp_path / "embed_cache.json"
+    corrupt_llm.write_text("{not valid json", encoding="utf-8")
+    corrupt_emb.write_text("{not valid json", encoding="utf-8")
+
+    # Disabled caches must perform zero disk reads and never fail on corrupt files.
+    rc_dir = ResponseCache(cache_dir=tmp_path, enabled=False)
+    rc_path = ResponseCache(disk_path=corrupt_llm, enabled=False)
+    ec_dir = EmbeddingCache(cache_dir=tmp_path, enabled=False)
+    ec_path = EmbeddingCache(disk_path=corrupt_emb, enabled=False)
+
+    assert len(rc_dir) == 0 and len(rc_path) == 0
+    assert len(ec_dir) == 0 and len(ec_path) == 0

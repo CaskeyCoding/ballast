@@ -42,7 +42,7 @@ PROVIDER_LABELS: dict[str, str] = {
 PROVIDER_JSON_KEYS: dict[str, tuple[str, ...]] = {
     "anthropic": ("ANTHROPIC_API_KEY", "api_key", "anthropic_api_key"),
     "openai": ("OPENAI_API_KEY", "api_key", "openai_api_key"),
-    "gemini": ("GEMINI_API_KEY", "api_key", "gemini_api_key"),
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY", "api_key", "gemini_api_key", "google_api_key"),
 }
 
 ALL_PROVIDER_JSON_KEYS: frozenset[str] = frozenset(
@@ -54,6 +54,7 @@ ALL_PROVIDER_JSON_KEYS: frozenset[str] = frozenset(
         "anthropic_api_key",
         "openai_api_key",
         "gemini_api_key",
+        "google_api_key",
     }
 )
 
@@ -335,7 +336,8 @@ class Settings(BaseSettings):
         cls,
         *,
         provider: ProviderName,
-        secret_id: str,
+        secret_id: str | None = None,
+        aws_secret_id: str | None = None,
         aws_region: str | None = None,
         **overrides: Any,
     ) -> Settings:
@@ -343,20 +345,25 @@ class Settings(BaseSettings):
         if provider not in PROVIDER_ENV_VARS:
             known = ", ".join(sorted(PROVIDER_ENV_VARS))
             raise ValueError(f"unknown provider {provider!r}; expected one of: {known}")
-        if not secret_id.strip():
+        resolved_secret_id = secret_id if secret_id is not None else aws_secret_id
+        if not resolved_secret_id or not resolved_secret_id.strip():
             raise ValueError("for_isolated_paid_runner requires a non-empty secret_id")
         params: dict[str, Any] = {
             "_env_file": None,
             "llm_provider": provider,
             "credential_source": "aws_only",
+            "offline_mode": False,
+            "cache_enabled": False,
+            "prompt_caching": False,
             "anthropic_api_key": None,
             "openai_api_key": None,
             "gemini_api_key": None,
             "anthropic_secret_id": None,
             "openai_secret_id": None,
             "gemini_secret_id": None,
-            f"{provider}_secret_id": secret_id.strip(),
+            f"{provider}_secret_id": resolved_secret_id.strip(),
             "aws_region": aws_region,
+            "openai_region": aws_region if aws_region is not None else "us-east-1",
         }
         params.update(overrides)
         return cls(**params)

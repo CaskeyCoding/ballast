@@ -167,6 +167,7 @@ class EmbeddingCache:
         ttl_seconds: float | None = None,
         cache_dir: Path | None = None,
         path: Path | None = None,
+        disk_path: Path | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.enabled = enabled
@@ -175,13 +176,14 @@ class EmbeddingCache:
         self._clock = clock
         self._lock = threading.RLock()
         self._store: OrderedDict[str, _EmbeddingEntry] = OrderedDict()
-        if path is not None:
-            self._disk_path: Path | None = path
+        resolved_path = disk_path if disk_path is not None else path
+        if resolved_path is not None:
+            self._disk_path: Path | None = resolved_path
         elif cache_dir is not None:
             self._disk_path = cache_dir / "embed_cache.json"
         else:
             self._disk_path = None
-        if self._disk_path is not None and self._disk_path.exists():
+        if self.enabled and self._disk_path is not None and self._disk_path.exists():
             self._load_into_store(self._disk_path)
 
     @classmethod

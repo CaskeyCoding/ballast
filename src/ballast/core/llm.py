@@ -315,7 +315,7 @@ class ClaudeClient:
             kwargs = {
                 "model": model,
                 "max_tokens": max_tokens,
-                "messages": list(messages),
+                "messages": [_strip_cache_markers(m) for m in messages],
             }
             if system is not None:
                 kwargs["system"] = system
@@ -341,21 +341,22 @@ class ClaudeClient:
             temperature=temperature,
         )
 
-        last_exc: BaseException | None = None
+        terminal_err: LLMError | None = None
         for attempt in range(self._max_retries + 1):
             try:
                 resp = _parse_response(self._client.messages.create(**kwargs), model)
             except Exception as exc:  # noqa: BLE001 - classified just below
-                last_exc = exc
                 if not _is_transient(exc) or attempt == self._max_retries:
                     detail = _scrub_secret(str(exc), self._api_key)
-                    raise LLMError(f"completion failed for model {model!r}: {detail}") from exc
+                    terminal_err = LLMError(f"completion failed for model {model!r}: {detail}")
+                    break
                 self._sleep(self._base_delay * (2**attempt))
             else:
                 return _require_finished(resp)
-        # unreachable: the loop either returns or raises, but keeps mypy total
-        detail = _scrub_secret(str(last_exc), self._api_key)
-        raise LLMError(f"completion failed for model {model!r}: {detail}")
+        if terminal_err is not None:
+            raise terminal_err
+        # unreachable: the loop either returns or sets terminal_err, but keeps mypy total
+        raise LLMError(f"completion failed for model {model!r}")
 
     def stream(
         self,
@@ -374,6 +375,8 @@ class ClaudeClient:
             temperature=temperature,
         )
         streamed_parts: list[str] = []
+        stream_err: LLMError | None = None
+        resp: LLMResponse | None = None
         try:
             with self._client.messages.stream(**kwargs) as stream:
                 try:
@@ -389,9 +392,11 @@ class ClaudeClient:
                     resp = replace(resp, text="".join(streamed_parts))
         except Exception as exc:  # noqa: BLE001 - normalize to our typed error
             detail = _scrub_secret(str(exc), self._api_key)
-            error = LLMError(f"streaming failed for model {model!r}: {detail}")
-            attach_partial(error, partial_of(exc))
-            raise error from exc
+            stream_err = LLMError(f"streaming failed for model {model!r}: {detail}")
+            attach_partial(stream_err, partial_of(exc))
+        if stream_err is not None:
+            raise stream_err
+        assert resp is not None
         return _require_finished(resp)
 
 

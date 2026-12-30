@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import io
 import json
+import traceback
+from collections.abc import Iterator
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 
@@ -42,6 +45,9 @@ _CLOUD_ENV_VARS = (
     "AWS_SESSION_TOKEN",
     "AWS_PROFILE",
     "AWS_REGION",
+    "OPENAI_REGION",
+    "CACHE_ENABLED",
+    "PROMPT_CACHING",
 )
 
 
@@ -419,7 +425,7 @@ def test_json_secret_rejects_cross_provider_keys_and_malformed_json() -> None:
         )
     with pytest.raises(RuntimeError, match="Gemini API key not found in JSON secret"):
         gem_settings.resolve_api_key(
-            fetch=lambda _sid, _reg: json.dumps({"GOOGLE_API_KEY": "fake-google-key"})
+            fetch=lambda _sid, _reg: json.dumps({"OPENAI_API_KEY": "fake-oai-key"})
         )
 
     # Cross-provider JSON payload must also be rejected for OpenAI and Anthropic.
@@ -465,3 +471,92 @@ def test_json_secret_rejects_cross_provider_keys_and_malformed_json() -> None:
         )
         == "fake-generic-secret"
     )
+
+
+# --- 7. Review findings F-03, F-05, and F-15(b) -------------------------------------------------
+
+
+def test_isolated_paid_runner_ignores_ambient_offline_region_and_caching_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OFFLINE", "true")
+    monkeypatch.setenv("OFFLINE_MODE", "true")
+    monkeypatch.setenv("OPENAI_REGION", "eu-west-1")
+    monkeypatch.setenv("CACHE_ENABLED", "true")
+    monkeypatch.setenv("PROMPT_CACHING", "true")
+
+    seen: list[tuple[str, str | None]] = []
+
+    def _fetch(sid: str, region: str | None) -> str:
+        seen.append((sid, region))
+        return "fake-aws-secret"
+
+    runner = Settings.for_isolated_paid_runner(
+        provider="openai",
+        aws_region="us-east-1",
+        aws_secret_id="test/secret",
+    )
+    assert runner.offline_mode is False
+    assert runner.embedder != "hashing"
+    assert "advice" in runner.pre_hooks
+    assert "injection-llm" in runner.pre_hooks
+    assert runner.cache_enabled is False
+    assert runner.prompt_caching is False
+    assert runner.resolve_openai_api_key(fetch=_fetch) == "fake-aws-secret"
+    assert seen == [("test/secret", "us-east-1")]
+
+
+def test_claude_client_errors_sever_cause_and_context_without_secret_leak() -> None:
+    secret_tok = "sk-ant-secret-xyz"
+
+    def _fail_create(**_kwargs: Any) -> Any:
+        raise ValueError(f"upstream auth rejected {secret_tok}")
+
+    @contextmanager
+    def _fail_stream(**_kwargs: Any) -> Iterator[Any]:
+        yield SimpleNamespace(
+            text_stream=iter(["partial"]),
+            get_final_message=lambda: (_ for _ in ()).throw(
+                RuntimeError(f"stream auth rejected {secret_tok}")
+            ),
+            current_message_snapshot=SimpleNamespace(
+                content=[],
+                model="claude-sonnet-5-5",
+                usage=SimpleNamespace(input_tokens=10, output_tokens=2),
+            ),
+        )
+
+    sdk = SimpleNamespace(messages=SimpleNamespace(create=_fail_create, stream=_fail_stream))
+    client = ClaudeClient(secret_tok, client_factory=lambda _k: sdk, max_retries=0)
+
+    with pytest.raises(LLMError) as complete_exc:
+        client.complete([{"role": "user", "content": "hi"}], model="claude-sonnet-5-5")
+    assert complete_exc.value.__cause__ is None
+    assert complete_exc.value.__context__ is None
+    assert secret_tok not in "".join(traceback.format_exception(complete_exc.value))
+
+    stream = client.stream([{"role": "user", "content": "hi"}], model="claude-sonnet-5-5")
+    assert next(stream) == "partial"
+    with pytest.raises(LLMError) as stream_exc:
+        next(stream)
+    assert stream_exc.value.__cause__ is None
+    assert stream_exc.value.__context__ is None
+    assert secret_tok not in "".join(traceback.format_exception(stream_exc.value))
+
+
+@pytest.mark.parametrize("key_name", ["google_api_key", "GOOGLE_API_KEY"])
+def test_google_api_key_json_accepted_for_gemini_and_rejected_for_other_providers(
+    key_name: str,
+) -> None:
+    payload = json.dumps({key_name: "fake-gem-key"})
+
+    gem = Settings(_env_file=None, llm_provider="gemini", gemini_secret_id="optin/gemini")  # type: ignore[call-arg]
+    assert gem.resolve_gemini_api_key(fetch=lambda _sid, _reg: payload) == "fake-gem-key"
+
+    anth = Settings(_env_file=None, llm_provider="anthropic", anthropic_secret_id="optin/anth")  # type: ignore[call-arg]
+    with pytest.raises(RuntimeError, match="Anthropic API key not found in JSON secret"):
+        anth.resolve_api_key(fetch=lambda _sid, _reg: payload)
+
+    oai = Settings(_env_file=None, llm_provider="openai", openai_secret_id="optin/oai")  # type: ignore[call-arg]
+    with pytest.raises(RuntimeError, match="OpenAI API key not found in JSON secret"):
+        oai.resolve_openai_api_key(fetch=lambda _sid, _reg: payload)

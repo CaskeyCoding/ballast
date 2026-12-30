@@ -166,6 +166,7 @@ class ResponseCache:
         ttl_seconds: float | None = None,
         cache_dir: Path | None = None,
         path: Path | None = None,
+        disk_path: Path | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.enabled = enabled
@@ -174,13 +175,14 @@ class ResponseCache:
         self._clock = clock
         self._lock = threading.RLock()
         self._store: OrderedDict[str, _CacheEntry] = OrderedDict()
-        if path is not None:
-            self._disk_path: Path | None = path
+        resolved_path = disk_path if disk_path is not None else path
+        if resolved_path is not None:
+            self._disk_path: Path | None = resolved_path
         elif cache_dir is not None:
             self._disk_path = cache_dir / "llm_cache.json"
         else:
             self._disk_path = None
-        if self._disk_path is not None and self._disk_path.exists():
+        if self.enabled and self._disk_path is not None and self._disk_path.exists():
             self._load_into_store(self._disk_path)
 
     @classmethod
@@ -313,21 +315,36 @@ class ResponseCache:
         return cache
 
 
+_KNOWN_PROVIDER_CLASSES: dict[str, str] = {
+    "ClaudeClient": "anthropic",
+    "OpenAIClient": "openai",
+    "GeminiLLMClient": "gemini",
+}
+
+
 def _infer_provider(base: object) -> str:
     direct = getattr(base, "provider", None)
     if isinstance(direct, str) and direct:
         return direct
+    direct_name = type(base).__name__
+    if direct_name in _KNOWN_PROVIDER_CLASSES:
+        return _KNOWN_PROVIDER_CLASSES[direct_name]
     inner = getattr(base, "_base", None)
     if inner is not None:
         nested = getattr(inner, "provider", None)
         if isinstance(nested, str) and nested:
             return nested
-        return type(inner).__name__
-    return type(base).__name__
+        inner_name = type(inner).__name__
+        return _KNOWN_PROVIDER_CLASSES.get(inner_name, inner_name)
+    return direct_name
 
 
 class CachingClient:
     """An `LLMClient` decorator that serves identical requests from a `ResponseCache`."""
+
+    @staticmethod
+    def _infer_provider(client: object) -> str:
+        return _infer_provider(client)
 
     def __init__(
         self,
@@ -340,7 +357,7 @@ class CachingClient:
     ) -> None:
         self._base = base
         self._cache = cache
-        self.provider = provider or _infer_provider(base)
+        self.provider = provider or self._infer_provider(base)
         self._trace = trace
         self._clock = clock
         self._lock = threading.Lock()
