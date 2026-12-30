@@ -1,10 +1,13 @@
-"""`make eval` / `python -m ballast.eval.run_cli`: the real eval run over the golden set.
+"""`make eval` / `python -m ballast.eval.run_cli`: run the golden eval set.
 
 Wires the live gateway + RAG as the per-question process, judges faithfulness with a cheap model,
-writes a results file, appends the metrics ledger, and prints a summary. `--limit N`, `--only ids`
-and `--category cat` run a subset (cheaper and faster for a quick check); subset runs write a
-results file but do NOT touch the committed ledger, since their metrics are not comparable to a
-full-set baseline. The cache and budget guard keep cost bounded.
+writes results, appends full-run metrics to the ledger, and prints a summary. `--limit N`,
+`--only ids`, and `--category cat` run a subset; subset runs never touch the committed ledger.
+
+`BALLAST_EVAL_CORPUS_DIR` optionally selects another corpus, and
+`BALLAST_EVAL_STRICT_FRONTMATTER` accepts `1`/`true`/`yes` or `0`/`false`/`no`. By default the
+bundled `corpus/` remains strict, while a user corpus defaults to flexible frontmatter. The same
+resolved corpus and strict mode feed indexing, chunking, fingerprints, and run metadata.
 
 Each case is appended to `eval/results/*.cases.jsonl` as it finishes. A model, guardrail or judge
 failure is recorded as a failed case and the run continues; the command then exits nonzero.
@@ -13,17 +16,21 @@ failure is recorded as a failed case and the run continues; the command then exi
 from __future__ import annotations
 
 import argparse
+import os
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 
 from ballast.core.cache import CachingClient, ResponseCache
 from ballast.core.config import ModelRegistry, Settings
+from ballast.core.corpus import resolve_strict_frontmatter
 from ballast.core.cost import CostMeter
 from ballast.core.embed import get_embedder
 from ballast.core.ingest import CORPUS_DIR, build_index, chunk_corpus
 from ballast.core.llm import ClaudeClient, LLMClient
 from ballast.core.store import get_store
 from ballast.core.trace import MeteredClient, Trace
+from ballast.eval.fingerprint import run_metadata
 from ballast.eval.ledger import append_entry, git_sha
 from ballast.eval.metrics.faithfulness import faithfulness_score
 from ballast.eval.metrics.relevancy import relevancy_score
@@ -45,6 +52,34 @@ from ballast.obs.store import save_trace
 from ballast.rag.pipeline import build_pipeline
 
 
+def resolve_eval_corpus_options(
+    corpus_dir: Path | str | None = None, strict_frontmatter: bool | None = None
+) -> tuple[Path, bool]:
+    corpus_root = Path(corpus_dir) if corpus_dir is not None else CORPUS_DIR
+    return corpus_root, resolve_strict_frontmatter(corpus_root, strict_frontmatter)
+
+
+def eval_corpus_from_env(
+    environ: Mapping[str, str] | None = None,
+) -> tuple[Path, bool | None]:
+    env = os.environ if environ is None else environ
+    raw_corpus = env.get("BALLAST_EVAL_CORPUS_DIR", "").strip()
+    corpus_root = Path(raw_corpus) if raw_corpus else CORPUS_DIR
+    raw_strict = env.get("BALLAST_EVAL_STRICT_FRONTMATTER", "").strip().lower()
+    if not raw_strict:
+        strict = None
+    elif raw_strict in {"1", "true", "yes"}:
+        strict = True
+    elif raw_strict in {"0", "false", "no"}:
+        strict = False
+    else:
+        raise ValueError(
+            "BALLAST_EVAL_STRICT_FRONTMATTER must be empty, one of "
+            "1/true/yes, or one of 0/false/no"
+        )
+    return corpus_root, strict
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the eval suite over the golden set.")
     parser.add_argument("--limit", type=int, default=None, help="run only the first N records")
@@ -52,19 +87,20 @@ def main() -> None:
     parser.add_argument("--category", default=None, help="run only records in this category")
     args = parser.parse_args()
 
+    corpus_option, strict_option = eval_corpus_from_env()
+    corpus_dir, strict = resolve_eval_corpus_options(corpus_option, strict_option)
     settings = Settings()
     registry = ModelRegistry()
     embedder = get_embedder(settings.embedder, model_name=settings.embed_model)
     store = get_store(settings.vector_store, chroma_dir=settings.chroma_dir)
-    build_index(CORPUS_DIR, embedder, store=store)
-    pairs = [(c.chunk_id, c.text) for c in chunk_corpus(CORPUS_DIR)]
+    build_index(corpus_dir, embedder, store=store, strict_frontmatter=strict)
+    pairs = [(c.chunk_id, c.text) for c in chunk_corpus(corpus_dir, strict_frontmatter=strict)]
     raw = ClaudeClient(settings.resolve_api_key())
     cache = ResponseCache.load(settings.eval_cache_path) if settings.eval_cache else None
     base: LLMClient = CachingClient(raw, cache) if cache else raw
     judge_client = MeteredClient(base, CostMeter(settings.run_budget_usd * 100), Trace("judge"))
 
     from ballast.eval.calibration import agreement, load_labels
-    from ballast.eval.fingerprint import run_metadata
     from ballast.eval.metrics.citation_accuracy import citation_accuracy_score
 
     ctx = HookContext(base, registry, settings)
@@ -162,6 +198,8 @@ def main() -> None:
                 settings,
                 registry,
                 cached_replies=base.hits if isinstance(base, CachingClient) else None,
+                corpus_dir=corpus_dir,
+                strict_frontmatter=strict,
             ),
         )
 
