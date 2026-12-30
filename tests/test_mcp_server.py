@@ -7,12 +7,16 @@ import json
 import os
 import subprocess
 import sys
+import types
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from ballast.core.config import ModelRegistry
 from ballast.core.corpus import Document
 from ballast.core.epistemic import DEFAULT_CORPUS_DIR, CorpusIndex
+from ballast.core.testing import FakeLLMClient
 from ballast.gateway.types import Answer
 from ballast.mcp.server import (
     INVALID_PARAMS,
@@ -169,7 +173,8 @@ def test_mcp_ballast_search_custom_corpus(tmp_path: Path) -> None:
     )
     assert resp is not None
     payload = resp["result"]["structuredContent"]
-    assert payload["corpus_dir"] == str(tmp_path.resolve())
+    assert payload["corpus_dir"] == "."
+    assert str(tmp_path) not in json.dumps(payload)
     assert payload["token_estimate"] > 0
     assert len(payload["chunks"]) >= 1
     assert any("bonds" in c["chunk_id"] for c in payload["chunks"])
@@ -459,10 +464,381 @@ def test_mcp_subprocess_stdio_jsonrpc_offline_session() -> None:
     search_out = json.loads(parsed[3]["result"]["content"][0]["text"])
     assert len(search_out["chunks"]) >= 1
     assert search_out["token_estimate"] > 0
-    assert Path(search_out["corpus_dir"]).name == "corpus"
+    assert search_out["corpus_dir"] == "."
+    assert str(REPO_ROOT) not in proc.stdout
 
     # Verify ballast_ask offline structured guidance (no crash, no network)
     ask_out = json.loads(parsed[4]["result"]["content"][0]["text"])
     assert ask_out["offline"] is True
     assert ask_out["error"] == "offline_mode_no_provider"
     assert ask_out["provenance"]["grade"] == "ABSTAINED"
+
+
+def test_mcp_f01_corpus_dir_confinement_rejects_escape_and_leaks_no_host_paths(
+    tmp_path: Path,
+) -> None:
+    base_root = tmp_path / "corpus_root"
+    nested = base_root / "nested"
+    outside = tmp_path / "outside_secret"
+    nested.mkdir(parents=True)
+    outside.mkdir(parents=True)
+
+    (base_root / "root_doc.md").write_text(
+        "# Root Guide\n\nRoot corpus information about diversification.\n",
+        encoding="utf-8",
+    )
+    (nested / "nested_doc.md").write_text(
+        "# Nested Guide\n\nNested corpus details on municipal bonds.\n",
+        encoding="utf-8",
+    )
+    (outside / "secret.md").write_text(
+        "# Secret Outside\n\nConfidential outside canary token XYZ987.\n",
+        encoding="utf-8",
+    )
+
+    server = BallastMCPServer(corpus_dir=base_root, offline=True)
+
+    # 1. Default root returns "." and leaks zero host paths.
+    root_resp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/call",
+            "params": {"name": "ballast_search", "arguments": {"query": "diversification"}},
+        }
+    )
+    assert root_resp is not None
+    assert root_resp["result"]["structuredContent"]["corpus_dir"] == "."
+    assert str(tmp_path) not in json.dumps(root_resp)
+
+    # 2. Valid nested subdirectory returns relative POSIX label and leaks zero host paths.
+    nested_resp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {
+                "name": "ballast_search",
+                "arguments": {"query": "municipal bonds", "corpus_dir": "nested"},
+            },
+        }
+    )
+    assert nested_resp is not None
+    assert nested_resp["result"]["structuredContent"]["corpus_dir"] == "nested"
+    assert str(tmp_path) not in json.dumps(nested_resp)
+
+    # 3. Absolute path outside base_root is rejected with zero host path in error.
+    abs_resp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {
+                "name": "ballast_search",
+                "arguments": {"query": "canary", "corpus_dir": str(outside)},
+            },
+        }
+    )
+    assert abs_resp is not None
+    assert abs_resp["error"]["code"] == INVALID_PARAMS
+    assert str(tmp_path) not in abs_resp["error"]["message"]
+    assert str(outside) not in abs_resp["error"]["message"]
+
+    # 4. Parent traversal ("../outside_secret") is rejected with zero host path in error.
+    trav_resp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 103,
+            "method": "tools/call",
+            "params": {
+                "name": "ballast_search",
+                "arguments": {"query": "canary", "corpus_dir": "../outside_secret"},
+            },
+        }
+    )
+    assert trav_resp is not None
+    assert trav_resp["error"]["code"] == INVALID_PARAMS
+    assert str(tmp_path) not in trav_resp["error"]["message"]
+
+    # 5. Windows directory junction (or POSIX symlink) pointing outside base_root is rejected
+    #    both as corpus_dir override and during file enumeration.
+    junction = base_root / "escape_link"
+    if sys.platform == "win32":
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junction), str(outside)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    else:
+        junction.symlink_to(outside, target_is_directory=True)
+
+    try:
+        junc_override_resp = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 104,
+                "method": "tools/call",
+                "params": {
+                    "name": "ballast_search",
+                    "arguments": {"query": "canary", "corpus_dir": "escape_link"},
+                },
+            }
+        )
+        assert junc_override_resp is not None
+        assert junc_override_resp["error"]["code"] == INVALID_PARAMS
+        assert str(tmp_path) not in junc_override_resp["error"]["message"]
+
+        # Fresh server enumerating base_root must skip files inside the escaping junction.
+        fresh_server = BallastMCPServer(corpus_dir=base_root, offline=True)
+        enum_resp = fresh_server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 105,
+                "method": "tools/call",
+                "params": {"name": "ballast_search", "arguments": {"query": "XYZ987", "k": 5}},
+            }
+        )
+        assert enum_resp is not None
+        chunks = enum_resp["result"]["structuredContent"]["chunks"]
+        assert all("XYZ987" not in c["text"] for c in chunks)
+        assert str(tmp_path) not in json.dumps(enum_resp)
+    finally:
+        if junction.exists() or junction.is_symlink():
+            if sys.platform == "win32":
+                subprocess.run(
+                    ["cmd", "/c", "rmdir", str(junction)],
+                    capture_output=True,
+                    check=False,
+                )
+            else:
+                junction.unlink(missing_ok=True)
+
+
+def test_mcp_f01_skips_monkeypatched_out_of_tree_file_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_root = tmp_path / "corpus"
+    outside = tmp_path / "outside"
+    base_root.mkdir()
+    outside.mkdir()
+    inside_doc = base_root / "inside.md"
+    escaped_doc = base_root / "escaped.md"
+    outside_target = outside / "secret.md"
+    inside_doc.write_text("# Safe\n\nSafe corpus entry about bonds.\n", encoding="utf-8")
+    escaped_doc.write_text("# Escaped\n\nLeaked token ESCAPE_MARKER_42.\n", encoding="utf-8")
+    outside_target.write_text("# Outside\n\nLeaked token ESCAPE_MARKER_42.\n", encoding="utf-8")
+
+    orig_resolve = Path.resolve
+
+    def _patched_resolve(self: Path, strict: bool = False) -> Path:
+        if self.name == "escaped.md":
+            return orig_resolve(outside_target, strict=strict)
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", _patched_resolve)
+
+    server = BallastMCPServer(corpus_dir=base_root, offline=True)
+    resp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 106,
+            "method": "tools/call",
+            "params": {
+                "name": "ballast_search",
+                "arguments": {"query": "ESCAPE_MARKER_42 bonds", "k": 4},
+            },
+        }
+    )
+    assert resp is not None
+    chunks = resp["result"]["structuredContent"]["chunks"]
+    assert any(c["url"] == "local:inside.md" for c in chunks)
+    assert all("ESCAPE_MARKER_42" not in c["text"] for c in chunks)
+    assert all("escaped.md" not in c["url"] for c in chunks)
+
+
+@pytest.mark.parametrize("provider", ["openai", "gemini"])
+def test_mcp_f02_standalone_rejects_non_anthropic_before_claude_client(
+    provider: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import ballast.core.config as config_mod
+    import ballast.core.llm as llm_mod
+
+    (tmp_path / "doc.md").write_text("# Doc\n\nDiversification spreads risk.\n", encoding="utf-8")
+    monkeypatch.setenv("LLM_PROVIDER", provider)
+    # Simulate standalone environment where ballast.core.providers is absent.
+    monkeypatch.setitem(sys.modules, "ballast.core.providers", None)  # type: ignore[arg-type]
+
+    def _fail_claude(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("ClaudeClient must never be instantiated for non-anthropic providers")
+
+    def _fail_secret(*args: Any, **kwargs: Any) -> str:
+        raise AssertionError("Secret resolution must never run for unsupported standalone provider")
+
+    monkeypatch.setattr(llm_mod, "ClaudeClient", _fail_claude)
+    monkeypatch.setattr(config_mod, "fetch_secret", _fail_secret)
+
+    server = BallastMCPServer(corpus_dir=tmp_path, offline=False)
+    resp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/call",
+            "params": {
+                "name": "ballast_ask",
+                "arguments": {"question": "What is diversification?"},
+            },
+        }
+    )
+    assert resp is not None
+    assert "error" in resp
+    assert resp["error"]["code"] == INVALID_PARAMS
+    assert "unsupported provider without ballast.core.providers" in resp["error"]["message"]
+
+
+@pytest.mark.parametrize("provider", ["openai", "gemini"])
+def test_mcp_f02_routes_via_synthetic_providers_module(
+    provider: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import ballast.core.config as config_mod
+    import ballast.core.llm as llm_mod
+
+    (tmp_path / "doc.md").write_text(
+        "# Diversification\n\nDiversification reduces single-company risk.\n",
+        encoding="utf-8",
+    )
+    if provider == "gemini":
+        # Forward-compatibility check: synthetic Settings carrying a future provider value.
+        real_settings = config_mod.Settings(_env_file=None)  # type: ignore[call-arg]
+        stub_settings = types.SimpleNamespace(
+            llm_provider="gemini",
+            run_budget_usd=real_settings.run_budget_usd,
+            retrieval=real_settings.retrieval,
+            retrieval_budget_tokens=real_settings.retrieval_budget_tokens,
+            retrieval_pool=real_settings.retrieval_pool,
+            query_transform=real_settings.query_transform,
+            rerank=real_settings.rerank,
+            max_retries=real_settings.max_retries,
+            generation_prompt=real_settings.generation_prompt,
+            context_budget_tokens=real_settings.context_budget_tokens,
+        )
+        monkeypatch.setattr(config_mod, "Settings", lambda: stub_settings)
+    else:
+        monkeypatch.setenv("LLM_PROVIDER", provider)
+
+    def _fail_claude(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("ClaudeClient must not be used when ballast.core.providers exists")
+
+    monkeypatch.setattr(llm_mod, "ClaudeClient", _fail_claude)
+
+    seen: list[str] = []
+    fake_mod = types.ModuleType("ballast.core.providers")
+
+    def _create_client(settings: Any) -> FakeLLMClient:
+        seen.append(f"client:{settings.llm_provider}")
+        return FakeLLMClient(
+            [
+                '{"relevant_indices": [0]}',
+                "Diversification reduces single-company risk [1].",
+                '{"grounded": true, "relevant": true, "reason": "supported"}',
+            ]
+        )
+
+    def _create_registry(settings: Any) -> ModelRegistry:
+        seen.append(f"registry:{settings.llm_provider}")
+        return ModelRegistry()
+
+    fake_mod.create_client = _create_client  # type: ignore[attr-defined]
+    fake_mod.create_registry = _create_registry  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "ballast.core.providers", fake_mod)
+
+    server = BallastMCPServer(corpus_dir=tmp_path, offline=False)
+    resp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 202,
+            "method": "tools/call",
+            "params": {
+                "name": "ballast_ask",
+                "arguments": {"question": "What is diversification?"},
+            },
+        }
+    )
+    assert resp is not None
+    assert "result" in resp
+    payload = resp["result"]["structuredContent"]
+    assert payload["blocked"] is False
+    assert "Diversification reduces single-company risk" in payload["answer"]
+    assert seen == [f"client:{provider}", f"registry:{provider}"]
+
+
+def test_mcp_f02_online_ask_bounds_and_forwards_k(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for idx in range(5):
+        (tmp_path / f"topic_{idx}.md").write_text(
+            f"# Topic {idx}\n\nDiversification portfolio note number {idx} with index funds.\n",
+            encoding="utf-8",
+        )
+
+    fake_mod = types.ModuleType("ballast.core.providers")
+
+    def _create_client(settings: Any) -> FakeLLMClient:
+        return FakeLLMClient(
+            [
+                '{"relevant_indices": [0, 1, 2, 3, 4]}',
+                "Grounded answer [1].",
+                '{"grounded": true, "relevant": true, "reason": "ok"}',
+            ]
+        )
+
+    fake_mod.create_client = _create_client  # type: ignore[attr-defined]
+    fake_mod.create_registry = lambda _settings: ModelRegistry()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "ballast.core.providers", fake_mod)
+
+    server = BallastMCPServer(corpus_dir=tmp_path, offline=False)
+
+    # Out-of-bounds k rejected cleanly for both ballast_ask and ballast_search.
+    for tool_name, arg_key in (("ballast_ask", "question"), ("ballast_search", "query")):
+        for bad_k in (0, 999):
+            err = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 203,
+                    "method": "tools/call",
+                    "params": {
+                        "name": tool_name,
+                        "arguments": {arg_key: "diversification", "k": bad_k},
+                    },
+                }
+            )
+            assert err is not None
+            assert err["error"]["code"] == INVALID_PARAMS
+
+    resp_k2 = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 204,
+            "method": "tools/call",
+            "params": {
+                "name": "ballast_ask",
+                "arguments": {"question": "diversification index funds", "k": 2},
+            },
+        }
+    )
+    resp_k4 = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 205,
+            "method": "tools/call",
+            "params": {
+                "name": "ballast_ask",
+                "arguments": {"question": "diversification index funds", "k": 4},
+            },
+        }
+    )
+    assert resp_k2 is not None and resp_k4 is not None
+    cits_k2 = resp_k2["result"]["structuredContent"]["citations"]
+    cits_k4 = resp_k4["result"]["structuredContent"]["citations"]
+    assert len(cits_k2) == 2
+    assert len(cits_k4) == 4

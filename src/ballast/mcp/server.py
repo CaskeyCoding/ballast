@@ -18,6 +18,7 @@ import importlib
 import inspect
 import json
 import logging
+import os
 import re
 import sys
 import uuid
@@ -46,6 +47,7 @@ from ballast.gateway.types import Answer, Request
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "ballast-mcp"
 SERVER_VERSION = "0.1.0"
+_MAX_K = 20
 
 # Standard JSON-RPC 2.0 error codes.
 PARSE_ERROR = -32700
@@ -105,6 +107,14 @@ def _first_markdown_h1(body: str) -> str | None:
     return None
 
 
+def _is_within(resolved_path: Path, resolved_root: Path) -> bool:
+    try:
+        resolved_path.relative_to(resolved_root)
+        return True
+    except ValueError:
+        return False
+
+
 def _is_user_corpus_file(path: Path, rel_path: Path) -> bool:
     if not path.is_file():
         return False
@@ -115,29 +125,75 @@ def _is_user_corpus_file(path: Path, rel_path: Path) -> bool:
     return not any(part.startswith(".") for part in rel_path.parts)
 
 
-def _load_corpus_documents(corpus_dir: Path) -> list[Document]:
+def _filter_confined_documents(
+    docs: Sequence[Document], *, resolved_target: Path, resolved_root: Path
+) -> list[Document]:
+    confined: list[Document] = []
+    for doc in docs:
+        try:
+            resolved_doc = doc.path.resolve()
+        except OSError:
+            continue
+        if _is_within(resolved_doc, resolved_target) and _is_within(resolved_doc, resolved_root):
+            confined.append(doc)
+    return confined
+
+
+def _load_corpus_documents(corpus_dir: Path, *, base_root: Path | None = None) -> list[Document]:
     """Load bundled or external user `.md`/`.txt` corpora with portable `local:` provenance."""
-    if not corpus_dir.is_dir():
-        raise ValueError(f"corpus directory does not exist: {corpus_dir}")
+    try:
+        resolved_target = corpus_dir.resolve()
+        effective_root = (base_root or resolved_target).resolve()
+    except OSError as exc:
+        raise ValueError("corpus_dir must resolve inside the configured corpus root") from exc
+
+    if not _is_within(resolved_target, effective_root):
+        raise ValueError("corpus_dir must resolve inside the configured corpus root")
+    if not resolved_target.is_dir():
+        raise ValueError("corpus directory does not exist")
 
     corpus_mod = importlib.import_module("ballast.core.corpus")
     load_corpus_fn = corpus_mod.load_corpus
     if "strict_frontmatter" in inspect.signature(load_corpus_fn).parameters:
-        return list(load_corpus_fn(corpus_dir))
+        loaded = _filter_confined_documents(
+            list(load_corpus_fn(resolved_target)),
+            resolved_target=resolved_target,
+            resolved_root=effective_root,
+        )
+        if not loaded:
+            raise ValueError("no corpus documents (.md, .txt) found in the requested corpus")
+        return loaded
 
-    resolved_root = corpus_dir.resolve()
-    if resolved_root == CORPUS_DIR.resolve():
-        return list(load_corpus_fn(corpus_dir))
+    if resolved_target == CORPUS_DIR.resolve():
+        loaded = _filter_confined_documents(
+            list(load_corpus_fn(resolved_target)),
+            resolved_target=resolved_target,
+            resolved_root=effective_root,
+        )
+        if not loaded:
+            raise ValueError("no corpus documents (.md, .txt) found in the requested corpus")
+        return loaded
 
     candidates: list[tuple[str, Path]] = []
-    for path in resolved_root.rglob("*"):
-        rel = path.relative_to(resolved_root)
-        if _is_user_corpus_file(path, rel):
-            candidates.append((rel.as_posix(), path))
+    for path in resolved_target.rglob("*"):
+        try:
+            resolved_file = path.resolve()
+        except OSError:
+            continue
+        if not _is_within(resolved_file, resolved_target) or not _is_within(
+            resolved_file, effective_root
+        ):
+            continue
+        try:
+            rel = path.relative_to(resolved_target)
+        except ValueError:
+            continue
+        if _is_user_corpus_file(resolved_file, rel):
+            candidates.append((rel.as_posix(), resolved_file))
     candidates.sort(key=lambda item: item[0])
 
     if not candidates:
-        raise ValueError(f"no corpus documents (.md, .txt) found under {corpus_dir}")
+        raise ValueError("no corpus documents (.md, .txt) found in the requested corpus")
 
     docs: list[Document] = []
     for rel_posix, path in candidates:
@@ -167,8 +223,8 @@ def _load_corpus_documents(corpus_dir: Path) -> list[Document]:
     return docs
 
 
-def _index_corpus_dir(corpus_dir: Path) -> _IndexedCorpus:
-    docs = _load_corpus_documents(corpus_dir)
+def _index_corpus_dir(corpus_dir: Path, *, base_root: Path | None = None) -> _IndexedCorpus:
+    docs = _load_corpus_documents(corpus_dir, base_root=base_root)
     chunks: list[Chunk] = []
     for doc in docs:
         chunks.extend(chunk_document(doc))
@@ -285,7 +341,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Search query."},
-                    "k": {"type": "integer", "default": 4, "minimum": 1},
+                    "k": {"type": "integer", "default": 4, "minimum": 1, "maximum": _MAX_K},
                     "budget_tokens": {"type": "integer", "default": 550, "minimum": 1},
                     "mode": {
                         "type": "string",
@@ -323,7 +379,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                         "items": {"type": "object"},
                         "description": "Optional upstream EpistemicEnvelope objects to compose.",
                     },
-                    "k": {"type": "integer", "default": 4, "minimum": 1},
+                    "k": {"type": "integer", "default": 4, "minimum": 1, "maximum": _MAX_K},
                 },
                 "required": ["question"],
             },
@@ -350,11 +406,32 @@ class BallastMCPServer:
         self._corpus_cache: dict[Path, _IndexedCorpus] = {}
         self._initialized = False
 
+    def _resolve_confined_corpus_dir(self, corpus_override: Any) -> Path:
+        base_root = self.corpus_dir.resolve()
+        if corpus_override is None or corpus_override == "":
+            return base_root
+        if not isinstance(corpus_override, str):
+            raise ValueError("corpus_dir must be a string path inside the configured corpus root")
+        raw_path = Path(corpus_override)
+        candidate = raw_path if raw_path.is_absolute() else (base_root / raw_path)
+        try:
+            resolved = candidate.resolve(strict=False)
+        except OSError as exc:
+            raise ValueError("corpus_dir must resolve inside the configured corpus root") from exc
+        if not _is_within(resolved, base_root):
+            raise ValueError("corpus_dir must resolve inside the configured corpus root")
+        if not resolved.is_dir():
+            raise ValueError("corpus_dir does not exist inside the configured corpus root")
+        return resolved
+
     def _get_indexed_corpus(self, corpus_dir: Path | None = None) -> _IndexedCorpus:
-        target = (corpus_dir or self.corpus_dir).resolve()
+        base_root = self.corpus_dir.resolve()
+        target = (corpus_dir or base_root).resolve()
+        if not _is_within(target, base_root):
+            raise ValueError("corpus_dir must resolve inside the configured corpus root")
         cached = self._corpus_cache.get(target)
         if cached is None:
-            cached = _index_corpus_dir(target)
+            cached = _index_corpus_dir(target, base_root=base_root)
             self._corpus_cache[target] = cached
         return cached
 
@@ -436,16 +513,15 @@ class BallastMCPServer:
         if not isinstance(query, str) or not query.strip():
             raise ValueError("ballast_search requires non-empty string argument 'query'")
         k_raw = args.get("k", 4)
-        if not isinstance(k_raw, int) or isinstance(k_raw, bool) or k_raw < 1:
-            raise ValueError("k must be a positive integer")
+        if not isinstance(k_raw, int) or isinstance(k_raw, bool) or k_raw < 1 or k_raw > _MAX_K:
+            raise ValueError(f"k must be an integer between 1 and {_MAX_K}")
         budget_raw = args.get("budget_tokens", 550)
         if not isinstance(budget_raw, int) or isinstance(budget_raw, bool) or budget_raw < 1:
             raise ValueError("budget_tokens must be a positive integer")
         mode = str(args.get("mode", "submodular"))
         if mode not in {"submodular", "hybrid", "vector"}:
             raise ValueError("mode must be 'submodular', 'hybrid', or 'vector'")
-        corpus_override = args.get("corpus_dir")
-        target_dir = Path(str(corpus_override)) if corpus_override else self.corpus_dir
+        target_dir = self._resolve_confined_corpus_dir(args.get("corpus_dir"))
 
         indexed = self._get_indexed_corpus(target_dir)
         retriever = build_retriever(
@@ -473,10 +549,17 @@ class BallastMCPServer:
                     "token_estimate": tok,
                 }
             )
+        base_root = self.corpus_dir.resolve()
+        resolved_indexed = indexed.corpus_dir.resolve()
+        corpus_label = (
+            "."
+            if resolved_indexed == base_root
+            else resolved_indexed.relative_to(base_root).as_posix()
+        )
         return {
             "chunks": chunks_out,
             "token_estimate": total_tokens,
-            "corpus_dir": str(indexed.corpus_dir),
+            "corpus_dir": corpus_label,
         }
 
     def _build_online_ask_handler(
@@ -486,25 +569,65 @@ class BallastMCPServer:
         from ballast.core.cost import CostMeter
         from ballast.core.llm import ClaudeClient
         from ballast.core.trace import MeteredClient, Trace
-        from ballast.rag.pipeline import build_pipeline
+        from ballast.rag.graph import build_rag_graph
+        from ballast.rag.pipeline import assemble_retriever
+        from ballast.rag.prompts import get_prompt
 
-        settings = Settings()
+        providers_mod: Any | None
         try:
-            api_key = settings.resolve_api_key()
-        except Exception as exc:  # noqa: BLE001 - report clean guidance without crashing
-            return None, str(exc)
+            providers_mod = importlib.import_module("ballast.core.providers")
+        except ModuleNotFoundError as exc:
+            if exc.name in {"ballast.core.providers", "ballast.core", "ballast"}:
+                providers_mod = None
+            else:
+                raise
+
+        if providers_mod is None:
+            env_provider = (
+                os.environ.get("LLM_PROVIDER", "anthropic").strip().lower() or "anthropic"
+            )
+            if env_provider != "anthropic":
+                raise ValueError("unsupported provider without ballast.core.providers")
+            settings = Settings()
+            provider_raw = getattr(settings, "llm_provider", "anthropic")
+            provider = str(provider_raw).strip().lower() or "anthropic"
+            if provider != "anthropic":
+                raise ValueError("unsupported provider without ballast.core.providers")
+            try:
+                api_key = settings.resolve_api_key()
+            except Exception as exc:  # noqa: BLE001 - report clean guidance without crashing
+                return None, str(exc)
+            base_client = ClaudeClient(api_key)
+            registry = ModelRegistry()
+        else:
+            settings = Settings()
+            try:
+                base_client = providers_mod.create_client(settings)
+                registry = providers_mod.create_registry(settings)
+            except ValueError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - report clean guidance without crashing
+                return None, str(exc)
 
         trace = Trace(run_id=uuid.uuid4().hex[:8])
-        client = MeteredClient(ClaudeClient(api_key), CostMeter(settings.run_budget_usd), trace)
-        registry = ModelRegistry()
-        graph = build_pipeline(
+        client = MeteredClient(base_client, CostMeter(settings.run_budget_usd), trace)
+        retriever = assemble_retriever(
             settings,
+            indexed.store,
+            indexed.embedder,
+            client,
+            registry,
+            chunks=indexed.pairs,
+        )
+        graph = build_rag_graph(
+            retriever,
             client,
             registry,
             trace,
-            store=indexed.store,
-            embedder=indexed.embedder,
-            chunks=indexed.pairs,
+            k=k,
+            max_retries=settings.max_retries,
+            system_prompt=get_prompt(settings.generation_prompt),
+            settings=settings,
         )
 
         def _handler(question: str, correction: str | None) -> Answer:
@@ -522,8 +645,8 @@ class BallastMCPServer:
             raise ValueError("ballast_ask requires non-empty string argument 'question'")
         include_provenance = bool(args.get("include_provenance", False))
         k_raw = args.get("k", 4)
-        if not isinstance(k_raw, int) or isinstance(k_raw, bool) or k_raw < 1:
-            raise ValueError("k must be a positive integer")
+        if not isinstance(k_raw, int) or isinstance(k_raw, bool) or k_raw < 1 or k_raw > _MAX_K:
+            raise ValueError(f"k must be an integer between 1 and {_MAX_K}")
 
         raw_upstream = args.get("upstream_provenance")
         upstream: list[EpistemicEnvelope] | None = None
@@ -534,7 +657,8 @@ class BallastMCPServer:
                 _deserialize_envelope(item) for item in raw_upstream if isinstance(item, Mapping)
             ]
 
-        indexed = self._get_indexed_corpus()
+        target_dir = self._resolve_confined_corpus_dir(args.get("corpus_dir"))
+        indexed = self._get_indexed_corpus(target_dir)
         pre_hooks = [
             SizeGuard(),
             PIIGuard(mode="redact"),

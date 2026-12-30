@@ -5,9 +5,13 @@ from __future__ import annotations
 import asyncio
 import time
 
+import pytest
+
 from ballast.core.config import ModelRegistry
+from ballast.core.cost import BudgetExceeded
 from ballast.core.embed import HashingEmbedder
 from ballast.core.ingest import CORPUS_DIR, build_index
+from ballast.core.llm import LLMError
 from ballast.core.retrieve import Retriever
 from ballast.core.testing import FakeLLMClient
 from ballast.core.trace import Trace
@@ -271,3 +275,75 @@ def test_async_rag_handler_integrates_with_gateway_aprocess() -> None:
     resp2 = asyncio.run(gw_fn.aprocess("what is an index fund"))
     assert resp2.blocked is False
     assert "Index funds track a benchmark" in resp2.answer.text
+
+
+def test_f06_pre_hook_exception_cancels_sibling_and_raises_unwrapped() -> None:
+    sibling_cancelled = False
+    sibling_done = False
+
+    class _FailingPreHook:
+        name = "failing-pre"
+
+        async def acheck(self, request: Request) -> HookResult:
+            await asyncio.sleep(0.02)
+            raise LLMError("pre classifier boom")
+
+    class _SiblingPreHook:
+        name = "sibling-pre"
+
+        async def acheck(self, request: Request) -> HookResult:
+            nonlocal sibling_cancelled, sibling_done
+            try:
+                await asyncio.sleep(5.0)
+                return HookResult.allow()
+            except asyncio.CancelledError:
+                sibling_cancelled = True
+                raise
+            finally:
+                sibling_done = True
+
+    gw = Gateway(_echo_handler, pre_hooks=[_FailingPreHook(), _SiblingPreHook()])
+
+    async def _run() -> None:
+        with pytest.raises(LLMError, match="pre classifier boom"):
+            await gw.aprocess("hello")
+        assert sibling_cancelled is True
+        assert sibling_done is True
+
+    asyncio.run(_run())
+
+
+def test_f06_post_hook_exception_cancels_sibling_and_raises_unwrapped() -> None:
+    sibling_cancelled = False
+    sibling_done = False
+
+    class _FailingPostHook:
+        name = "failing-post"
+
+        async def acheck(self, request: Request, answer: Answer) -> HookResult:
+            await asyncio.sleep(0.02)
+            raise BudgetExceeded("post budget cap")
+
+    class _SiblingPostHook:
+        name = "sibling-post"
+
+        async def acheck(self, request: Request, answer: Answer) -> HookResult:
+            nonlocal sibling_cancelled, sibling_done
+            try:
+                await asyncio.sleep(5.0)
+                return HookResult.allow()
+            except asyncio.CancelledError:
+                sibling_cancelled = True
+                raise
+            finally:
+                sibling_done = True
+
+    gw = Gateway(_echo_handler, post_hooks=[_FailingPostHook(), _SiblingPostHook()])
+
+    async def _run() -> None:
+        with pytest.raises(BudgetExceeded, match="post budget cap"):
+            await gw.aprocess("hello")
+        assert sibling_cancelled is True
+        assert sibling_done is True
+
+    asyncio.run(_run())

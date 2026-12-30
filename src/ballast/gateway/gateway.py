@@ -21,7 +21,15 @@ import contextlib
 import inspect
 import logging
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterator, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Generator,
+    Iterator,
+    Sequence,
+)
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from typing import Any, Protocol, cast
@@ -42,6 +50,8 @@ from ballast.gateway.input.pii import PIIGuard
 from ballast.gateway.input.secrets import SecretGuard
 from ballast.gateway.limits import SizeGuard
 from ballast.gateway.output.schema import SchemaGuard
+from ballast.gateway.output.topicality import TopicalityGuard
+from ballast.gateway.output.toxicity import ToxicityGuard
 from ballast.gateway.policy import PolicyGuard
 from ballast.gateway.types import (
     Answer,
@@ -77,6 +87,7 @@ __all__ = [
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 _SEQUENTIAL_PRE_TYPES = (SizeGuard, PIIGuard, SecretGuard, InjectionGuard)
 _SEQUENTIAL_POST_TYPES = (SchemaGuard, PolicyGuard)
+_TERMINAL_ONLY_POST_TYPES = (SchemaGuard, PolicyGuard, ToxicityGuard, TopicalityGuard)
 
 
 class PreHook(Protocol):
@@ -136,17 +147,46 @@ def _is_sequential_post_hook(hook: Any) -> bool:
 
 
 def _has_terminal_only_post_hook(hooks: Sequence[Any]) -> bool:
-    """Return True if any post-hook requires the complete terminal answer (e.g. must-cite)."""
+    """Return True if any post-hook requires the complete terminal answer.
+
+    Full-answer blocking post-hooks (`SchemaGuard`, `PolicyGuard`, `ToxicityGuard`,
+    `TopicalityGuard`, any hook declaring `require_citation`/`forbid_patterns` rules, or
+    `terminal_only = True`) require buffering the complete draft before releasing deltas.
+    """
     for hook in hooks:
         if bool(getattr(hook, "terminal_only", False)):
             return True
-        if isinstance(hook, SchemaGuard):
+        if isinstance(hook, _TERMINAL_ONLY_POST_TYPES):
             return True
-        if isinstance(hook, PolicyGuard):
-            rules = getattr(hook, "_rules", ())
-            if any(getattr(rule, "type", "") == "require_citation" for rule in rules):
-                return True
+        rules = getattr(hook, "_rules", ())
+        if any(
+            getattr(rule, "type", "") in {"require_citation", "forbid_patterns"} for rule in rules
+        ):
+            return True
     return False
+
+
+async def _gather_hook_tasks(
+    coros: Sequence[Coroutine[Any, Any, HookResult]],
+) -> list[HookResult]:
+    """Run concurrent hook coroutines as explicit tasks, cancelling siblings on any failure."""
+    tasks: list[asyncio.Task[HookResult]] = [asyncio.create_task(coro) for coro in coros]
+    try:
+        return list(await asyncio.gather(*tasks))
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
+def _next_sync_stream_item(it: Iterator[Any]) -> tuple[bool, Any]:
+    """Advance a sync iterator safely in a worker thread without raising `StopIteration`."""
+    try:
+        return True, next(it)
+    except StopIteration as stop:
+        return False, stop.value
 
 
 def _call_pre_hook_sync(hook: Any, request: Request) -> HookResult:
@@ -606,8 +646,8 @@ class Gateway:
             return request, None
 
         req_snapshot = Request(question=request.question, metadata=dict(request.metadata))
-        results = await asyncio.gather(
-            *(_call_pre_hook_async(hook, req_snapshot) for hook in par_hooks)
+        results = await _gather_hook_tasks(
+            [_call_pre_hook_async(hook, req_snapshot) for hook in par_hooks]
         )
 
         first_block: HookResult | None = None
@@ -726,8 +766,8 @@ class Gateway:
             return answer, None
 
         ans_snapshot = Answer(text=answer.text, citations=list(answer.citations))
-        results = await asyncio.gather(
-            *(_call_post_hook_async(hook, request, ans_snapshot) for hook in par_hooks)
+        results = await _gather_hook_tasks(
+            [_call_post_hook_async(hook, request, ans_snapshot) for hook in par_hooks]
         )
 
         first_block: HookResult | None = None
@@ -983,9 +1023,11 @@ class Gateway:
         All pre-hooks finish before generation starts. By default (`incremental_stream=False`),
         draft tokens are buffered through critique retries and all post-hooks so zero unsafe or
         uncited delta events are ever emitted on a blocked or retried response. When
-        `incremental_stream=True` and no terminal-only post-hook (`SchemaGuard`, `PolicyGuard`
-        with `require_citation`, or `terminal_only=True`) is active, sentence boundaries are guarded
-        incrementally; otherwise safe buffering is used automatically.
+        `incremental_stream=True`, full-answer blocking post-hooks (`SchemaGuard`, `PolicyGuard`
+        including `require_citation` and `forbid_patterns`, `ToxicityGuard`, `TopicalityGuard`, or
+        `terminal_only=True`) automatically fall back to safe buffering so cross-sentence blocks
+        emit zero unapproved deltas; sentence-by-sentence streaming is used only when no
+        terminal-only post-hook is attached (e.g. sentence-safe redactors or no post-hooks).
         """
         use_concurrent = self._concurrent_hooks if concurrent_hooks is None else concurrent_hooks
         audit: list[AuditEntry] = []
@@ -1251,11 +1293,10 @@ class Gateway:
             try:
                 it = iter(raw_sync)
                 while True:
-                    try:
-                        item = next(it)
-                    except StopIteration as stop:
-                        if isinstance(stop.value, Answer):
-                            returned_answer = stop.value
+                    has_item, item = await asyncio.to_thread(_next_sync_stream_item, it)
+                    if not has_item:
+                        if isinstance(item, Answer):
+                            returned_answer = item
                         break
                     if isinstance(item, StreamEvent):
                         if item.type == "phase":
@@ -1270,7 +1311,6 @@ class Gateway:
                             saw_phase = True
                             yield StreamEvent(type="phase", phase="generate")
                         chunks.append(item)
-                    await asyncio.sleep(0)
             finally:
                 _close_sync_stream(raw_sync)
             if returned_answer is None:
@@ -1297,7 +1337,15 @@ class Gateway:
         proposed_grade: EpistemicGrade | None = None,
         proposed_confidence_bound: float | None = None,
     ) -> AsyncIterator[StreamEvent]:
-        """Safe asynchronous streaming over the gateway with guaranteed stream cleanup."""
+        """Safe asynchronous streaming over the gateway with guaranteed stream cleanup.
+
+        Synchronous `handler.stream` iterators are advanced via `asyncio.to_thread` so blocking
+        generators never stall the event loop. As in `Gateway.stream`, full-answer blocking
+        post-hooks (`SchemaGuard`, `PolicyGuard`, `ToxicityGuard`, `TopicalityGuard`, or
+        `terminal_only=True`) always buffer through post-hooks even when `incremental_stream=True`
+        so zero unapproved deltas are emitted on block; sentence-by-sentence streaming runs only
+        when no terminal-only post-hook is attached.
+        """
         use_concurrent = self._concurrent_hooks if concurrent_hooks is None else concurrent_hooks
         audit: list[AuditEntry] = []
         request = Request(question=question)
@@ -1380,11 +1428,10 @@ class Gateway:
                 try:
                     it = iter(raw_sync)
                     while True:
-                        try:
-                            item = next(it)
-                        except StopIteration as stop:
-                            if isinstance(stop.value, Answer):
-                                returned_answer = stop.value
+                        has_item, item = await asyncio.to_thread(_next_sync_stream_item, it)
+                        if not has_item:
+                            if isinstance(item, Answer):
+                                returned_answer = item
                             break
                         if isinstance(item, StreamEvent):
                             if item.type == "phase":
@@ -1419,7 +1466,6 @@ class Gateway:
                             yield StreamEvent(type="delta", delta=checked.text)
                         if blocked is not None:
                             break
-                        await asyncio.sleep(0)
                 finally:
                     _close_sync_stream(raw_sync)
 

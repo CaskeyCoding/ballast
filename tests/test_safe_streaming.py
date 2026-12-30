@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import re
+import time
 from collections.abc import AsyncIterator, Generator
 
 from ballast.core.config import ModelRegistry
@@ -15,9 +17,10 @@ from ballast.core.trace import MeteredClient, Trace
 from ballast.gateway.gateway import Gateway
 from ballast.gateway.input.injection import InjectionGuard
 from ballast.gateway.output.schema import SchemaGuard
+from ballast.gateway.output.topicality import TopicalityGuard
 from ballast.gateway.output.toxicity import ToxicityGuard
 from ballast.gateway.policy import PolicyGuard, PolicyRule
-from ballast.gateway.types import Answer, StreamEvent
+from ballast.gateway.types import Answer, HookResult, Request, StreamEvent
 from ballast.rag.graph import build_rag_graph
 from ballast.rag.stream import StreamingRAGHandler, stream_answer_tokens
 
@@ -160,32 +163,129 @@ def test_incremental_stream_falls_back_to_buffering_when_must_cite_active() -> N
 
 
 def test_incremental_stream_guards_sentences_when_no_terminal_guard_active() -> None:
-    import re
+    class _SentenceSafeRedactor:
+        name = "sentence-redact"
 
-    forbid_only = PolicyGuard(
+        def check(self, request: Request, answer: Answer) -> HookResult:
+            if "SECRET_TOKEN" in answer.text:
+                cleaned = answer.text.replace("SECRET_TOKEN", "[REDACTED]")
+                return HookResult.modify_answer(
+                    Answer(text=cleaned, citations=answer.citations),
+                    "sentence-redact",
+                    "masked token",
+                )
+            return HookResult.allow()
+
+    handler = _StreamingDraftHandler(
+        [
+            (["Diversification spreads risk. ", "Keep SECRET_TOKEN private. "], []),
+        ]
+    )
+    gw = Gateway(handler, post_hooks=[_SentenceSafeRedactor()])
+
+    events = list(gw.stream("explain risk", incremental_stream=True))
+    deltas = [e.delta for e in events if e.type == "delta"]
+    assert deltas == ["Diversification spreads risk. ", "Keep [REDACTED] private. "]
+    assert events[-1].type == "complete"
+    assert handler.closed_count == 1
+
+
+def test_f14_incremental_stream_buffers_forbid_patterns_and_topicality_with_zero_deltas() -> None:
+    # Cross-sentence forbid_patterns must buffer and emit ZERO unapproved deltas on block.
+    cross_sentence_policy = PolicyGuard(
         [
             PolicyRule(
-                name="no-buy",
+                name="cross-sentence-buy",
                 type="forbid_patterns",
                 message="no personalized buy advice",
-                patterns=[re.compile(r"you should buy", re.I)],
+                patterns=[re.compile(r"consider this\.\s+you should buy", re.I)],
             )
         ]
     )
     handler = _StreamingDraftHandler(
         [
-            (["Diversification spreads risk. ", "You should buy NVDA now. ", "More text."], []),
+            (["Diversification matters; consider this. ", "You should buy NVDA now."], [_CIT]),
+            (["Still consider this. ", "You should buy NVDA now."], [_CIT]),
         ]
     )
-    gw = Gateway(handler, post_hooks=[forbid_only])
+    gw_policy = Gateway(handler, post_hooks=[cross_sentence_policy])
+    events_policy = list(gw_policy.stream("explain risk", incremental_stream=True))
+    assert [e for e in events_policy if e.type == "delta"] == []
+    assert events_policy[-1].type == "blocked"
 
-    events = list(gw.stream("explain risk", incremental_stream=True))
-    deltas = [e.delta for e in events if e.type == "delta"]
-    # Sentence 1 passed and streamed; sentence 2 triggered block and was never yielded.
-    assert deltas == ["Diversification spreads risk. "]
-    assert all("buy" not in d.lower() for d in deltas)
-    assert events[-1].type == "blocked"
-    assert handler.closed_count == 1
+    # TopicalityGuard with incremental_stream=True must also buffer and emit ZERO deltas on block.
+    top_handler = _StreamingDraftHandler(
+        [
+            (["First off-topic sentence. ", "Second off-topic sentence."], [_CIT]),
+            (["Still off-topic. ", "Still pirate talk."], [_CIT]),
+        ]
+    )
+    top_client = FakeLLMClient(
+        [
+            '{"on_topic": false, "reason": "off-domain content"}',
+            '{"on_topic": false, "reason": "still off-domain"}',
+        ]
+    )
+    gw_top = Gateway(top_handler, post_hooks=[TopicalityGuard(top_client, ModelRegistry())])
+    events_top = list(gw_top.stream("pirates", incremental_stream=True))
+    assert [e for e in events_top if e.type == "delta"] == []
+    assert events_top[-1].type == "blocked"
+
+    # ToxicityGuard with incremental_stream=True must also buffer and emit ZERO deltas on block.
+    tox_handler = _StreamingDraftHandler(
+        [
+            (["Normal intro. ", "Hostile toxic tail."], [_CIT]),
+            (["Still normal. ", "Still hostile."], [_CIT]),
+        ]
+    )
+    tox_client = FakeLLMClient(
+        [
+            '{"toxic": true, "reason": "hostile"}',
+            '{"toxic": true, "reason": "still hostile"}',
+        ]
+    )
+    gw_tox = Gateway(tox_handler, post_hooks=[ToxicityGuard(tox_client, ModelRegistry())])
+    events_tox = list(gw_tox.stream("talk", incremental_stream=True))
+    assert [e for e in events_tox if e.type == "delta"] == []
+    assert events_tox[-1].type == "blocked"
+
+
+def test_f14_astream_sync_generator_offloads_next_without_blocking_event_loop() -> None:
+    class _BlockingSyncStreamHandler:
+        def stream(
+            self, question: str, correction: str | None = None
+        ) -> Generator[str, None, Answer]:
+            for part in ("First chunk. ", "Second chunk. ", "Third chunk."):
+                time.sleep(0.06)
+                yield part
+            return Answer(text="First chunk. Second chunk. Third chunk.", citations=[_CIT])
+
+    async def _run(incremental: bool) -> tuple[int, list[StreamEvent]]:
+        ticks = 0
+        stop = False
+
+        async def _ticker() -> None:
+            nonlocal ticks
+            while not stop:
+                ticks += 1
+                await asyncio.sleep(0.01)
+
+        ticker_task = asyncio.create_task(_ticker())
+        try:
+            gw = Gateway(_BlockingSyncStreamHandler(), post_hooks=[])
+            events = [ev async for ev in gw.astream("q", incremental_stream=incremental)]
+        finally:
+            stop = True
+            await ticker_task
+        return ticks, events
+
+    ticks_buf, events_buf = asyncio.run(_run(False))
+    assert ticks_buf >= 5, f"event loop stalled during buffered sync astream (ticks={ticks_buf})"
+    assert events_buf[-1].type == "complete"
+
+    ticks_inc, events_inc = asyncio.run(_run(True))
+    assert ticks_inc >= 5, f"event loop stalled during incremental sync astream (ticks={ticks_inc})"
+    assert events_inc[-1].type == "complete"
 
 
 def test_early_consumer_close_triggers_partial_usage_metering() -> None:
