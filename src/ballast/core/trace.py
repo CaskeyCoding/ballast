@@ -42,6 +42,7 @@ class Decision:
     outcome: str
     reason: str = ""
     rule: str = ""
+    hook: str = ""  # the guard that decided; one guard may enforce several rules
 
 
 @dataclass
@@ -57,8 +58,12 @@ class Trace:
     def record_call(self, call: LLMCall) -> None:
         self.calls.append(call)
 
-    def record_decision(self, kind: str, outcome: str, reason: str = "", *, rule: str = "") -> None:
-        self.decisions.append(Decision(kind=kind, outcome=outcome, reason=reason, rule=rule))
+    def record_decision(
+        self, kind: str, outcome: str, reason: str = "", *, rule: str = "", hook: str = ""
+    ) -> None:
+        self.decisions.append(
+            Decision(kind=kind, outcome=outcome, reason=reason, rule=rule, hook=hook)
+        )
 
     @property
     def total_cost_usd(self) -> float:
@@ -79,7 +84,13 @@ class Trace:
             "nodes": [{"name": n.name, "detail": redact(n.detail)} for n in self.nodes],
             "calls": [asdict(c) for c in self.calls],
             "decisions": [
-                {"kind": d.kind, "outcome": d.outcome, "reason": redact(d.reason), "rule": d.rule}
+                {
+                    "kind": d.kind,
+                    "outcome": d.outcome,
+                    "reason": redact(d.reason),
+                    "rule": d.rule,
+                    "hook": d.hook,
+                }
                 for d in self.decisions
             ],
             "totals": {

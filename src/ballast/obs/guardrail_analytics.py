@@ -6,7 +6,8 @@ import argparse
 import html
 import json
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from statistics import fmean
@@ -18,8 +19,12 @@ from ballast.obs.usage import load_runs
 _BLOCKS = {"block", "blocked"}
 _MODIFICATIONS = {"modify", "modified", "redacted"}
 _METHOD = (
-    "Only decisions with kind starting with gateway. are included; the rule key is decision.rule "
-    "(the gateway uses the hook name when a hook supplies no rule). Latency is totals.latency_s, "
+    "Only decisions with kind starting with gateway. are included. Rows are grouped by the guard "
+    "that decided (decision.hook), so its passes and blocks share one row; blocks_by_rule splits "
+    "the blocks by decision.rule. Decisions with no guard name use the rule up to the first colon. "
+    "Block rate is blocks divided by checks. A retry is not a check, but checking the corrected "
+    "answer is, so a request that fails twice counts as two checks and two blocks. Run block rate "
+    "is the share of runs with at least one block. Latency is totals.latency_s, "
     "counted once per run evaluating each rule, and once per blocked run for the blocked mean. "
     "Latency impact is blocked mean minus overall mean, not causal hook overhead. "
     "Missing latency is not zero. A run with no evaluations has a null block rate."
@@ -36,25 +41,45 @@ class RuleStats:
     rule: str
     evaluations: int
     blocks: int
+    blocks_by_rule: dict[str, int]
     modifications: int
     retries: int
     block_rate: float
+    runs: int
+    runs_blocked: int
+    run_block_rate: float
     mean_latency_s_when_blocked: float | None
     mean_latency_s_overall: float | None
     latency_impact_s: float | None
     note: str | None = None
 
 
-def _gateway_decisions(trace: dict[str, Any]) -> list[dict[str, Any]]:
-    return [
-        decision
-        for decision in trace.get("decisions", [])
-        if str(decision.get("kind", "")).startswith("gateway.")
-    ]
+@dataclass(frozen=True)
+class _Outcome:
+    guard: str
+    rule: str
+    action: str
+
+
+def _usable(traces: Sequence[Any]) -> list[dict[str, Any]]:
+    """Keep saved runs; other JSON (a list, no run_id) cannot be reported on."""
+    return [t for t in traces if isinstance(t, dict) and isinstance(t.get("run_id"), str)]
+
+
+def _gateway_outcomes(trace: dict[str, Any]) -> list[_Outcome]:
+    decisions = trace.get("decisions")
+    outcomes = []
+    for decision in decisions if isinstance(decisions, list) else []:
+        if isinstance(decision, dict) and str(decision.get("kind", "")).startswith("gateway."):
+            rule = str(decision.get("rule", ""))
+            guard = str(decision.get("hook") or rule.partition(":")[0])
+            outcomes.append(_Outcome(guard, rule, str(decision.get("outcome", ""))))
+    return outcomes
 
 
 def _latency(trace: dict[str, Any]) -> float | None:
-    value = trace.get("totals", {}).get("latency_s")
+    totals = trace.get("totals")
+    value = totals.get("latency_s") if isinstance(totals, dict) else None
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
     latency = float(value)
@@ -62,27 +87,34 @@ def _latency(trace: dict[str, Any]) -> float | None:
 
 
 def aggregate_guardrails(traces: list[dict[str, Any]]) -> list[RuleStats]:
-    """Aggregate evaluations by rule; repeated decisions do not reweight run latency."""
-    outcomes: dict[str, list[str]] = defaultdict(list)
+    """Aggregate checks by guard; repeated decisions do not reweight run latency."""
+    outcomes: dict[str, list[_Outcome]] = defaultdict(list)
+    runs: Counter[str] = Counter()
+    runs_blocked: Counter[str] = Counter()
     overall_latencies: dict[str, list[float]] = defaultdict(list)
     blocked_latencies: dict[str, list[float]] = defaultdict(list)
-    for trace in traces:
-        run_outcomes: dict[str, list[str]] = defaultdict(list)
-        for decision in _gateway_decisions(trace):
-            rule = str(decision.get("rule", ""))
-            run_outcomes[rule].append(str(decision.get("outcome", "")))
+    for trace in _usable(traces):
+        run_outcomes: dict[str, list[_Outcome]] = defaultdict(list)
+        for outcome in _gateway_outcomes(trace):
+            run_outcomes[outcome.guard].append(outcome)
         latency = _latency(trace)
-        for rule, actions in run_outcomes.items():
-            outcomes[rule].extend(actions)
+        for rule, decided in run_outcomes.items():
+            outcomes[rule].extend(decided)
+            blocked_run = any(outcome.action in _BLOCKS for outcome in decided)
+            runs[rule] += 1
+            runs_blocked[rule] += blocked_run
             if latency is not None:
                 overall_latencies[rule].append(latency)
-                if any(action in _BLOCKS for action in actions):
+                if blocked_run:
                     blocked_latencies[rule].append(latency)
 
     stats = []
-    for rule, actions in outcomes.items():
-        evaluations = len(actions)
-        blocks = sum(action in _BLOCKS for action in actions)
+    for rule, decided in outcomes.items():
+        actions = [outcome.action for outcome in decided]
+        retries = actions.count("retry")
+        evaluations = len(actions) - retries
+        blocks_by_rule = Counter(o.rule for o in decided if o.action in _BLOCKS)
+        blocks = blocks_by_rule.total()
         overall = fmean(overall_latencies[rule]) if overall_latencies[rule] else None
         blocked = fmean(blocked_latencies[rule]) if blocked_latencies[rule] else None
         stats.append(
@@ -90,9 +122,13 @@ def aggregate_guardrails(traces: list[dict[str, Any]]) -> list[RuleStats]:
                 rule=rule,
                 evaluations=evaluations,
                 blocks=blocks,
+                blocks_by_rule=dict(sorted(blocks_by_rule.items())),
                 modifications=sum(action in _MODIFICATIONS for action in actions),
-                retries=actions.count("retry"),
+                retries=retries,
                 block_rate=blocks / evaluations if evaluations else 0.0,
+                runs=runs[rule],
+                runs_blocked=runs_blocked[rule],
+                run_block_rate=runs_blocked[rule] / runs[rule],
                 mean_latency_s_when_blocked=blocked,
                 mean_latency_s_overall=overall,
                 latency_impact_s=blocked - overall
@@ -108,11 +144,11 @@ def trend(traces: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Order by supplied ISO timestamp, or run ID when no timestamp is available."""
     rows = []
     for trace in sorted(
-        traces, key=lambda row: (str(row.get("timestamp", row["run_id"])), row["run_id"])
+        _usable(traces), key=lambda row: (str(row.get("timestamp", row["run_id"])), row["run_id"])
     ):
-        decisions = _gateway_decisions(trace)
-        evaluations = len(decisions)
-        blocks = sum(decision.get("outcome") in _BLOCKS for decision in decisions)
+        checks = [outcome for outcome in _gateway_outcomes(trace) if outcome.action != "retry"]
+        evaluations = len(checks)
+        blocks = sum(outcome.action in _BLOCKS for outcome in checks)
         rows.append(
             {
                 "run_id": trace["run_id"],
@@ -141,7 +177,9 @@ def render_html(stats: list[RuleStats], trend_rows: list[dict[str, Any]]) -> str
     rule_rows = "".join(
         "<tr>"
         f"<td>{html.escape(row.rule)}</td><td>{row.evaluations}</td><td>{row.blocks}</td>"
+        f"<td>{html.escape(', '.join(f'{k}: {v}' for k, v in row.blocks_by_rule.items()))}</td>"
         f"<td>{row.modifications}</td><td>{row.retries}</td><td>{_number(row.block_rate)}</td>"
+        f"<td>{_number(row.run_block_rate)}</td>"
         f"<td>{_number(row.mean_latency_s_when_blocked)}</td>"
         f"<td>{_number(row.mean_latency_s_overall)}</td><td>{_number(row.latency_impact_s)}</td>"
         f"<td>{html.escape(row.note or '')}</td></tr>"
@@ -164,26 +202,29 @@ def render_html(stats: list[RuleStats], trend_rows: list[dict[str, Any]]) -> str
         "</style></head><body><h1>Ballast guardrail analytics</h1>"
         f"<p>{html.escape(note)}</p><p>{html.escape(_METHOD)}</p><p>{html.escape(_ORDER)}</p>"
         "<h2>Per rule</h2><div class='table'><table><thead><tr><th>Rule</th>"
-        "<th>Evaluations</th><th>Total blocks</th><th>Modifications</th><th>Retries</th>"
-        "<th>Block rate</th><th>Mean latency when blocked (s)</th><th>Overall mean latency (s)</th>"
+        "<th>Checks</th><th>Total blocks</th><th>Blocks by rule</th><th>Modifications</th>"
+        "<th>Retries</th><th>Block rate (checks)</th><th>Block rate (runs)</th>"
+        "<th>Mean latency when blocked (s)</th><th>Overall mean latency (s)</th>"
         "<th>Latency impact (s)</th><th>Note</th></tr></thead>"
         f"<tbody>{rule_rows}</tbody></table></div><h2>Per run trend</h2>"
         "<div class='table'><table><thead><tr><th>Run ID</th><th>Blocks</th>"
-        "<th>Evaluations</th><th>Block rate</th></tr></thead>"
+        "<th>Checks</th><th>Block rate</th></tr></thead>"
         f"<tbody>{run_rows}</tbody></table></div></body></html>"
     )
 
 
 def write_report(runs_dir: Path, out_json: Path, out_html: Path) -> None:
-    traces = load_runs(runs_dir)
+    traces = _usable(load_runs(runs_dir))
     stats = aggregate_guardrails(traces)
     trend_rows = trend(traces)
     # UUID run IDs have no time component. Use the store's file metadata as a proxy.
     saved_times = {path.stem: path.stat().st_mtime_ns for path in runs_dir.glob("*.json")}
+    skipped = len(saved_times) - len(traces)
     trend_rows.sort(key=lambda row: (saved_times.get(row["run_id"], 0), row["run_id"]))
     report: dict[str, Any] = {
         "rules": [asdict(row) for row in stats],
         "runs": len(traces),
+        "skipped_files": skipped,
         "trend": trend_rows,
         "methodology": _METHOD,
         "run_order": _ORDER,
@@ -193,6 +234,8 @@ def write_report(runs_dir: Path, out_json: Path, out_html: Path) -> None:
         report["note"] = note
     if not traces:
         report = {"rules": [], "runs": 0, "note": "no runs found"}
+        if skipped:
+            report["skipped_files"] = skipped
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_html.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
@@ -200,6 +243,8 @@ def write_report(runs_dir: Path, out_json: Path, out_html: Path) -> None:
     print(f"wrote {out_json} and {out_html} ({len(traces)} runs, {len(stats)} rules)")
     if note is not None:
         print(note)
+    if skipped:
+        print(f"skipped {skipped} unusable file{'s' if skipped > 1 else ''} in {runs_dir}")
 
 
 def main() -> None:

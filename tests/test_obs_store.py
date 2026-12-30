@@ -45,7 +45,8 @@ def test_gateway_decision_rule_round_trips_through_trace_store(tmp_path: Path) -
         {
             "kind": "gateway.input",
             "outcome": "block",
-            "reason": "sensitive input",
+            "reason": "",
             "rule": "pii",
+            "hook": "input-guard",
         }
     ]

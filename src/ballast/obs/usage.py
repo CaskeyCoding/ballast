@@ -31,7 +31,7 @@ def load_runs(runs_dir: Path = RUNS_DIR) -> list[dict[str, Any]]:
     for path in sorted(runs_dir.glob("*.json")):
         try:
             out.append(json.loads(path.read_text(encoding="utf-8")))
-        except (json.JSONDecodeError, OSError):
+        except (ValueError, OSError):  # not JSON, or not UTF-8
             continue
     return out
 

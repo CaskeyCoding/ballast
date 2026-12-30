@@ -15,6 +15,7 @@ def test_render_contains_nodes_decisions_calls_totals() -> None:
     trace = Trace(run_id="r1")
     trace.record_node("retrieve", "3 chunks")
     trace.record_decision("critic", "pass", "supported")
+    trace.record_decision("gateway.output", "block", rule="policy:cite")
     MeteredClient(FakeLLMClient(["hi"]), CostMeter(1.0), trace).complete(
         [{"role": "user", "content": "q"}], model="claude-haiku-4-5-20251001"
     )
@@ -23,6 +24,7 @@ def test_render_contains_nodes_decisions_calls_totals() -> None:
     assert "run r1" in out
     assert "retrieve - 3 chunks" in out
     assert "[critic] pass: supported" in out
+    assert "[gateway.output] block (policy:cite)" in out
     assert "tok" in out and "totals:" in out
 
 

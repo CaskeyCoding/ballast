@@ -25,8 +25,9 @@ def render_trace(trace: dict[str, Any]) -> str:
     if decisions:
         lines.append("\ndecisions:")
         for d in decisions:
+            rule = f" ({d['rule']})" if d.get("rule") else ""
             reason = f": {d['reason']}" if d.get("reason") else ""
-            lines.append(f"  [{d['kind']}] {d['outcome']}{reason}")
+            lines.append(f"  [{d['kind']}] {d['outcome']}{rule}{reason}")
 
     calls = trace.get("calls", [])
     if calls:

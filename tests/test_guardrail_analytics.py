@@ -10,6 +10,10 @@ from pathlib import Path
 import pytest
 
 from ballast.core.trace import LLMCall, Trace
+from ballast.gateway.gateway import Gateway, PostHook
+from ballast.gateway.output.schema import SchemaGuard
+from ballast.gateway.policy import PolicyGuard
+from ballast.gateway.types import Answer
 from ballast.obs.guardrail_analytics import aggregate_guardrails, render_html, trend, write_report
 from ballast.obs.store import save_trace
 
@@ -67,13 +71,13 @@ def test_aliases_and_only_gateway_decisions_count() -> None:
     row = stats[0]
     assert (row.rule, row.evaluations, row.blocks, row.modifications, row.retries) == (
         "pii",
-        7,
+        6,  # the retry is counted, but it is not a check
         2,
         3,
         1,
     )
-    assert row.block_rate == pytest.approx(2 / 7)
-    assert trend([trace.to_dict()])[0]["evaluations"] == 7
+    assert row.block_rate == pytest.approx(2 / 6)
+    assert trend([trace.to_dict()])[0]["evaluations"] == 6
 
 
 def test_latency_counts_each_run_once_per_rule() -> None:
@@ -201,3 +205,92 @@ def test_legacy_runs_report_no_gateway_decisions_without_fake_rules(tmp_path: Pa
     assert report["note"] == "no gateway decisions found in 2 runs"
     assert all(row["block_rate"] is None for row in report["trend"])
     assert report["note"] in out_html.read_text(encoding="utf-8")
+
+
+_CITED = Answer("Risk falls.", [dict.fromkeys(("title", "source", "url", "chunk_id"), "x")])
+_UNCITED = Answer("Risk falls.")
+
+
+def _gateway_run(run_id: str, answers: list[Answer], hook: PostHook, latency: float) -> Trace:
+    """One request through the real gateway; the handler returns `answers` in order."""
+    trace = Trace(run_id=run_id)
+    trace.record_call(LLMCall("test", 0, 0, 0.0, latency))
+    remaining = iter(answers)
+    Gateway(lambda _q, _c: next(remaining), post_hooks=[hook], trace=trace).process("q")
+    return trace
+
+
+def test_policy_passes_and_blocks_share_one_rule_and_retries_are_not_checks() -> None:
+    policy = PolicyGuard.from_yaml()
+    traces = [_gateway_run(f"ok-{i}", [_CITED], policy, 1.0) for i in range(8)]
+    traces += [_gateway_run(f"bad-{i}", [_UNCITED, _UNCITED], policy, 6.0) for i in range(2)]
+    data = [trace.to_dict() for trace in traces]
+
+    (row,) = aggregate_guardrails(data)
+    assert row.rule == "policy"
+    assert row.blocks_by_rule == {"policy:always-cite-sources": 4}
+    # Each failing request is checked twice: the first answer, then the corrected one.
+    assert (row.evaluations, row.blocks, row.retries) == (12, 4, 2)
+    assert row.block_rate == pytest.approx(4 / 12)
+    assert (row.runs, row.runs_blocked) == (10, 2)
+    assert row.run_block_rate == pytest.approx(0.2)
+    assert row.latency_impact_s == pytest.approx(6.0 - 2.0)
+    by_run = {run["run_id"]: run for run in trend(data)}
+    assert (by_run["bad-0"]["blocks"], by_run["bad-0"]["evaluations"]) == (2, 2)
+    assert by_run["bad-0"]["block_rate"] == 1.0
+
+
+def test_a_guard_that_blocks_every_check_reports_a_full_block_rate() -> None:
+    malformed = Answer("text", [{"title": "no other keys"}])
+    data = _gateway_run("schema", [malformed, malformed], SchemaGuard(), 1.0).to_dict()
+    (row,) = aggregate_guardrails([data])
+    assert (row.rule, row.evaluations, row.blocks, row.retries) == ("schema", 2, 2, 1)
+    assert row.block_rate == row.run_block_rate == 1.0
+
+
+def test_decisions_without_a_guard_name_fall_back_to_the_rule_prefix() -> None:
+    trace = Trace(run_id="older")
+    trace.record_decision("gateway.output", "allow", rule="policy")
+    trace.record_decision("gateway.output", "block", rule="policy:always-cite-sources")
+    (row,) = aggregate_guardrails([trace.to_dict()])
+    assert (row.rule, row.evaluations, row.blocks) == ("policy", 2, 1)
+
+
+_SKIPPED_FILES = {
+    "not-json": b"{",
+    "not-utf8": b"\xff\xfe{",
+    "list": b"[]",
+    "number": b"3",
+    "null": b"null",
+    "no-run-id": b'{"decisions": []}',
+    "bad-run-id": b'{"run_id": 7}',
+}
+_PII_BLOCK = b'{"kind": "gateway.input", "rule": "pii", "outcome": "block"}'
+_USED_FILES = {
+    "decisions-null": b'{"run_id": "x", "decisions": null}',
+    "decisions-number": b'{"run_id": "x", "decisions": 3}',
+    "decisions-mixed": b'{"run_id": "x", "decisions": [null, "y", {"kind": 1}]}',
+    "outcome-list": b'{"run_id": "x", "decisions": [{"kind": "gateway.input", "outcome": ["a"]}]}',
+    "totals-null": b'{"run_id": "x", "decisions": [' + _PII_BLOCK + b'], "totals": null}',
+}
+
+
+@pytest.mark.parametrize("name", [*_SKIPPED_FILES, *_USED_FILES])
+def test_malformed_files_never_crash_the_report_or_hide_good_runs(
+    tmp_path: Path, name: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runs_dir = tmp_path / "runs"
+    for trace in _runs():
+        save_trace(trace, runs_dir=runs_dir)
+    (runs_dir / "x.json").write_bytes({**_SKIPPED_FILES, **_USED_FILES}[name])
+    out_json, out_html = tmp_path / "report.json", tmp_path / "report.html"
+    write_report(runs_dir, out_json, out_html)
+
+    report = json.loads(out_json.read_text(encoding="utf-8"))
+    skipped = name in _SKIPPED_FILES
+    assert report["runs"] == len(report["trend"]) == (2 if skipped else 3)
+    assert report["skipped_files"] == int(skipped)
+    assert ("skipped 1 unusable file" in capsys.readouterr().out) is skipped
+    rows = {row["rule"]: row for row in report["rules"]}
+    assert rows["injection"]["evaluations"] == 2
+    assert rows["pii"]["blocks"] == (3 if name == "totals-null" else 2)
