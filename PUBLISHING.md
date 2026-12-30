@@ -56,9 +56,20 @@ it, use `git push --force-with-lease origin <topic>`.
 - A new commit has an author or committer address that is not a GitHub noreply address.
 - A new commit fails the leak scan, which covers its text files, message and author names. A leak
   that a later commit removed still counts, because the push would publish both commits.
+- The private `.leak_scan_terms` file is missing. For a linked worktree, the hook also checks the
+  main checkout's copy.
 
 The hook runs the leak scanner from `origin/main`, so a branch cannot weaken its own check. Run
-`git fetch` first so that `origin/main` is current.
+`git fetch` first so that `origin/main` is current. The hook does not pass `--publish`; its own
+missing-terms refusal happens before it runs that scanner.
+
+For a manual pre-push or publish check, run `python scripts/leak_scan.py --publish`. Publish mode
+exits nonzero when `.leak_scan_terms` is absent, empty, or contains no usable non-comment terms,
+and rejects `--builtin-only` because that mode skips private terms. Otherwise it runs the private
+and built-in checks over the tracked tree. Setting `BALLAST_LEAK_SCAN_PUBLISH=1` selects the same
+mode. The default `scripts/local_ci.py` leak scan also fails closed with exit 2 when private terms
+are absent. The explicit `--builtin-only` mode runs only the public built-in checks for contributor
+use; it is never the default. Publish mode adds the non-empty-terms requirement for release runs.
 
 The hook catches mistakes. It does not prove a branch is clean, so still read what you push. Known
 gaps:
@@ -128,4 +139,11 @@ It runs the pull request's code next to the private terms.
 
 1. Run a live evaluation and record it in `eval/history.jsonl` through a pull request.
 2. Run the full gate on `main`. It must print `local-ci PASSED`.
-3. Read through the whole tree once more for anything that should not be public.
+3. Run `python scripts/leak_scan.py --publish` on the release tree. The private terms file must be
+   present and contain at least one usable term.
+4. With the project's runtime dependencies and setuptools already installed in the calling Python,
+   run `python scripts/wheel_smoke.py`. This builds a wheel offline, checks that `policy.yaml` and
+   the other required package files are present, and installs into an isolated target directory
+   outside the checkout. The installed-package probe runs `PolicyGuard.from_yaml()` and the
+   `guard_your_function` checks without model calls, then removes the temporary files.
+5. Read through the whole tree once more for anything that should not be public.

@@ -9,8 +9,9 @@ Scans every git-tracked text file against two pattern layers:
    ordinary local configuration and is git-ignored. The scan fails closed when it is absent: a
    run that cannot load the local terms cannot prove the tree clean, so `main()` reports the
    failure and exits non-zero. An explicit `--builtin-only` flag opts into the built-in checks
-   alone for local experiments; it is never the default. For each loaded term, common encoded
-   forms (base64, hex, rot13) of its plain spellings are also derived at runtime and checked.
+   alone for local experiments; it is never the default. Publish mode (`--publish` or
+   `BALLAST_LEAK_SCAN_PUBLISH=1`) additionally rejects an empty or zero-term file. For each loaded
+   term, common encoded forms (base64, hex, rot13) of its plain spellings are derived and checked.
 
 Wired into scripts/local_ci.py, so these checks run as a deterministic gate.
 """
@@ -20,6 +21,7 @@ from __future__ import annotations
 import argparse
 import base64
 import codecs
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -175,8 +177,34 @@ def main(argv: list[str] | None = None, terms_path: Path = TERMS_PATH) -> int:
         action="store_true",
         help="run the built-in checks only (local experiments; never the default)",
     )
+    parser.add_argument(
+        "--publish",
+        action="store_true",
+        help="require non-empty private terms and fail closed before scanning for publication",
+    )
     args = parser.parse_args(argv)
-    if not args.builtin_only and load_private_patterns(terms_path) is None:
+    publish = args.publish or os.environ.get("BALLAST_LEAK_SCAN_PUBLISH") == "1"
+    if publish and args.builtin_only:
+        print(
+            "LEAK SCAN FAILED: --publish cannot be combined with --builtin-only; "
+            "private terms are required"
+        )
+        return 2
+    private = None if args.builtin_only else load_private_patterns(terms_path)
+    if publish:
+        if private is None:
+            print(
+                "LEAK SCAN FAILED: .leak_scan_terms is missing; "
+                "--publish requires a readable, non-empty terms file"
+            )
+            return 2
+        if not private:
+            print(
+                "LEAK SCAN FAILED: .leak_scan_terms has no usable terms; "
+                "--publish requires at least one non-empty, non-comment term"
+            )
+            return 2
+    elif private is None and not args.builtin_only:
         print(
             "LEAK SCAN FAILED: .leak_scan_terms is missing; " "the scan cannot prove the tree clean"
         )
