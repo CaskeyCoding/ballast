@@ -19,7 +19,7 @@ from ballast.core.store import Retrieved
 from ballast.core.structured import complete_structured
 from ballast.core.submodular import SubmodularRetriever
 from ballast.core.trace import Trace
-from ballast.rag.prompts import GENERATION_PROMPTS
+from ballast.rag.prompts import GENERATION_PROMPTS, GRADER_SYSTEM
 from ballast.rag.state import Citation, RAGState, Turn
 from ballast.rag.truncate import format_context as format_context
 from ballast.rag.truncate import truncate_context
@@ -145,10 +145,7 @@ def grade_documents_node(
             [{"role": "user", "content": f"Question: {state['question']}\n\nChunks:\n{listing}"}],
             DocGrades,
             model=registry.resolve("grader"),
-            system=(
-                "Return the 0-based indices of the chunks relevant to answering the question, "
-                'as JSON {"relevant_indices": [..]}. Be strict: drop chunks that are off-topic.'
-            ),
+            system=GRADER_SYSTEM,
         )
     except Exception as exc:  # noqa: BLE001 - degrade to fallback rather than crash
         return _node_failure(trace, "grade_documents", exc)

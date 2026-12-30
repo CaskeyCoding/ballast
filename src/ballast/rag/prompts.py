@@ -25,6 +25,16 @@ GENERATION_PROMPTS: dict[str, str] = {
     "concise": _CONCISE,
 }
 
+GRADER_SYSTEM = (
+    "Return the 0-based indices of the chunks relevant to answering the question, "
+    'as JSON {"relevant_indices": [..]}. Be strict: drop chunks that are off-topic.'
+    " A chunk is relevant only when it directly helps answer the exact question. Drop chunks that "
+    "merely share keywords or cover the same general topic without supporting the answer, "
+    "including tangential mentions and unnecessary background. For a multi-part question, keep "
+    "every chunk that supports a needed part of the answer, even when no single chunk answers "
+    "the whole question."
+)
+
 
 def get_prompt(name: str) -> str:
     if name not in GENERATION_PROMPTS:
