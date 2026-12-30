@@ -95,6 +95,7 @@ def _settings() -> SimpleNamespace:
         retrieval_budget_tokens=550,
         context_budget_tokens=6000,
         max_retries=2,
+        eval_cache=False,
         pre_hooks=["size", "injection"],
         post_hooks=["schema", "policy"],
     )
@@ -123,6 +124,8 @@ def test_run_metadata_is_json_serializable_and_covers_run_configuration(
     assert metadata["retrieval_budget_tokens"] == 550
     assert metadata["context_budget_tokens"] == 6000
     assert metadata["max_retries"] == 2
+    assert metadata["eval_cache_enabled"] is False
+    assert "cached_reply_count" not in metadata
     assert metadata["pre_hooks"] == ["size", "injection"]
     assert metadata["post_hooks"] == ["schema", "policy"]
     json.dumps(metadata)
@@ -131,6 +134,20 @@ def test_run_metadata_is_json_serializable_and_covers_run_configuration(
     assert module.run_metadata(settings, registry)["provider"] == "bedrock"
     explicit = module.run_metadata(settings, registry, provider="local")
     assert explicit["provider"] == "local"
+
+
+def test_run_metadata_records_eval_cache_provenance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _fingerprint()
+    monkeypatch.setattr(module, "behavior_fingerprint", lambda: "behavior-123")
+    settings = _settings()
+    settings.eval_cache = True
+
+    metadata = module.run_metadata(settings, ModelRegistry(), cached_reply_count=3)
+
+    assert metadata["eval_cache_enabled"] is True
+    assert metadata["cached_reply_count"] == 3
 
 
 def test_ledger_metadata_merges_at_top_level(tmp_path: Path) -> None:

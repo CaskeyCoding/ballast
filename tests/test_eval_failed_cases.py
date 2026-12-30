@@ -352,6 +352,9 @@ def test_command_exits_cleanly_when_every_case_ran(workspace: Path) -> None:
     assert isinstance(entry["behavior_fingerprint"], str)
     assert len(entry["behavior_fingerprint"]) == 64
     assert isinstance(entry["models"], dict)
+    assert entry["eval_cache_enabled"] is True
+    assert isinstance(entry["cached_reply_count"], int)
+    assert entry["cached_reply_count"] >= 0
 
 
 def test_full_run_fails_closed_when_calibration_fails(

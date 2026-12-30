@@ -53,7 +53,11 @@ def behavior_fingerprint(root: Path | None = None) -> str:
 
 
 def run_metadata(
-    settings: Settings, registry: ModelRegistry, *, provider: str | None = None
+    settings: Settings,
+    registry: ModelRegistry,
+    *,
+    provider: str | None = None,
+    cached_reply_count: int | None = None,
 ) -> dict[str, object]:
     """Describe a run; append_entry merges these schema v2 fields at the entry top level."""
     metadata: dict[str, object] = {
@@ -61,7 +65,10 @@ def run_metadata(
         "provider": provider or getattr(settings, "llm_provider", None) or "anthropic",
         "models": dict(registry.models),
         "behavior_fingerprint": behavior_fingerprint(),
+        "eval_cache_enabled": bool(getattr(settings, "eval_cache", False)),
     }
+    if cached_reply_count is not None:
+        metadata["cached_reply_count"] = cached_reply_count
     for name in _CONFIG_FIELDS:
         if not hasattr(settings, name):
             continue

@@ -158,7 +158,11 @@ def main() -> None:
             sha=sha,
             intervals=result.intervals,
             n=result.n,
-            metadata=run_metadata(settings, registry),
+            metadata=run_metadata(
+                settings,
+                registry,
+                cached_reply_count=base.hits if isinstance(base, CachingClient) else None,
+            ),
         )
 
     print(f"\nresults: {path}")
