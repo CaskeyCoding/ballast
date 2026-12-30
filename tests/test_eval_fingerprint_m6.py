@@ -10,7 +10,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from ballast.core.config import ModelRegistry
-from ballast.core.corpus import load_corpus
+from ballast.core.corpus import iter_corpus_paths, load_corpus
 from ballast.eval.ledger import append_entry, read_history
 
 
@@ -105,22 +105,44 @@ def test_behavior_input_change_changes_fingerprint(
     [
         "corpus/README.md",
         "corpus/readme.md",
+        "corpus/README.txt",
+        "corpus/readme.txt",
         "corpus/_scratch.md",
-        "corpus/notes.txt",
-        "corpus/nested/scratch.md",
+        "corpus/_sub/doc.md",
+        "corpus/.draft/doc.md",
+        "corpus/.hidden.md",
     ],
-    ids=["readme", "readme-lowercase", "underscore", "text", "nested"],
+    ids=[
+        "readme",
+        "readme-lowercase",
+        "readme-text",
+        "readme-text-lowercase",
+        "underscore-file",
+        "underscore-directory",
+        "dot-directory",
+        "dot-file",
+    ],
 )
 def test_ignored_corpus_files_do_not_change_fingerprint(tmp_path: Path, relative: str) -> None:
     _behavior_tree(tmp_path)
     module = _fingerprint()
+    corpus_root = tmp_path / "corpus"
     before = module.behavior_fingerprint(tmp_path)
+    before_digest = module.corpus_only_digest(corpus_root)
+    before_paths = {path.resolve() for path in iter_corpus_paths(corpus_root)}
+    before_docs = {Path(doc.path).resolve() for doc in load_corpus(corpus_root)}
+
+    def assert_ignored() -> None:
+        assert module.behavior_fingerprint(tmp_path) == before
+        assert module.corpus_only_digest(corpus_root) == before_digest
+        assert {path.resolve() for path in iter_corpus_paths(corpus_root)} == before_paths
+        assert {Path(doc.path).resolve() for doc in load_corpus(corpus_root)} == before_docs
 
     _write(tmp_path, relative, "Draft corpus notes.\n")
-    assert module.behavior_fingerprint(tmp_path) == before
+    assert_ignored()
 
     _write(tmp_path, relative, "Updated draft corpus notes.\n")
-    assert module.behavior_fingerprint(tmp_path) == before
+    assert_ignored()
 
 
 def test_top_level_corpus_body_and_frontmatter_changes_change_fingerprint(
@@ -187,7 +209,13 @@ def test_run_metadata_is_json_serializable_and_covers_run_configuration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     module = _fingerprint()
-    monkeypatch.setattr(module, "behavior_fingerprint", lambda: "behavior-123")
+    calls: list[dict[str, object]] = []
+
+    def fake_fingerprint(**kwargs: object) -> str:
+        calls.append(kwargs)
+        return "behavior-123"
+
+    monkeypatch.setattr(module, "behavior_fingerprint", fake_fingerprint)
     registry = ModelRegistry(models={"generation": "model-g", "judge": "model-j"})
     settings = _settings()
 
@@ -198,6 +226,14 @@ def test_run_metadata_is_json_serializable_and_covers_run_configuration(
     assert metadata["models"] == {"generation": "model-g", "judge": "model-j"}
     assert metadata["judge_model"] == "model-j"
     assert metadata["behavior_fingerprint"] == "behavior-123"
+    assert metadata["corpus_root_identity"] == "corpus"
+    assert metadata["strict_frontmatter"] is True
+    assert calls[0] == {
+        "root": module.REPO_ROOT.resolve(),
+        "corpus_dir": module.REPO_ROOT.resolve() / "corpus",
+        "strict_frontmatter": True,
+        "corpus_root_identity": "corpus",
+    }
     assert metadata["retrieval"] == "hybrid"
     assert metadata["embedder"] == "hashing"
     assert metadata["embed_model"] == "hash-v1"
@@ -228,7 +264,7 @@ def test_run_metadata_records_eval_cache_provenance(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     module = _fingerprint()
-    monkeypatch.setattr(module, "behavior_fingerprint", lambda: "behavior-123")
+    monkeypatch.setattr(module, "behavior_fingerprint", lambda **kwargs: "behavior-123")
     settings = _settings()
     settings.eval_cache = True
 
