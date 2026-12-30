@@ -2,7 +2,8 @@
 
 GitHub Actions is not used here, so `make local-ci` calls this gate. It fails the build when the
 hallucination rate exceeds its ceiling, refusal correctness drops below its floor, or p95 latency
-regresses beyond the allowed fraction versus the previous committed run.
+regresses beyond the allowed fraction versus the previous committed run. Any case that failed to
+run also fails it, and a run with failed cases is never the baseline for a later one.
 
 The gate also refuses to ride a stale green: if the newest ledger entry's sha is not HEAD or a
 near ancestor of HEAD (within BALLAST_EVAL_GATE_MAX_BEHIND commits, default 3), it fails with a
@@ -51,6 +52,15 @@ def baseline_for_comparison(
     return {k: v for k, v in metrics.items() if k not in WORKLOAD_BOUND_METRICS}, note
 
 
+def last_complete_run(history: list[dict[str, object]]) -> dict[str, object] | None:
+    """The newest entry without failed cases: a broken run would make any later one look good."""
+    for entry in reversed(history):
+        metrics = entry.get("metrics")
+        if isinstance(metrics, dict) and metrics.get("failed_cases", 0.0) == 0:
+            return entry
+    return None
+
+
 def check_gate(
     metrics: dict[str, float],
     thresholds: dict[str, float],
@@ -58,6 +68,10 @@ def check_gate(
     previous: dict[str, float] | None = None,
 ) -> list[str]:
     failures: list[str] = []
+
+    failed = metrics.get("failed_cases", 0.0)  # absent in older ledger entries
+    if failed != 0:
+        failures.append(f"{failed:.0f} case(s) failed to run, so the metrics are not a result")
 
     hr = metrics["hallucination_rate"]
     if hr > thresholds["hallucination_rate_max"]:
@@ -157,8 +171,9 @@ def main() -> int:
     latest = history[-1]["metrics"]
     assert isinstance(latest, dict)
     prev: dict[str, float] | None = None
-    if len(history) >= 2:
-        prev, note = baseline_for_comparison(history[-1], history[-2])
+    baseline = last_complete_run(history[:-1])
+    if baseline is not None:
+        prev, note = baseline_for_comparison(history[-1], baseline)
         if note:
             print(f"eval gate: {note}")
     failures = check_gate(latest, load_thresholds(), previous=prev)

@@ -2,6 +2,7 @@
 
 The generation model is swapped purely through the LLMClient seam (a ModelRegistry override), so no
 code changes between variants. This demonstrates the quality/cost/latency tradeoff concretely.
+A column with failed cases is not a valid comparison, so the command then exits nonzero.
 
     python -m ballast.eval.matrix --matrix model=haiku,sonnet [--limit N]
 """
@@ -20,7 +21,15 @@ from ballast.core.llm import ClaudeClient
 from ballast.core.store import get_store
 from ballast.core.trace import MeteredClient, Trace
 from ballast.eval.metrics.faithfulness import faithfulness_score
-from ballast.eval.runner import ProcessOutput, run_evaluation
+from ballast.eval.runner import (
+    CaseResult,
+    ProcessOutput,
+    append_case,
+    case_log_path,
+    run_evaluation,
+    traced_output,
+    warn_if_unsaved,
+)
 from ballast.eval.schema import load_golden
 from ballast.gateway.compose import HookContext, compose_post, compose_pre
 from ballast.gateway.gateway import Gateway
@@ -33,7 +42,13 @@ MODEL_ALIASES = {
     "opus": "claude-opus-4-8",
 }
 
-_DIFF_KEYS = ("hallucination_rate", "faithfulness_mean", "p95_latency_s", "mean_cost_usd")
+_DIFF_KEYS = (
+    "hallucination_rate",
+    "faithfulness_mean",
+    "p95_latency_s",
+    "mean_cost_usd",
+    "failed_cases",
+)
 
 # run_one: model_id -> metrics dict
 RunOne = Callable[[str], dict[str, float]]
@@ -82,8 +97,7 @@ def main() -> None:
         ctx = HookContext(base, registry, settings)
         pre, post = compose_pre(settings.pre_hooks, ctx), compose_post(settings.post_hooks, ctx)
 
-        def process(question: str) -> ProcessOutput:
-            trace = Trace(run_id=uuid.uuid4().hex[:8])
+        def answer(question: str, trace: Trace) -> Answer:
             client = MeteredClient(base, CostMeter(settings.run_budget_usd), trace)
             graph = build_pipeline(
                 settings, client, registry, trace, store=store, embedder=embedder, chunks=pairs
@@ -94,19 +108,33 @@ def main() -> None:
                 return Answer(text=result["answer"], citations=result.get("citations", []))
 
             resp = Gateway(handler, pre_hooks=pre, post_hooks=post, trace=trace).process(question)
-            return ProcessOutput(
-                resp.answer.text, resp.answer.citations, trace.total_latency_s, trace.total_cost_usd
-            )
+            return resp.answer
+
+        def process(question: str) -> ProcessOutput:
+            trace = Trace(run_id=uuid.uuid4().hex[:8])
+            return traced_output(trace, lambda: answer(question, trace))
+
+        log = case_log_path("matrix")
+        print(f"{model_id}: saving each case to {log}")
+
+        def save_case(case: CaseResult) -> None:
+            with warn_if_unsaved("case result"):
+                append_case(log, case)
 
         result = run_evaluation(
             records,
             process=process,
             judge_faithful=lambda q, a, s: faithfulness_score(judge, q, a, s, registry=registry),
             store=store,
+            on_case=save_case,
         )
         return result.metrics
 
-    print(diff_table(run_matrix(parse_models(args.matrix), run_one)))
+    results = run_matrix(parse_models(args.matrix), run_one)
+    print(diff_table(results))
+    if any(m.get("failed_cases") for m in results.values()):
+        print("\nsome cases FAILED to run; those columns are not a valid result")
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

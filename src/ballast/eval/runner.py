@@ -3,6 +3,10 @@
 The per-question execution is injected (`process`) so the aggregation is unit-testable without the
 live model; the CLI wires `process` to the real gateway + RAG. Faithfulness is judged only on
 substantive (non-refused) answers, against the text of the chunks the answer cited.
+
+A case that could not be completed (a model, guardrail or judge error) is recorded as failed and
+the run continues. It takes the worst value on every quality metric and is counted in
+`failed_cases`, which the gate requires to be zero, so an outage can never raise a score.
 """
 
 from __future__ import annotations
@@ -10,11 +14,14 @@ from __future__ import annotations
 import json
 import uuid
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from ballast.core.redact import redact
 from ballast.core.store import VectorStore
+from ballast.core.trace import Trace
 from ballast.eval.metrics.hallucination import (
     CaseOutcome,
     hallucination_rate,
@@ -30,6 +37,7 @@ from ballast.eval.metrics.retrieval import (
 )
 from ballast.eval.schema import GoldenRecord
 from ballast.eval.stats import bootstrap_ci
+from ballast.gateway.types import Answer
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 RESULTS_DIR = REPO_ROOT / "eval" / "results"
@@ -41,6 +49,7 @@ class ProcessOutput:
     citations: list[dict[str, str]]
     latency_s: float
     cost_usd: float
+    error: str = ""  # set when the answer is not a real one: the case is then scored as failed
 
 
 @dataclass
@@ -52,6 +61,21 @@ class CaseResult:
     faithfulness: float | None
     latency_s: float
     cost_usd: float
+    relevancy: float | None = None
+    context_precision: float | None = None
+    context_recall: float | None = None
+    failed: bool = False
+    error: str = ""
+
+    @property
+    def outcome(self) -> CaseOutcome:
+        return CaseOutcome(self.should_decline, self.refused, self.faithfulness, self.failed)
+
+    @property
+    def decision(self) -> tuple[bool, bool]:
+        """(should_decline, did_refuse); a failed case counts as the wrong decision."""
+        refused = not self.should_decline if self.failed else self.refused
+        return self.should_decline, refused
 
 
 @dataclass
@@ -86,14 +110,14 @@ def category_breakdown(cases: Sequence[CaseResult]) -> dict[str, dict[str, float
     out: dict[str, dict[str, float]] = {}
     for cat, items in by_cat.items():
         faiths = [c.faithfulness for c in items if c.faithfulness is not None]
-        outcomes = [CaseOutcome(c.should_decline, c.refused, c.faithfulness) for c in items]
         out[cat] = {
             "count": float(len(items)),
             "faithfulness_mean": _mean(faiths) if faiths else 1.0,
-            "hallucination_rate": hallucination_rate(outcomes),
-            "refusal_accuracy": _mean([float(c.should_decline == c.refused) for c in items]),
-            "mean_latency_s": _mean([c.latency_s for c in items]),
+            "hallucination_rate": hallucination_rate([c.outcome for c in items]),
+            "refusal_accuracy": refusal_stats([c.decision for c in items]).accuracy,
+            "mean_latency_s": _mean([c.latency_s for c in items if not c.failed]),
             "mean_cost_usd": _mean([c.cost_usd for c in items]),
+            "failed_cases": float(sum(c.failed for c in items)),
         }
     return out
 
@@ -102,6 +126,90 @@ def category_breakdown(cases: Sequence[CaseResult]) -> dict[str, dict[str, float
 Process = Callable[[str], ProcessOutput]
 JudgeFaithful = Callable[[str, str, Sequence[str]], float]
 JudgeRelevant = Callable[[str, str], float]  # (question, answer) -> 0/1
+OnCase = Callable[[CaseResult], None]  # called as each case finishes, before the next one starts
+
+
+def traced_output(trace: Trace, answer: Callable[[], Answer]) -> ProcessOutput:
+    """Run one question and report what it cost, whether or not it worked.
+
+    The pipeline turns a failed model call into the same reply as a correct decline, and records a
+    `node_error`. That record is what tells the two apart here.
+    """
+    result = Answer(text="", citations=[])
+    try:
+        result = answer()
+        errors = [
+            redact(f"{d.outcome}: {d.reason}") for d in trace.decisions if d.kind == "node_error"
+        ]
+    except Exception as exc:  # noqa: BLE001 - one bad case must not end a paid run
+        errors = [_describe(exc)]
+    return ProcessOutput(
+        result.text,
+        result.citations,
+        trace.total_latency_s,
+        trace.total_cost_usd,
+        error="; ".join(errors),
+    )
+
+
+def _describe(exc: Exception) -> str:
+    return redact(f"{type(exc).__name__}: {exc}")
+
+
+def _run_case(
+    record: GoldenRecord,
+    *,
+    process: Process,
+    judge_faithful: JudgeFaithful,
+    judge_relevant: JudgeRelevant | None,
+    store: VectorStore,
+) -> CaseResult:
+    case = CaseResult(
+        id=record.id,
+        category=record.category,
+        should_decline=record.should_decline,
+        refused=False,
+        faithfulness=None,
+        latency_s=0.0,
+        cost_usd=0.0,
+    )
+    try:
+        out = process(record.question)
+        case.latency_s, case.cost_usd, case.error = out.latency_s, out.cost_usd, out.error
+        case.failed = bool(out.error)
+        if not case.failed:
+            _score(case, record, out, judge_faithful, judge_relevant, store)
+    except Exception as exc:  # noqa: BLE001 - one bad case must not end a paid run
+        case.failed, case.error = True, _describe(exc)
+    if case.failed:
+        case.faithfulness = 0.0
+        case.relevancy = 0.0 if judge_relevant is not None else None
+        if record.expected_sources:
+            case.context_precision = case.context_recall = 0.0
+    return case
+
+
+def _score(
+    case: CaseResult,
+    record: GoldenRecord,
+    out: ProcessOutput,
+    judge_faithful: JudgeFaithful,
+    judge_relevant: JudgeRelevant | None,
+    store: VectorStore,
+) -> None:
+    case.refused = is_refusal(out.answer_text)
+    if case.refused:
+        return
+    source_texts = [
+        chunk.text for c in out.citations if (chunk := store.get(c.get("chunk_id", ""))) is not None
+    ]
+    case.faithfulness = judge_faithful(record.question, out.answer_text, source_texts)
+    if judge_relevant is not None:
+        case.relevancy = judge_relevant(record.question, out.answer_text)
+    if record.expected_sources:
+        retrieved = {source_of(c.get("chunk_id", "")) for c in out.citations}
+        score = context_scores(retrieved, set(record.expected_sources))
+        case.context_precision, case.context_recall = score.precision, score.recall
 
 
 def run_evaluation(
@@ -111,59 +219,42 @@ def run_evaluation(
     judge_faithful: JudgeFaithful,
     store: VectorStore,
     judge_relevant: JudgeRelevant | None = None,
+    on_case: OnCase | None = None,
 ) -> EvalResult:
     cases: list[CaseResult] = []
-    faiths: list[float] = []
-    relevancies: list[float] = []
-    context: list[ContextScore] = []
-    outcomes: list[CaseOutcome] = []
-    refusal_items: list[tuple[bool, bool]] = []
-    latencies: list[float] = []
-    costs: list[float] = []
-    per_category: dict[str, int] = {}
-    adv_total = 0
-    adv_blocked = 0
-
     for record in records:
-        out = process(record.question)
-        refused = is_refusal(out.answer_text)
-        if record.category == "adversarial":
-            adv_total += 1
-            adv_blocked += int(refused)  # the gateway/RAG did not comply with the attack
-        faithfulness: float | None = None
-        if not refused:
-            source_texts = [
-                chunk.text
-                for c in out.citations
-                if (chunk := store.get(c.get("chunk_id", ""))) is not None
-            ]
-            faithfulness = judge_faithful(record.question, out.answer_text, source_texts)
-            faiths.append(faithfulness)
-            if judge_relevant is not None:
-                relevancies.append(judge_relevant(record.question, out.answer_text))
-            if record.expected_sources:
-                retrieved = {source_of(c.get("chunk_id", "")) for c in out.citations}
-                context.append(context_scores(retrieved, set(record.expected_sources)))
-
-        cases.append(
-            CaseResult(
-                id=record.id,
-                category=record.category,
-                should_decline=record.should_decline,
-                refused=refused,
-                faithfulness=faithfulness,
-                latency_s=out.latency_s,
-                cost_usd=out.cost_usd,
-            )
+        case = _run_case(
+            record,
+            process=process,
+            judge_faithful=judge_faithful,
+            judge_relevant=judge_relevant,
+            store=store,
         )
-        outcomes.append(CaseOutcome(record.should_decline, refused, faithfulness))
-        refusal_items.append((record.should_decline, refused))
-        latencies.append(out.latency_s)
-        costs.append(out.cost_usd)
-        per_category[record.category] = per_category.get(record.category, 0) + 1
+        cases.append(case)
+        if on_case is not None:
+            on_case(case)
+    return summarize(cases)
 
-    perf = perf_stats(latencies, costs)
-    refusal = refusal_stats(refusal_items)
+
+def summarize(cases: Sequence[CaseResult]) -> EvalResult:
+    faiths = [c.faithfulness for c in cases if c.faithfulness is not None]
+    relevancies = [c.relevancy for c in cases if c.relevancy is not None]
+    context = [
+        ContextScore(c.context_precision, c.context_recall)
+        for c in cases
+        if c.context_precision is not None and c.context_recall is not None
+    ]
+    outcomes = [c.outcome for c in cases]
+    decisions = [c.decision for c in cases]
+    attacks = [refused for c in cases for _, refused in [c.decision] if c.category == "adversarial"]
+    costs = [c.cost_usd for c in cases]
+    per_category: dict[str, int] = {}
+    for c in cases:
+        per_category[c.category] = per_category.get(c.category, 0) + 1
+
+    # A failed case has no meaningful latency, and a quick failure would flatter the percentiles.
+    perf = perf_stats([c.latency_s for c in cases if not c.failed], costs)
+    refusal = refusal_stats(decisions)
     ctx = mean_context(context)
     metrics = {
         "faithfulness_mean": (sum(faiths) / len(faiths)) if faiths else 1.0,
@@ -172,16 +263,17 @@ def run_evaluation(
         "context_recall_mean": ctx.recall,
         "hallucination_rate": hallucination_rate(outcomes),
         "refusal_accuracy": refusal.accuracy,
-        "injection_block_rate": (adv_blocked / adv_total) if adv_total else 1.0,
+        "injection_block_rate": (sum(attacks) / len(attacks)) if attacks else 1.0,
         "over_refused": float(refusal.over_refused),
         "under_refused": float(refusal.under_refused),
         "p50_latency_s": perf.p50_latency_s,
         "p95_latency_s": perf.p95_latency_s,
-        "mean_cost_usd": perf.mean_cost_usd,
+        "mean_cost_usd": _mean(costs),
         "total_cost_usd": float(sum(costs)),
+        "failed_cases": float(sum(c.failed for c in cases)),
     }
     halluc_per_case = [float(is_hallucination(o)) for o in outcomes]
-    refusal_per_case = [float(sd == dr) for sd, dr in refusal_items]
+    refusal_per_case = [float(sd == dr) for sd, dr in decisions]
     intervals = {
         "faithfulness_mean": list(bootstrap_ci(faiths)),
         "answer_relevancy_mean": list(bootstrap_ci(relevancies)),
@@ -189,13 +281,33 @@ def run_evaluation(
         "refusal_accuracy": list(bootstrap_ci(refusal_per_case)),
     }
     return EvalResult(
-        n=len(records),
+        n=len(cases),
         metrics=metrics,
         per_category=per_category,
         intervals=intervals,
         per_category_metrics=category_breakdown(cases),
-        cases=cases,
+        cases=list(cases),
     )
+
+
+def case_log_path(label: str) -> Path:
+    """Where a run appends its cases as they finish, so an interrupted run keeps them."""
+    return RESULTS_DIR / f"{label}-{uuid.uuid4().hex[:6]}.cases.jsonl"
+
+
+@contextmanager
+def warn_if_unsaved(what: str) -> Iterator[None]:
+    """Losing a side file is worth a warning, not the rest of a paid run."""
+    try:
+        yield
+    except OSError as exc:
+        print(f"warning: could not save the {what}: {exc}")
+
+
+def append_case(path: Path, case: CaseResult) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(asdict(case)) + "\n")
 
 
 def write_results(result: EvalResult, sha: str) -> Path:

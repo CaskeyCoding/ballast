@@ -40,7 +40,7 @@ def _assert_block_recorded(trace: Trace) -> None:
 
 def _run_one_question(*_: Any, process: Callable[[str], ProcessOutput], **__: Any) -> Any:
     assert "could not be processed" in process(QUESTION).answer_text
-    return SimpleNamespace(metrics={}, intervals={}, n=1, per_category={})
+    return SimpleNamespace(metrics={}, intervals={}, n=1, per_category={}, cases=[])
 
 
 def test_ask_saves_gateway_decisions(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -5,6 +5,9 @@ writes a results file, appends the metrics ledger, and prints a summary. `--limi
 and `--category cat` run a subset (cheaper and faster for a quick check); subset runs write a
 results file but do NOT touch the committed ledger, since their metrics are not comparable to a
 full-set baseline. The cache and budget guard keep cost bounded.
+
+Each case is appended to `eval/results/*.cases.jsonl` as it finishes. A model, guardrail or judge
+failure is recorded as a failed case and the run continues; the command then exits nonzero.
 """
 
 from __future__ import annotations
@@ -24,7 +27,16 @@ from ballast.core.trace import MeteredClient, Trace
 from ballast.eval.ledger import append_entry, git_sha
 from ballast.eval.metrics.faithfulness import faithfulness_score
 from ballast.eval.metrics.relevancy import relevancy_score
-from ballast.eval.runner import ProcessOutput, run_evaluation, write_results
+from ballast.eval.runner import (
+    CaseResult,
+    ProcessOutput,
+    append_case,
+    case_log_path,
+    run_evaluation,
+    traced_output,
+    warn_if_unsaved,
+    write_results,
+)
 from ballast.eval.schema import load_golden
 from ballast.gateway.compose import HookContext, compose_post, compose_pre
 from ballast.gateway.gateway import Gateway
@@ -55,8 +67,7 @@ def main() -> None:
     pre = compose_pre(settings.pre_hooks, ctx)
     post = compose_post(settings.post_hooks, ctx)
 
-    def process(question: str) -> ProcessOutput:
-        trace = Trace(run_id=uuid.uuid4().hex[:8])
+    def answer(question: str, trace: Trace) -> Answer:
         client = MeteredClient(base, CostMeter(settings.run_budget_usd), trace)
         graph = build_pipeline(
             settings, client, registry, trace, store=store, embedder=embedder, chunks=pairs
@@ -67,10 +78,15 @@ def main() -> None:
             return Answer(text=result["answer"], citations=result.get("citations", []))
 
         resp = Gateway(handler, pre_hooks=pre, post_hooks=post, trace=trace).process(question)
-        save_trace(trace)
-        return ProcessOutput(
-            resp.answer.text, resp.answer.citations, trace.total_latency_s, trace.total_cost_usd
-        )
+        return resp.answer
+
+    def process(question: str) -> ProcessOutput:
+        trace = Trace(run_id=uuid.uuid4().hex[:8])
+        try:
+            return traced_output(trace, lambda: answer(question, trace))
+        finally:
+            with warn_if_unsaved("trace"):
+                save_trace(trace)
 
     def judge_faithful(q: str, a: str, sources: Sequence[str]) -> float:
         return faithfulness_score(judge_client, q, a, sources, registry=registry)
@@ -94,19 +110,27 @@ def main() -> None:
         parser.error("no golden records selected")
     subset = len(records) < total
 
+    sha = git_sha()
+    log = case_log_path(sha)
+
+    def save_case(case: CaseResult) -> None:
+        with warn_if_unsaved("case result"):
+            append_case(log, case)
+        if cache is not None:
+            with warn_if_unsaved("response cache"):
+                cache.save(settings.eval_cache_path)  # a re-run reuses the replies already paid for
+
     print(f"running eval over {len(records)} records...")
+    print(f"saving each case to {log}")
     result = run_evaluation(
         records,
         process=process,
         judge_faithful=judge_faithful,
         store=store,
         judge_relevant=judge_relevant,
+        on_case=save_case,
     )
 
-    if cache is not None:
-        cache.save(settings.eval_cache_path)  # persist for repeatable re-runs
-
-    sha = git_sha()
     path = write_results(result, sha)
     if subset:
         # A partial run's metrics are not comparable to a full-set baseline; keep it out of
@@ -120,6 +144,13 @@ def main() -> None:
     print("metrics:")
     for k, v in result.metrics.items():
         print(f"  {k}: {v:.4f}")
+
+    failed = [c for c in result.cases if c.failed]
+    if failed:
+        print(f"\n{len(failed)} of {result.n} case(s) FAILED to run; this is not a valid result:")
+        for c in failed:
+            print(f"  {c.id}: {c.error}")
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

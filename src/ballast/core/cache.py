@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -59,7 +60,10 @@ class ResponseCache:
             for k, v in self._store.items()
         }
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data), encoding="utf-8")
+        # Write beside the target and swap, so stopping mid-write cannot leave a broken cache.
+        partial = path.with_name(path.name + ".tmp")
+        partial.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(partial, path)
 
     @classmethod
     def load(cls, path: Path, *, enabled: bool = True) -> ResponseCache:
