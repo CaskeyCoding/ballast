@@ -27,14 +27,25 @@ do not spend time on a change that does not fit.
 
 3. Make one focused change. Add a test for any behavior change, using `FakeLLMClient` or no model at
    all, so it needs no API key.
-4. Run the contributor checks below.
+4. Run `python scripts/local_ci.py --contributor` (see "Contributor checks").
 5. Open a pull request against `main` and fill in the template.
 
 You do not need to touch `specs/BACKLOG.md`, the backlog tool or `eval/history.jsonl`.
 
 ### Contributor checks
 
-These pass on a fresh clone with no key and no private files, in PowerShell or bash:
+Run all contributor checks with one command:
+
+```
+python scripts/local_ci.py --contributor
+```
+
+Contributor mode relaxes the private held-terms leak scan to `--builtin-only`, does not enforce
+`BALLAST_STRICT_LOCK=1`, and skips the maintainer eval gate. It prints every relaxed or skipped
+check. No API key or `.leak_scan_terms` is needed, and no paid model calls are made.
+
+The seven individual commands also pass on a fresh clone with no key and no private files, in
+PowerShell or bash:
 
 ```
 python scripts/secret_scan.py
@@ -48,19 +59,22 @@ python -m pytest
 
 A normal test run checks the lockfile without requiring your installed versions to match.
 To compare installed versions too, set `BALLAST_STRICT_LOCK=1` before running pytest.
-`scripts/local_ci.py` enables this check for its pytest step.
+The default maintainer mode of `scripts/local_ci.py` enables this check for its pytest step.
 
-Do not expect `python scripts/local_ci.py` to pass on your clone. Its leak scan needs a private
-terms file, its eval gate expects a ledger entry from the maintainer's own history, and its strict
-pytest step fails after a normal install because its package versions differ
-from `requirements.lock`. The maintainer runs these checks separately and never runs outside code in a
-folder that holds the private terms file.
+Do not expect `python scripts/local_ci.py` without `--contributor` to pass on your clone. This
+default maintainer mode uses a private terms file for full leak-scan coverage, although the leak
+scan itself warns and continues when that file is absent. Its strict pytest step fails after a
+normal install because package versions differ from `requirements.lock`, and its eval gate fails
+without a current ledger entry from the maintainer's own history. The maintainer runs these checks
+separately and never runs outside code in a folder that holds the private terms file.
 
 ### Review and merge
 
 1. The maintainer reads the whole diff before running any of it, then runs the checks in a separate
-   clone that holds no credentials. This repository has no GitHub Actions workflow, so do not expect
-   automatic checks on your pull request.
+   clone that holds no credentials. A secretless read-only GitHub Actions workflow runs
+   `python scripts/local_ci.py --contributor` on pull requests when Actions is enabled for the
+   repository. Even green contributor checks never replace maintainer diff review, isolated runs,
+   and any required maintainer live evaluation.
 2. The maintainer runs the private leak scan, the full tests with `BALLAST_STRICT_LOCK=1` and the
    versions in `requirements.lock`, and a live model evaluation if the change needs one (see "When a
    live evaluation is needed"). You never need to pay for one. `PUBLISHING.md` has the safe steps for

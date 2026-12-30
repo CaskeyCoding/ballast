@@ -180,9 +180,14 @@ python -m ballast.rag.ask "Should I buy this stock?" --show-trace   # also print
 python -m ballast.core.ingest                                       # load corpus/*.md into the store
 python -m ballast.eval.run_cli --limit 5                            # run part of the golden set
 python -m ballast.obs.guardrail_analytics                           # guardrail JSON + HTML report
-python scripts/local_ci.py                                          # the full local gate
+python scripts/local_ci.py --contributor  # contributor checks: no API key, no private terms
 python -m pytest                                                    # the full test suite, no API key needed
 ```
+
+Outside contributors run `python scripts/local_ci.py --contributor`. It prints every relaxed or
+skipped check and never runs a paid evaluation. `python scripts/local_ci.py` without
+`--contributor` and `make local-ci` are the maintainer merge gate and are not expected to pass on a
+fresh fork because of the strict lock, private terms scan, and maintainer ledger freshness check.
 
 Set `BALLAST_STRICT_LOCK=1` to also compare installed versions with `requirements.lock`.
 The local CI gate enables this automatically.
@@ -195,7 +200,8 @@ make ingest        # load corpus/*.md into the vector store
 make eval          # run the golden set, write metrics + append the ledger (LIMIT=N for a subset)
 make eval-gate     # check the latest eval run against thresholds (exit non-zero on regression)
 make dashboard     # render the metrics trend dashboard to eval/dashboard/index.html
-make local-ci      # the merge gate: secret scan, dep audit, ruff, mypy, pytest, eval gate
+make local-ci      # maintainer merge gate: scans, lint, mypy, strict pytest, eval gate
+make local-ci-contributor  # secretless contributor checks, with each relaxation reported
 ```
 
 ## Use as a library

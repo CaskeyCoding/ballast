@@ -2,8 +2,8 @@
 # machines without make (run `python scripts/local_ci.py` directly there).
 # More targets (ingest, ask, eval, dashboard, demo) are added as backlog items land.
 
-.PHONY: help install lint typecheck test local-ci ingest corpus-stats ask eval eval-gate \
-	eval-matrix calibrate dashboard viz trace usage guardrail-report demo
+.PHONY: help install lint typecheck test local-ci local-ci-contributor ingest corpus-stats ask \
+	eval eval-gate eval-matrix calibrate dashboard viz trace usage guardrail-report demo
 
 help: ## List targets
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | \
@@ -24,6 +24,9 @@ test: ## pytest
 
 local-ci: ## The merge gate: lint + typecheck + test (+ eval gate once it exists)
 	python scripts/local_ci.py
+
+local-ci-contributor: ## Secretless contributor checks
+	python scripts/local_ci.py --contributor
 
 ingest: ## Load corpus/ into the vector store and report a chunk count
 	python -m ballast.core.ingest
