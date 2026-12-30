@@ -218,6 +218,8 @@ def test_contributor_workflow_is_secretless_read_only_pull_request_ci() -> None:
     assert "permissions:" in text
     assert "contents: read" in text
     assert "persist-credentials: false" in text
+    assert "fetch-depth: 0" in text
+    assert "github.event.pull_request.head.sha" in text
     assert "secrets." not in text
     assert "secrets[" not in text
     assert "ANTHROPIC_API_KEY" not in text
@@ -233,6 +235,16 @@ def test_contributor_workflow_is_secretless_read_only_pull_request_ci() -> None:
     assert triggers["pull_request"]["branches"] == ["main"]
     assert triggers["pull_request"]["types"] == ["opened", "synchronize", "reopened"]
     assert data["permissions"] == {"contents": "read"}
+
+    steps = data["jobs"]["contributor-checks"]["steps"]
+    checkout = next(
+        step for step in steps if str(step.get("uses", "")).startswith("actions/checkout@")
+    )
+    assert checkout["with"] == {
+        "ref": "${{ github.event.pull_request.head.sha }}",
+        "persist-credentials": False,
+        "fetch-depth": 0,
+    }
 
 
 def test_contributor_documentation_and_make_target_are_consistent() -> None:
