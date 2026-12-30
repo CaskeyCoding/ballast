@@ -13,13 +13,14 @@ import json
 import uuid
 
 from ballast.core.config import ModelRegistry, Settings
-from ballast.core.cost import CostMeter
+from ballast.core.cost import BudgetExceeded, CostMeter
 from ballast.core.embed import get_embedder
 from ballast.core.ingest import CORPUS_DIR, build_index, chunk_corpus
-from ballast.core.llm import ClaudeClient, LLMClient
+from ballast.core.llm import ClaudeClient, LLMClient, LLMError
 from ballast.core.store import get_store
 from ballast.core.trace import MeteredClient, Trace
 from ballast.gateway.compose import HookContext, compose_post, compose_pre
+from ballast.gateway.fallback import INSUFFICIENT
 from ballast.gateway.gateway import Gateway
 from ballast.gateway.types import Answer
 from ballast.obs.store import save_trace
@@ -57,13 +58,19 @@ def build_gateway(
     )
 
 
-def run(question: str, *, show_trace: bool = False) -> None:
+def run(question: str, *, show_trace: bool = False) -> bool:
+    """Answer one question. Returns False when a model call failed, so there is no real answer."""
     trace = Trace(run_id=uuid.uuid4().hex[:8])
     gateway = build_gateway(trace)
 
     print(f"\nQ: {question}\n")
-    response = gateway.process(question)
-    save_trace(trace)
+    try:
+        response = gateway.process(question)
+    except (LLMError, BudgetExceeded) as exc:
+        print(f"No answer: a model call failed ({exc})")
+        return False
+    finally:
+        save_trace(trace)
 
     print("Guardrails:")
     for entry in response.audit:
@@ -71,7 +78,13 @@ def run(question: str, *, show_trace: bool = False) -> None:
         detail = f" ({entry.rule}: {entry.reason})" if entry.rule else ""
         print(f"  - [{entry.stage}] {entry.hook}: {flag}{detail}")
 
-    print("\nAnswer:\n" + response.answer.text)
+    # The pipeline answers a failed call with the same words as an honest "not enough information".
+    failures = [f"{d.outcome}: {d.reason}" for d in trace.decisions if d.kind == "node_error"]
+    failed = bool(failures) and response.answer.text == INSUFFICIENT
+    if failed:
+        print("\nNo answer: a model call failed (" + "; ".join(failures) + ")")
+    else:
+        print("\nAnswer:\n" + response.answer.text)
     if response.answer.citations:
         print("\nSources:")
         seen = set()
@@ -86,6 +99,7 @@ def run(question: str, *, show_trace: bool = False) -> None:
     )
     if show_trace:
         print("\nTrace:\n" + json.dumps(trace.to_dict(), indent=2))
+    return not failed
 
 
 def main() -> None:
@@ -93,7 +107,8 @@ def main() -> None:
     parser.add_argument("question", help="the question to ask")
     parser.add_argument("--show-trace", action="store_true", help="print the full run trace")
     args = parser.parse_args()
-    run(args.question, show_trace=args.show_trace)
+    if not run(args.question, show_trace=args.show_trace):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
