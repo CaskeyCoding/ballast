@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import sys
+from types import ModuleType
+
 import numpy as np
-import sys; import pytest
+import pytest
 
 from ballast.core.chunk import Chunk
 from ballast.core.embed import (
@@ -28,12 +31,38 @@ def test_embedder_satisfies_protocol_and_is_deterministic() -> None:
     assert abs(float(np.linalg.norm(v1)) - 1.0) < 1e-9  # L2 normalized
 
 
-def test_sentence_transformer_missing_dependency_message(monkeypatch): monkeypatch.setitem(sys.modules, 'sentence_transformers', None); exec("with pytest.raises(ImportError, match='sentence-transformers is required'):\n    SentenceTransformerEmbedder().embed('x')") def test_factory_selects_backend_by_name() -> None:
-    def test_factory_selects_backend_by_name() -> None: pass  # The ST branch must not load the model (no torch needed) just to be constructed.
+def test_factory_selects_backend_by_name() -> None:
+    # The ST branch must not load the model (no torch needed) just to be constructed.
     assert isinstance(get_embedder("hashing"), HashingEmbedder)
     assert isinstance(get_embedder("sentence-transformers"), SentenceTransformerEmbedder)
     with pytest.raises(ValueError, match="unknown embedder"):
         get_embedder("nope")
+
+
+def test_sentence_transformer_missing_dependency_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "sentence_transformers", None)  # makes the import fail
+    with pytest.raises(ImportError, match="sentence-transformers is required") as excinfo:
+        SentenceTransformerEmbedder().embed("x")
+    message = str(excinfo.value)
+    assert 'python -m pip install -e ".[embeddings]"' in message
+    assert "EMBEDDER=hashing" in message
+    assert isinstance(excinfo.value.__cause__, ModuleNotFoundError)
+
+
+def test_model_load_error_is_not_reported_as_missing_library(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    load_error = ImportError("a backend failed to import while loading the model")
+
+    def fail_to_load(model_name: str) -> None:
+        raise load_error
+
+    installed = ModuleType("sentence_transformers")
+    monkeypatch.setattr(installed, "SentenceTransformer", fail_to_load, raising=False)
+    monkeypatch.setitem(sys.modules, "sentence_transformers", installed)
+    with pytest.raises(ImportError) as excinfo:
+        SentenceTransformerEmbedder().embed("x")
+    assert excinfo.value is load_error
 
 
 def test_store_is_protocol_and_upsert_idempotent() -> None:

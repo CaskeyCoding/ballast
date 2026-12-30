@@ -158,8 +158,8 @@ support SLA is offered.
 
 ```bash
 # 1. install (editable, with dev tools), plus the default embedding model's library
-python -m pip install -e ".[dev]" sentence-transformers
-#    or skip that library and set EMBEDDER=hashing in .env (weaker retrieval, no download)
+python -m pip install -e ".[dev,embeddings]"
+#    or install ".[dev]" only and set EMBEDDER=hashing in .env (weaker retrieval, no download)
 
 # 2. provide a key: either AWS creds so Secrets Manager resolves ai-blog/anthropic-api-key,
 #    or set a local override

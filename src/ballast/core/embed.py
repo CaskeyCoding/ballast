@@ -71,10 +71,16 @@ class SentenceTransformerEmbedder:
     def _ensure_model(self) -> Any:
         if self._model is None:
             try:
-                from sentence_transformers import SentenceTransformer; self._model = SentenceTransformer(self.model_name)
-            
+                from sentence_transformers import SentenceTransformer
+            except ImportError as exc:
+                raise ImportError(
+                    "sentence-transformers is required for SentenceTransformerEmbedder; "
+                    "install it from the repository root with: "
+                    'python -m pip install -e ".[embeddings]" '
+                    "or set EMBEDDER=hashing to run without it"
+                ) from exc
 
-            except ImportError as exc: raise ImportError("sentence-transformers is required for SentenceTransformerEmbedder; install it with: pip install 'ballast[embeddings]'") from exc
+            self._model = SentenceTransformer(self.model_name)
         return self._model
 
     @property
