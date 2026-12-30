@@ -1,0 +1,183 @@
+diff --git a/CONTRIBUTING.md b/CONTRIBUTING.md
+index b773e09..ce3b578 100644
+--- a/CONTRIBUTING.md
++++ b/CONTRIBUTING.md
+@@ -50,11 +50,20 @@ A normal test run checks the lockfile without requiring your installed versions
+ To compare installed versions too, set `BALLAST_STRICT_LOCK=1` before running pytest.
+ `scripts/local_ci.py` enables this check for its pytest step.
+ 
+-Do not expect `python scripts/local_ci.py` to pass on your clone. Its leak scan needs a private
+-terms file, its eval gate expects a ledger entry from the maintainer's own history, and its strict
+-pytest step fails after a normal install because its package versions differ
+-from `requirements.lock`. The maintainer runs these checks separately and never runs outside code in a
+-folder that holds the private terms file.
++To run all the contributor checks with one command, use:
++
++```bash
++python scripts/local_ci.py --contributor
++```
++
++Contributor mode prints every check it relaxes or skips: the leak scan runs with
++`--builtin-only` (private `.leak_scan_terms` patterns skipped), pytest does not require
++`BALLAST_STRICT_LOCK=1`, and the eval gate is skipped because it needs the maintainer's
++evaluation history. It passes on a fresh clone without the private terms file. The default mode is
++still the maintainer's gate: its leak scan needs the private terms file, its eval gate expects a
++ledger entry from the maintainer's own history, and its strict pytest step fails after a normal
++install because package versions differ from `requirements.lock`. The maintainer never runs
++outside code in a folder that holds the private terms file.
+ 
+ ### Review and merge
+ 
+diff --git a/scripts/local_ci.py b/scripts/local_ci.py
+index fc2c35e..9040a58 100644
+--- a/scripts/local_ci.py
++++ b/scripts/local_ci.py
+@@ -5,6 +5,10 @@ This is the single source of truth for the merge gate. `make local-ci` calls it,
+ machines without `make` (this Windows box, for one) it runs directly:
+ 
+     python scripts/local_ci.py
++    python scripts/local_ci.py --contributor
++
++`--contributor` relaxes or skips the checks that need maintainer-only files and history so the
++gate can pass on a fresh clone. Each relaxed or skipped check is printed.
+ 
+ GitHub Actions is not used on this account; this script is the gate. The eval gate step also
+ fails when the newest eval/history.jsonl entry is stale relative to HEAD; refresh it with
+@@ -13,6 +17,7 @@ fails when the newest eval/history.jsonl entry is stale relative to HEAD; refres
+ 
+ from __future__ import annotations
+ 
++import argparse
+ import os
+ import subprocess
+ import sys
+@@ -33,12 +38,41 @@ STEPS: list[tuple[str, list[str]]] = [
+ ]
+ 
+ 
+-def main() -> int:
++def main(argv: list[str] | None = None) -> int:
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument(
++        "--contributor",
++        action="store_true",
++        help="relax or skip checks that need maintainer-only files and history",
++    )
++    args = parser.parse_args(argv)
+     failures: list[str] = []
+-    for label, argv in STEPS:
++    for label, base_argv in STEPS:
++        step_argv = list(base_argv)
++        env: dict[str, str] | None = None
++        if args.contributor:
++            if label == "leak scan":
++                step_argv.append("--builtin-only")
++                print(
++                    "contributor mode: relaxed leak scan to --builtin-only (private terms skipped)",
++                    flush=True,
++                )
++            elif label == "pytest":
++                env = {k: v for k, v in os.environ.items() if k != "BALLAST_STRICT_LOCK"}
++                print(
++                    "contributor mode: relaxed pytest (BALLAST_STRICT_LOCK disabled)",
++                    flush=True,
++                )
++            elif label == "eval gate":
++                print(
++                    "contributor mode: skipped eval gate (maintainer evaluation history required)",
++                    flush=True,
++                )
++                continue
+         print(f"\n=== {label} ===", flush=True)
+-        env = {**os.environ, "BALLAST_STRICT_LOCK": "1"} if label == "pytest" else None
+-        result = subprocess.run(argv, cwd=ROOT, env=env)
++        if label == "pytest" and env is None:
++            env = {**os.environ, "BALLAST_STRICT_LOCK": "1"}
++        result = subprocess.run(step_argv, cwd=ROOT, env=env)
+         if result.returncode != 0:
+             failures.append(label)
+     print()
+diff --git a/tests/test_local_ci.py b/tests/test_local_ci.py
+new file mode 100644
+index 0000000..facf2bb
+--- /dev/null
++++ b/tests/test_local_ci.py
+@@ -0,0 +1,78 @@
++"""Tests for the local CI gate, including contributor mode."""
++
++from __future__ import annotations
++
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++from scripts import local_ci
++
++
++def test_contributor_mode_relaxes_and_skips_maintainer_only_checks(
++    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
++) -> None:
++    calls: list[tuple[list[str], Path, dict[str, str] | None]] = []
++
++    def fake_run(
++        argv: list[str], *, cwd: Path, env: dict[str, str] | None = None
++    ) -> subprocess.CompletedProcess[str]:
++        calls.append((argv, cwd, env))
++        return subprocess.CompletedProcess(argv, 0)
++
++    monkeypatch.setattr(local_ci.subprocess, "run", fake_run)
++    assert local_ci.main(["--contributor"]) == 0
++
++    leak_calls = [argv for argv, _, _ in calls if "scripts/leak_scan.py" in argv]
++    assert leak_calls == [[sys.executable, "scripts/leak_scan.py", "--builtin-only"]]
++    assert not any("ballast.eval.gate" in argv for argv, _, _ in calls)
++    pytest_calls = [(argv, env) for argv, _, env in calls if "pytest" in argv]
++    assert len(pytest_calls) == 1
++    assert pytest_calls[0][1] is not None
++    assert "BALLAST_STRICT_LOCK" not in pytest_calls[0][1]
++
++    output = capsys.readouterr().out
++    assert "relaxed leak scan" in output
++    assert "relaxed pytest" in output
++    assert "skipped eval gate" in output
++    assert "local-ci PASSED" in output
++
++
++def test_default_mode_keeps_maintainer_gate(
++    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
++) -> None:
++    calls: list[tuple[list[str], Path, dict[str, str] | None]] = []
++
++    def fake_run(
++        argv: list[str], *, cwd: Path, env: dict[str, str] | None = None
++    ) -> subprocess.CompletedProcess[str]:
++        calls.append((argv, cwd, env))
++        return subprocess.CompletedProcess(argv, 0)
++
++    monkeypatch.setattr(local_ci.subprocess, "run", fake_run)
++    assert local_ci.main([]) == 0
++
++    leak_calls = [argv for argv, _, _ in calls if "scripts/leak_scan.py" in argv]
++    assert leak_calls == [[sys.executable, "scripts/leak_scan.py"]]
++    assert any("ballast.eval.gate" in argv for argv, _, _ in calls)
++    pytest_calls = [(argv, env) for argv, _, env in calls if "pytest" in argv]
++    assert pytest_calls[0][1] is not None
++    assert pytest_calls[0][1]["BALLAST_STRICT_LOCK"] == "1"
++
++    output = capsys.readouterr().out
++    assert "contributor mode" not in output
++    assert "local-ci PASSED" in output
++
++
++def test_contributor_mode_reports_failed_steps(
++    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
++) -> None:
++    def fake_run(
++        argv: list[str], *, cwd: Path, env: dict[str, str] | None = None
++    ) -> subprocess.CompletedProcess[str]:
++        return subprocess.CompletedProcess(argv, 1 if "pytest" in argv else 0)
++
++    monkeypatch.setattr(local_ci.subprocess, "run", fake_run)
++    assert local_ci.main(["--contributor"]) == 1
++    assert "local-ci FAILED: pytest" in capsys.readouterr().out
