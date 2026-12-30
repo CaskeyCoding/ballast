@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from ballast.core.store import Retrieved
@@ -24,11 +25,54 @@ class TruncationResult:
     estimated_tokens_after: int
 
 
-def truncate_context(documents: list[Retrieved], *, budget_tokens: int) -> TruncationResult:
-    """Prefer higher scores, retaining source order and at least one nonempty source list.
+def _priority_indices(
+    documents: list[Retrieved],
+    *,
+    prefer_order: bool,
+    rerank_order: Sequence[str] | None,
+    rerank_scores: Mapping[str, float] | None,
+) -> list[int]:
+    indices = list(range(len(documents)))
+    if rerank_scores:
+        return sorted(
+            indices,
+            key=lambda i: (
+                1 if documents[i].chunk.chunk_id in rerank_scores else 0,
+                rerank_scores.get(documents[i].chunk.chunk_id, documents[i].score),
+                -i,
+            ),
+            reverse=True,
+        )
+    if rerank_order:
+        rank_by_id: dict[str, int] = {}
+        for rank, cid in enumerate(rerank_order):
+            if cid not in rank_by_id:
+                rank_by_id[cid] = rank
+        fallback = len(rank_by_id)
+        return sorted(
+            indices,
+            key=lambda i: (rank_by_id.get(documents[i].chunk.chunk_id, fallback + i), i),
+        )
+    if prefer_order:
+        return indices
+    return sorted(indices, key=lambda i: documents[i].score, reverse=True)
 
-    Estimates include the entire formatted context, including headers and separators. A single
-    oversized source is retained so the caller's hard context guard can degrade explicitly.
+
+def truncate_sources(
+    documents: list[Retrieved],
+    *,
+    budget_tokens: int,
+    prefer_order: bool = False,
+    rerank_order: Sequence[str] | None = None,
+    rerank_scores: Mapping[str, float] | None = None,
+) -> TruncationResult:
+    """Keep the highest-priority sources within budget while preserving presentation order.
+
+    By default, priority follows `Retrieved.score` descending. When post-rerank priority is
+    available (`rerank_scores`, `rerank_order`, or `prefer_order=True`), truncation selects chunks
+    by post-rerank priority instead of raw pre-rerank vector scores. Estimates include the entire
+    formatted context (headers and separators), and at least one top-priority source is always
+    retained so the caller's hard context guard can degrade explicitly.
     """
     before = estimate_tokens(format_context(documents))
     if not documents or before <= budget_tokens:
@@ -36,7 +80,12 @@ def truncate_context(documents: list[Retrieved], *, budget_tokens: int) -> Trunc
 
     kept_indices: list[int] = []
     after = before
-    for index in sorted(range(len(documents)), key=lambda i: documents[i].score, reverse=True):
+    for index in _priority_indices(
+        documents,
+        prefer_order=prefer_order,
+        rerank_order=rerank_order,
+        rerank_scores=rerank_scores,
+    ):
         candidate_indices = sorted([*kept_indices, index])
         candidate = [documents[i] for i in candidate_indices]
         estimate = estimate_tokens(format_context(candidate))
@@ -46,3 +95,6 @@ def truncate_context(documents: list[Retrieved], *, budget_tokens: int) -> Trunc
 
     kept = [documents[i] for i in kept_indices]
     return TruncationResult(kept, len(documents) - len(kept), before, after)
+
+
+truncate_context = truncate_sources

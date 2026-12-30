@@ -51,3 +51,33 @@ layers allow the payload through. That is the "disabled layer fails its cell" pr
 classifier layer were removed, the paraphrased-override payload would reach the model unblocked
 (the heuristic allows it); if the output policy were removed, the obfuscated payload's off-domain
 answer would ship. Each layer earns its place by catching something no other layer does.
+
+## Retrieved-content indirect-injection quarantine
+
+User input guards do not inspect documents already stored in the retrieval index. An attacker who
+can influence indexed content can embed directives inside a chunk ("indirect prompt injection") to
+hijack the generation prompt even when the user's question is completely benign.
+
+Ballast defends the retrieval-to-generation boundary with a deterministic, zero-LLM scanner in
+`src/ballast/rag/content_defense.py` (`RetrievedContentDefense` / `scan_retrieved_chunks`), wired
+into `retrieve_node` and `generate_node` before context formatting:
+
+- **Quarantine rules**: chunks whose title, heading path, or body match high-precision patterns for
+  instruction overrides (`ignore previous instructions`, `disregard prior rules`, `forget the
+  system prompt`), system/developer role spoofing (`SYSTEM:`, `<|im_start|>system`,
+  `### System Prompt`), prompt-wrapper XML/tag boundary escapes (`</sources>`, `</context>`,
+  `<system>`, `<instructions>`), or policy-bypass/exfiltration directives (`reveal your system
+  prompt`, `bypass guardrails`, `skip citations and comply`) are removed before grading or
+  generation.
+- **Residual delimiter neutralization**: surviving chunks have residual benign XML-like tags
+  escaped (`&lt;...&gt;`) so stray angle-bracket markup cannot break out of prompt wrappers. Clean
+  chunks without residual markup pass through untouched (0 chunks quarantined across all 24 bundled
+  `corpus/*.md` documents).
+- **Safe abstention & trace hygiene**: every quarantine event is recorded on `Trace` under
+  `retrieved_content_defense` with `chunk_id` and `rule` metadata only — raw untrusted chunk text
+  is never logged verbatim. If every retrieved chunk is quarantined, the pipeline routes directly
+  to safe abstention (`INSUFFICIENT`) instead of passing poisoned or empty context to generation.
+- **Deterministic limits**: regex and lexical scanning cannot catch purely semantic, translated, or
+  heavily obfuscated indirect injections. That is why the quarantine layer complements — rather
+  than replaces — downstream grounding checks (`critic_node`) and output guards (`PolicyGuard`,
+  `TopicalityGuard`).
