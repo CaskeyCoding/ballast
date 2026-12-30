@@ -24,7 +24,11 @@ def test_env_override_wins_without_calling_secrets_manager() -> None:
 
 
 def test_resolves_from_secrets_manager_when_no_override() -> None:
-    settings = Settings(_env_file=None, anthropic_api_key=None)  # type: ignore[call-arg]
+    settings = Settings(
+        _env_file=None,
+        anthropic_api_key=None,
+        anthropic_secret_id="ai-blog/anthropic-api-key",
+    )  # type: ignore[call-arg]
     captured: dict[str, str | None] = {}
 
     def _fetch(secret_id: str, region: str | None) -> str:
@@ -36,7 +40,11 @@ def test_resolves_from_secrets_manager_when_no_override() -> None:
 
 
 def test_secrets_failure_raises_actionable_error() -> None:
-    settings = Settings(_env_file=None, anthropic_api_key=None)  # type: ignore[call-arg]
+    settings = Settings(
+        _env_file=None,
+        anthropic_api_key=None,
+        anthropic_secret_id="ai-blog/anthropic-api-key",
+    )  # type: ignore[call-arg]
 
     def _boom(_id: str, _region: str | None) -> str:
         raise RuntimeError("no aws creds")

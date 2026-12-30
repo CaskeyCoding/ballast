@@ -23,13 +23,15 @@ from ballast.core.llm import (
     ContextOverflow,
     LLMClient,
     LLMError,
+    LLMIncomplete,
+    LLMRefusal,
     LLMResponse,
     Message,
     StreamingClient,
     partial_of,
 )
 from ballast.core.redact import redact
-from ballast.core.tokens import estimate_prompt_tokens
+from ballast.core.tokens import estimate_prompt_tokens, message_text
 
 CONTEXT_GUARD_FRACTION = 0.9
 
@@ -44,6 +46,12 @@ class LLMCall:
     partial: bool = False  # the stream was closed or failed early, so tokens may be estimated
     cached_input_tokens: int = 0
     cache_write_tokens: int = 0
+    cache_creation_input_tokens: int = 0
+    cache_read_input_tokens: int = 0
+    cached: bool = False  # served from local runtime cache ($0.00 marginal spend)
+
+
+CallRecord = LLMCall
 
 
 @dataclass
@@ -91,7 +99,13 @@ class Trace:
 
     @property
     def total_tokens(self) -> int:
-        return sum(c.input_tokens + c.output_tokens for c in self.calls)
+        return sum(
+            c.input_tokens
+            + c.cache_creation_input_tokens
+            + c.cache_read_input_tokens
+            + c.output_tokens
+            for c in self.calls
+        )
 
     def to_dict(self) -> dict[str, Any]:
         # Redact free-text fields so PII/secrets never land in a serialized trace (SEC-5).
@@ -223,22 +237,31 @@ class MeteredClient:
                         inner.throw(exc)
                     raise
         except BaseException as exc:
-            prompt = (system or "") + "".join(m.get("content", "") for m in messages)
-            self._record_partial(
-                partial_of(exc), model, prompt, received, latency_s=self._clock() - start
-            )
+            latency = self._clock() - start
+            if isinstance(exc, LLMRefusal | LLMIncomplete):
+                unusable = partial_of(exc)
+                if unusable is not None:
+                    self._record(unusable, latency)
+                    raise
+            prompt = (system or "") + "".join(message_text(m) for m in messages)
+            self._record_partial(partial_of(exc), model, prompt, received, latency_s=latency)
             raise
         self._record(resp, self._clock() - start)
         return resp
 
     def _record(self, resp: LLMResponse, latency_s: float) -> None:
-        cost = self._meter.add(
-            resp.model,
-            resp.input_tokens,
-            resp.output_tokens,
-            cached_input_tokens=resp.cached_input_tokens,
-            cache_write_tokens=resp.cache_write_tokens,
-        )
+        if resp.cached:
+            cost = 0.0
+        else:
+            cost = self._meter.add(
+                resp.model,
+                resp.input_tokens,
+                resp.output_tokens,
+                cached_input_tokens=resp.cached_input_tokens,
+                cache_write_tokens=resp.cache_write_tokens,
+                cache_creation_input_tokens=resp.cache_creation_input_tokens,
+                cache_read_input_tokens=resp.cache_read_input_tokens,
+            )
         self._trace.record_call(
             LLMCall(
                 model=resp.model,
@@ -248,6 +271,9 @@ class MeteredClient:
                 latency_s=latency_s,
                 cached_input_tokens=resp.cached_input_tokens,
                 cache_write_tokens=resp.cache_write_tokens,
+                cache_creation_input_tokens=resp.cache_creation_input_tokens,
+                cache_read_input_tokens=resp.cache_read_input_tokens,
+                cached=resp.cached,
             )
         )
 
@@ -263,14 +289,43 @@ class MeteredClient:
         if partial is None and not received:
             return  # nothing came back, so there is no usage to record (the same as `complete`)
         output_tokens = _estimate_tokens("".join(received))
+        cached_input = 0
+        cache_write = 0
+        cache_creation = 0
+        cache_read = 0
         if partial is None:
             input_tokens = _estimate_tokens(prompt)
         else:
-            model, input_tokens = partial.model, partial.input_tokens
+            model = partial.model
+            input_tokens = partial.input_tokens
             output_tokens = max(partial.output_tokens, output_tokens)
-        cost = self._meter.add(model, input_tokens, output_tokens)
+            cached_input = partial.cached_input_tokens
+            cache_write = partial.cache_write_tokens
+            cache_creation = partial.cache_creation_input_tokens
+            cache_read = partial.cache_read_input_tokens
+        cost = self._meter.add(
+            model,
+            input_tokens,
+            output_tokens,
+            cached_input_tokens=cached_input,
+            cache_write_tokens=cache_write,
+            cache_creation_input_tokens=cache_creation,
+            cache_read_input_tokens=cache_read,
+        )
         self._trace.record_call(
-            LLMCall(model, input_tokens, output_tokens, cost, latency_s, partial=True)
+            LLMCall(
+                model=model,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cost_usd=cost,
+                latency_s=latency_s,
+                partial=True,
+                cached_input_tokens=cached_input,
+                cache_write_tokens=cache_write,
+                cache_creation_input_tokens=cache_creation,
+                cache_read_input_tokens=cache_read,
+                cached=False,
+            )
         )
 
 

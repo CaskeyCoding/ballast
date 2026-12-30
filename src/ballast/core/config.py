@@ -1,34 +1,62 @@
 """Single-sourced configuration: settings, the model registry, and tuned thresholds.
 
 Model ids, paths, and gate thresholds live here so nothing downstream hardcodes a literal.
-The Anthropic key is read from AWS Secrets Manager at runtime via `Settings.resolve_api_key()`
-(env var is a dev-only override), so no secret sits on disk and the whole platform can still be
-built and unit-tested against the FakeLLMClient with no key at all.
+Credential resolution is env-first by default (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+`GEMINI_API_KEY`). AWS Secrets Manager is probed only when explicitly opted in via a
+provider-specific `*_secret_id` (or `credential_source="aws_only"` for isolated paid runners).
+Keyless offline operation is available via `Settings.offline()` or `OFFLINE=true`.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+import os
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from ballast.core.redact import redact
 
 # (secret_id, region) -> secret value. Injectable so tests need no boto3 or network.
 SecretFetcher = Callable[[str, str | None], str]
+
+ProviderName = Literal["anthropic", "openai", "gemini"]
+CredentialSource = Literal["env_first", "env_only", "aws_only"]
+
+PROVIDER_ENV_VARS: dict[str, str] = {
+    "anthropic": "ANTHROPIC_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "gemini": "GEMINI_API_KEY",
+}
+
+PROVIDER_SECRET_ID_ENV_VARS: dict[str, str] = {
+    "anthropic": "ANTHROPIC_SECRET_ID",
+    "openai": "OPENAI_SECRET_ID",
+    "gemini": "GEMINI_SECRET_ID",
+}
+
+ALL_PROVIDER_KEY_ENV_VARS: tuple[str, ...] = (
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+)
+
+OFFLINE_PRE_HOOKS: tuple[str, ...] = ("size", "pii", "secrets", "injection")
 
 _secret_cache: dict[tuple[str, str | None], str] = {}
 
 
 def fetch_raw_secret(secret_id: str, region: str | None = None) -> str:
-    """Read the unmodified SecretString, cached per secret ID and region."""
+    """Read a raw secret string from AWS Secrets Manager, cached per process. boto3 is lazy."""
     cache_key = (secret_id, region)
     if cache_key in _secret_cache:
         return _secret_cache[cache_key]
-    import boto3  # type: ignore[import-untyped]  # lazy: only needed without an env override
+    import boto3  # type: ignore[import-untyped]  # lazy: only needed on explicit AWS opt-in
 
     client = (
         boto3.client("secretsmanager", region_name=region)
@@ -40,17 +68,79 @@ def fetch_raw_secret(secret_id: str, region: str | None = None) -> str:
     return raw
 
 
-def fetch_secret(secret_id: str, region: str | None = None) -> str:
-    """Read the Anthropic key from a raw string or a supported JSON secret."""
+def fetch_secret(
+    secret_id: str,
+    region: str | None = None,
+    *,
+    json_keys: Sequence[str] = ("ANTHROPIC_API_KEY", "api_key"),
+) -> str:
+    """Read a secret from AWS Secrets Manager, accepting a raw string or JSON payload."""
     raw = fetch_raw_secret(secret_id, region)
-    value = raw
     stripped = raw.strip()
     if stripped.startswith("{"):
         data = json.loads(stripped)
-        value = str(
-            data.get("ANTHROPIC_API_KEY") or data.get("api_key") or next(iter(data.values()))
-        )
-    return value
+        for name in json_keys:
+            if data.get(name):
+                return str(data[name])
+        return str(next(iter(data.values())))
+    return raw
+
+
+def _extract_secret_value(raw: str, json_keys: Sequence[str]) -> str:
+    stripped = raw.strip()
+    if stripped.startswith("{"):
+        try:
+            data = json.loads(stripped)
+        except json.JSONDecodeError:
+            return stripped
+        if isinstance(data, dict) and data:
+            for name in json_keys:
+                if data.get(name):
+                    return str(data[name]).strip()
+            return str(next(iter(data.values()))).strip()
+    return stripped
+
+
+def _scrub_secrets(text: str, secrets: Sequence[str | None]) -> str:
+    cleaned = redact(text)
+    for secret in secrets:
+        if secret and secret in cleaned:
+            cleaned = cleaned.replace(secret, "[REDACTED_SECRET]")
+    return cleaned
+
+
+def isolated_runner_env(
+    env: Mapping[str, str] | None = None,
+    *,
+    provider: ProviderName,
+    secret_id: str,
+    aws_region: str | None = None,
+) -> dict[str, str]:
+    """Return a sanitized environment for an isolated paid runner.
+
+    Clears all ambient local provider keys and unrelated provider secret IDs so the subprocess
+    resolves strictly the intended provider-specific AWS secret.
+    """
+    if provider not in PROVIDER_ENV_VARS:
+        known = ", ".join(sorted(PROVIDER_ENV_VARS))
+        raise ValueError(f"unknown provider {provider!r}; expected one of: {known}")
+    if not secret_id.strip():
+        raise ValueError("isolated_runner_env requires a non-empty provider-specific secret_id")
+
+    sanitized = dict(os.environ if env is None else env)
+    for var in (
+        *ALL_PROVIDER_KEY_ENV_VARS,
+        *PROVIDER_SECRET_ID_ENV_VARS.values(),
+        "OFFLINE",
+        "OFFLINE_MODE",
+    ):
+        sanitized.pop(var, None)
+    sanitized["LLM_PROVIDER"] = provider
+    sanitized["CREDENTIAL_SOURCE"] = "aws_only"
+    sanitized[PROVIDER_SECRET_ID_ENV_VARS[provider]] = secret_id.strip()
+    if aws_region is not None:
+        sanitized["AWS_REGION"] = aws_region
+    return sanitized
 
 
 # Logical role -> concrete Claude model id. Downstream code asks for a role ("critic"),
@@ -108,16 +198,34 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
-    # Primary source for the key is AWS Secrets Manager (matches the fleet; no plaintext on disk).
-    # anthropic_api_key is a dev-only override for machines with no AWS access.
-    anthropic_api_key: str | None = None
-    anthropic_secret_id: str = "ai-blog/anthropic-api-key"
-    aws_region: str | None = None
-    llm_provider: Literal["anthropic", "openai"] = "anthropic"
+    # Provider selection and credential resolution. Standard env vars are checked first; AWS
+    # Secrets Manager is probed only when a provider-specific *_secret_id is explicitly set.
+    llm_provider: ProviderName = "anthropic"
+    credential_source: CredentialSource = "env_first"
+    anthropic_api_key: str | None = Field(default=None, repr=False, exclude=True)
     openai_api_key: str | None = Field(default=None, repr=False, exclude=True)
-    openai_secret_id: str = "ai-blog/openai-api-key"
+    gemini_api_key: str | None = Field(default=None, repr=False, exclude=True)
+    anthropic_secret_id: str | None = None
+    openai_secret_id: str | None = None
+    gemini_secret_id: str | None = None
+    aws_region: str | None = None
     openai_region: str = "us-east-1"
     openai_model: str | None = None  # one model for every role, instead of the defaults
+
+    # Opt-in keyless offline mode (also activated by OFFLINE=true or Settings.offline()).
+    offline_mode: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("offline_mode", "offline"),
+    )
+
+    # Opt-in Anthropic provider-side prompt caching (default off because writes cost 1.25x).
+    prompt_caching: bool = False
+
+    # Opt-in local runtime response and embedding caches (strictly separate from prompt caching).
+    cache_enabled: bool = False
+    cache_dir: Path = Path(".ballast_cache")
+    cache_ttl_seconds: float | None = None
+    cache_max_entries: int = 1024
     chroma_dir: Path = Path(".chroma")
     run_budget_usd: float = 1.0  # per-run hard cost cap (CORE-6 enforces it)
     embedder: str = "sentence-transformers"  # or "hashing" (no torch); CLI default is semantic
@@ -143,47 +251,170 @@ class Settings(BaseSettings):
     pre_hooks: list[str] = ["size", "pii", "secrets", "injection", "advice", "injection-llm"]
     post_hooks: list[str] = ["schema", "policy"]
 
-    def resolve_api_key(self, *, fetch: SecretFetcher | None = None) -> str:
-        """Return the key: env override first, else AWS Secrets Manager. Clear error if neither.
+    def model_post_init(self, __context: Any) -> None:
+        if self.offline_mode:
+            if "embedder" not in self.model_fields_set:
+                self.embedder = "hashing"
+            if "pre_hooks" not in self.model_fields_set:
+                self.pre_hooks = list(OFFLINE_PRE_HOOKS)
+            if "credential_source" not in self.model_fields_set:
+                self.credential_source = "env_only"
 
-        `fetch` is injectable so tests exercise the resolution without boto3 or a network.
-        """
-        if self.anthropic_api_key:
-            return self.anthropic_api_key
-        fetch = fetch or fetch_secret
-        try:
-            key = fetch(self.anthropic_secret_id, self.aws_region)
-        except Exception as exc:  # noqa: BLE001 - re-raised as an actionable message
-            raise RuntimeError(
-                f"could not read the Anthropic key from Secrets Manager "
-                f"(id {self.anthropic_secret_id!r}): {exc}. Set ANTHROPIC_API_KEY in .env to "
-                "override locally, or check AWS credentials. Unit tests use FakeLLMClient and "
-                "need no key."
-            ) from exc
-        if not key:
-            raise RuntimeError(
-                f"Secrets Manager secret {self.anthropic_secret_id!r} resolved to an empty value."
+    def _secret_values(self) -> tuple[str | None, ...]:
+        return (self.anthropic_api_key, self.openai_api_key, self.gemini_api_key)
+
+    def __repr__(self) -> str:
+        return _scrub_secrets(super().__repr__(), self._secret_values())
+
+    def __str__(self) -> str:
+        return _scrub_secrets(super().__str__(), self._secret_values())
+
+    @classmethod
+    def offline(cls, **overrides: Any) -> Settings:
+        """Return a keyless offline preset using hashing embeddings and pattern-only pre-hooks."""
+        params: dict[str, Any] = {
+            "_env_file": None,
+            "offline_mode": True,
+            "embedder": "hashing",
+            "pre_hooks": list(OFFLINE_PRE_HOOKS),
+            "credential_source": "env_only",
+            "anthropic_api_key": None,
+            "openai_api_key": None,
+            "gemini_api_key": None,
+            "anthropic_secret_id": None,
+            "openai_secret_id": None,
+            "gemini_secret_id": None,
+        }
+        params.update(overrides)
+        return cls(**params)
+
+    @classmethod
+    def for_isolated_paid_runner(
+        cls,
+        *,
+        provider: ProviderName,
+        secret_id: str,
+        aws_region: str | None = None,
+        **overrides: Any,
+    ) -> Settings:
+        """Build settings for an isolated paid runner: ignores ambient env keys, uses AWS only."""
+        if provider not in PROVIDER_ENV_VARS:
+            known = ", ".join(sorted(PROVIDER_ENV_VARS))
+            raise ValueError(f"unknown provider {provider!r}; expected one of: {known}")
+        if not secret_id.strip():
+            raise ValueError("for_isolated_paid_runner requires a non-empty secret_id")
+        params: dict[str, Any] = {
+            "_env_file": None,
+            "llm_provider": provider,
+            "credential_source": "aws_only",
+            "anthropic_api_key": None,
+            "openai_api_key": None,
+            "gemini_api_key": None,
+            "anthropic_secret_id": None,
+            "openai_secret_id": None,
+            "gemini_secret_id": None,
+            f"{provider}_secret_id": secret_id.strip(),
+            "aws_region": aws_region,
+        }
+        params.update(overrides)
+        return cls(**params)
+
+    def _provider_fields(
+        self, provider: str
+    ) -> tuple[str | None, str | None, str | None, str, str]:
+        if provider == "anthropic":
+            return (
+                self.anthropic_api_key,
+                self.anthropic_secret_id,
+                self.aws_region,
+                PROVIDER_ENV_VARS["anthropic"],
+                PROVIDER_SECRET_ID_ENV_VARS["anthropic"],
             )
-        return key
+        if provider == "openai":
+            region = (
+                self.openai_region
+                if ("openai_region" in self.model_fields_set or self.aws_region is None)
+                else self.aws_region
+            )
+            return (
+                self.openai_api_key,
+                self.openai_secret_id,
+                region,
+                PROVIDER_ENV_VARS["openai"],
+                PROVIDER_SECRET_ID_ENV_VARS["openai"],
+            )
+        if provider == "gemini":
+            return (
+                self.gemini_api_key,
+                self.gemini_secret_id,
+                self.aws_region,
+                PROVIDER_ENV_VARS["gemini"],
+                PROVIDER_SECRET_ID_ENV_VARS["gemini"],
+            )
+        known = ", ".join(sorted(PROVIDER_ENV_VARS))
+        raise ValueError(f"unknown provider {provider!r}; expected one of: {known}")
+
+    def resolve_api_key(
+        self,
+        provider: ProviderName | None = None,
+        *,
+        fetch: SecretFetcher | None = None,
+    ) -> str:
+        """Resolve API key for `provider` (default `self.llm_provider`), no cross-fallback.
+
+        - `env_first` (default): checks the provider's env var first; probes AWS Secrets Manager
+          only when that provider's `*_secret_id` is explicitly configured.
+        - `env_only`: checks only the provider's env var; never probes AWS Secrets Manager.
+        - `aws_only`: ignores ambient env keys and requires an explicit provider `*_secret_id`.
+        """
+        target = provider or self.llm_provider
+        env_key, secret_id, region, env_var, secret_env_var = self._provider_fields(target)
+        secret_id_clean = secret_id.strip() if secret_id else None
+
+        if self.credential_source in ("env_first", "env_only"):
+            if env_key is not None and env_key.strip():
+                return env_key.strip()
+            if self.credential_source == "env_only" or not secret_id_clean:
+                raise RuntimeError(
+                    f"no API key configured for provider {target!r}: set {env_var} "
+                    f"(or opt into AWS Secrets Manager with {secret_env_var}), "
+                    "or run offline without keys via Settings.offline()."
+                )
+
+        if self.credential_source == "aws_only" and not secret_id_clean:
+            raise RuntimeError(
+                f"credential_source='aws_only' for provider {target!r} requires an explicit "
+                f"{secret_env_var}; set {secret_env_var} or use Settings.offline() for keyless "
+                "offline execution."
+            )
+
+        assert secret_id_clean is not None
+        fetcher = fetch or fetch_raw_secret
+        try:
+            raw = fetcher(secret_id_clean, region)
+        except Exception as exc:  # noqa: BLE001 - discard potentially sensitive exception details
+            raise RuntimeError(
+                f"could not read the {target} key from AWS Secrets Manager "
+                f"(secret {secret_id_clean!r}): {type(exc).__name__}. Set {env_var} for local "
+                "env-first execution, check AWS credentials, or use Settings.offline() "
+                "without keys."
+            ) from None
+
+        resolved = _extract_secret_value(raw, (env_var, "api_key"))
+        if not resolved:
+            raise RuntimeError(
+                f"AWS Secrets Manager secret {secret_id_clean!r} for provider {target!r} "
+                f"resolved to an empty value. Set {env_var} or use Settings.offline()."
+            )
+        return resolved
 
     def resolve_openai_api_key(self, *, fetch: SecretFetcher | None = None) -> str:
-        """Resolve the OpenAI override or its raw Secrets Manager value."""
-        key = self.openai_api_key
-        if key is None:
-            fetch = fetch or fetch_raw_secret
-            try:
-                key = fetch(self.openai_secret_id, self.openai_region)
-            except Exception:  # noqa: BLE001 - discard potentially sensitive exception details
-                pass
-            if key is None:
-                raise RuntimeError(
-                    "could not read the OpenAI key from Secrets Manager. "
-                    "Check AWS credentials or set OPENAI_API_KEY for local development."
-                )
-        key = key.strip()
-        if not key:
-            raise RuntimeError("OpenAI API key resolved to an empty value.")
-        return key
+        """Resolve the OpenAI API key without falling back to any other provider."""
+        return self.resolve_api_key("openai", fetch=fetch)
+
+    def resolve_gemini_api_key(self, *, fetch: SecretFetcher | None = None) -> str:
+        """Resolve the Gemini API key without falling back to any other provider."""
+        return self.resolve_api_key("gemini", fetch=fetch)
 
 
 def load_thresholds(path: Path | None = None) -> dict[str, float]:
