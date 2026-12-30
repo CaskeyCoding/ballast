@@ -30,7 +30,7 @@ def test_claude_list_prices() -> None:
 
 
 def test_cost_math_claude_5_5() -> None:
-    assert cost_usd("claude-haiku-5-5", 1_000_000, 1_000_000) == pytest.approx(0.60)
+    assert cost_usd("claude-haiku-5-5", 100_000, 1_000_000) == pytest.approx(0.51)
     assert cost_usd("claude-sonnet-5-5", 1_000_000, 0) == pytest.approx(2.0)
 
 
@@ -71,3 +71,12 @@ def test_metered_client_enforces_budget() -> None:
     metered = MeteredClient(base, CostMeter(cap_usd=0.0), trace)
     with pytest.raises(BudgetExceeded):
         metered.complete([{"role": "user", "content": "hi"}], model="claude-sonnet-4-6")
+
+
+def test_haiku_5_5_long_prompt_costs_more_for_the_whole_request() -> None:
+    assert cost_usd("claude-haiku-5-5", 100_000, 1_000) == pytest.approx(0.0105)
+    assert cost_usd("claude-haiku-5-5", 100_001, 1_000) == pytest.approx(0.0525, abs=1e-6)
+    assert cost_usd("claude-sonnet-5-5", 200_000, 1_000) == pytest.approx(0.41)
+    meter = CostMeter(cap_usd=1.0)
+    meter.add("claude-haiku-5-5", 200_000, 0)
+    assert meter.spent_usd == pytest.approx(0.10)

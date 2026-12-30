@@ -103,6 +103,7 @@ def test_non_transient_error_is_not_retried() -> None:
         ("claude-haiku-5-5", False),
         ("claude-fable-5-5", False),
         ("claude-mythos-5-5", False),
+        ("claude-mythos-preview", False),
         ("claude-sonnet-5", False),
         ("claude-opus-4-8", False),
         ("claude-opus-4-7", False),
@@ -125,7 +126,7 @@ def test_temperature_sent_only_for_supported_models(
 
     expected_request: dict[str, Any] = {
         "model": model,
-        "max_tokens": 1024,
+        "max_tokens": 4096,
         "messages": messages,
     }
     if accepts_temperature:

@@ -21,6 +21,12 @@ PRICE_TABLE: dict[str, tuple[float, float]] = {
     "fake-model": (0.0, 0.0),
 }
 
+# Models that charge more for a long prompt: (prompt tokens above which it applies, prices). The
+# higher prices cover the whole request, input and output.
+_LONG_PROMPT_PRICE: dict[str, tuple[int, tuple[float, float]]] = {
+    "claude-haiku-5-5": (100_000, (0.50, 2.50)),
+}
+
 # Unknown models fall back to Sonnet-class pricing rather than 0, so an unpriced model never
 # silently looks free (Operational Lesson 1: never collapse a missing value to zero).
 _FALLBACK_PRICE = (3.0, 15.0)
@@ -41,12 +47,16 @@ def context_limit_for(model: str) -> int:
     return CONTEXT_LIMITS.get(model, 200_000)
 
 
-def price_for(model: str) -> tuple[float, float]:
+def price_for(model: str, input_tokens: int = 0) -> tuple[float, float]:
+    if model in _LONG_PROMPT_PRICE:
+        threshold, prices = _LONG_PROMPT_PRICE[model]
+        if input_tokens > threshold:
+            return prices
     return PRICE_TABLE.get(model, _FALLBACK_PRICE)
 
 
 def cost_usd(model: str, input_tokens: int, output_tokens: int) -> float:
-    pin, pout = price_for(model)
+    pin, pout = price_for(model, input_tokens)
     return (input_tokens * pin + output_tokens * pout) / 1_000_000
 
 
