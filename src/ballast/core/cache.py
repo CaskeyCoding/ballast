@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from ballast.core.config import Settings
     from ballast.core.trace import Trace
 
-_FINISHED_STOP_REASONS = frozenset({None, "end_turn", "stop_sequence"})
+_FINISHED_STOP_REASONS = frozenset({None, "end_turn", "stop_sequence", "STOP", "completed"})
 
 
 def is_cacheable_response(resp: LLMResponse) -> bool:

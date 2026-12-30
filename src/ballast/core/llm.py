@@ -248,6 +248,8 @@ def _format_cached_request(
         formatted_messages.append(cleaned)
 
     return formatted_system, formatted_messages
+
+
 class ClaudeClient:
     """`LLMClient` backed by the Anthropic Messages API.
 

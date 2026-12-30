@@ -496,3 +496,271 @@ def test_get_embedder_wraps_when_cache_enabled_and_stays_raw_when_disabled(
     assert mat.shape == (3, 4096)
     assert np.allclose(mat[0], mat[2])
     assert wrapped.misses == 2 and wrapped.hits == 1
+
+
+# --- 6. Multi-provider stop-reason caching, provider separation, and exclusions -----------------
+
+
+class _StopReasonClient:
+    """Minimal LLMClient + StreamingClient stub returning a fixed stop_reason and counting calls."""
+
+    def __init__(
+        self,
+        *,
+        provider: str,
+        stop_reason: str | None,
+        text: str = "verified answer",
+        exc: BaseException | None = None,
+        interrupt_stream: bool = False,
+    ) -> None:
+        self.provider = provider
+        self._stop_reason = stop_reason
+        self._text = text
+        self._exc = exc
+        self._interrupt_stream = interrupt_stream
+        self.calls = 0
+
+    def complete(
+        self,
+        messages: Any,
+        *,
+        model: str,
+        system: str | None = None,
+        max_tokens: int = 4096,
+        temperature: float = 0.0,
+    ) -> LLMResponse:
+        self.calls += 1
+        if self._exc is not None:
+            raise self._exc
+        return LLMResponse(
+            text=f"{self._text}-{self.calls}",
+            model=model,
+            input_tokens=120,
+            output_tokens=40,
+            stop_reason=self._stop_reason,
+        )
+
+    def stream(
+        self,
+        messages: Any,
+        *,
+        model: str,
+        system: str | None = None,
+        max_tokens: int = 4096,
+        temperature: float = 0.0,
+    ) -> Any:
+        self.calls += 1
+        if self._exc is not None:
+            raise self._exc
+        resp = LLMResponse(
+            text=f"{self._text}-{self.calls}",
+            model=model,
+            input_tokens=120,
+            output_tokens=40,
+            stop_reason=self._stop_reason,
+        )
+        yield resp.text[:4]
+        if self._interrupt_stream:
+            raise LLMError("stream interrupted")
+        yield resp.text[4:]
+        return resp
+
+
+def _drain_stream(gen: Any) -> tuple[str, LLMResponse]:
+    chunks: list[str] = []
+    while True:
+        try:
+            chunks.append(next(gen))
+        except StopIteration as done:
+            return "".join(chunks), done.value
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "stop_reason"),
+    [
+        ("gemini", "gemini-2.5-flash", "STOP"),
+        ("openai", "gpt-5.4-mini", "completed"),
+        ("anthropic", "claude-sonnet-5-5", None),
+        ("anthropic", "claude-sonnet-5-5", "end_turn"),
+        ("anthropic", "claude-sonnet-5-5", "stop_sequence"),
+    ],
+)
+def test_finished_stop_reasons_cached_with_zero_marginal_cost(
+    provider: str, model: str, stop_reason: str | None
+) -> None:
+    base = _StopReasonClient(provider=provider, stop_reason=stop_reason)
+    cache = ResponseCache()
+    caching = CachingClient(base, cache, provider=provider)
+    meter, trace = CostMeter(cap_usd=1.0), Trace(f"cache-{provider}")
+    client = MeteredClient(caching, meter, trace)
+    msgs = [{"role": "user", "content": "Explain rebalancing"}]
+
+    resp1 = client.complete(msgs, model=model, system="be concise")
+    spent_after_first = meter.spent_usd
+    assert spent_after_first > 0.0
+    assert resp1.cached is False
+    assert base.calls == 1
+
+    resp2 = client.complete(msgs, model=model, system="be concise")
+    assert resp2 == resp1
+    assert resp2.cached is True
+    assert caching.hits == 1
+    assert caching.misses == 1
+    assert base.calls == 1
+    assert meter.spent_usd == pytest.approx(spent_after_first)
+    assert trace.calls[1].cached is True
+    assert trace.calls[1].cost_usd == 0.0
+
+
+def test_gemini_stop_stream_cached_with_zero_second_provider_call() -> None:
+    base = _StopReasonClient(provider="gemini", stop_reason="STOP", text="streamed gemini")
+    cache = ResponseCache()
+    caching = CachingClient(base, cache, provider="gemini")
+    meter, trace = CostMeter(cap_usd=1.0), Trace("gemini-stream-cache")
+    client = MeteredClient(caching, meter, trace)
+    msgs = [{"role": "user", "content": "Explain indexing"}]
+
+    text1, resp1 = _drain_stream(client.stream(msgs, model="gemini-2.5-flash"))
+    spent_after_first = meter.spent_usd
+    assert text1 == "streamed gemini-1"
+    assert resp1.cached is False
+    assert base.calls == 1
+
+    text2, resp2 = _drain_stream(client.stream(msgs, model="gemini-2.5-flash"))
+    assert text2 == text1
+    assert resp2 == resp1
+    assert resp2.cached is True
+    assert caching.hits == 1
+    assert caching.misses == 1
+    assert base.calls == 1
+    assert meter.spent_usd == pytest.approx(spent_after_first)
+    assert trace.calls[1].cached is True
+    assert trace.calls[1].cost_usd == 0.0
+
+
+def test_provider_separation_creates_distinct_entries_with_zero_cross_hits() -> None:
+    cache = ResponseCache()
+    msgs = [{"role": "user", "content": "Same prompt across providers"}]
+    clients = {
+        "anthropic": (
+            _StopReasonClient(provider="anthropic", stop_reason="end_turn", text="anth"),
+            "end_turn",
+        ),
+        "gemini": (
+            _StopReasonClient(provider="gemini", stop_reason="STOP", text="gem"),
+            "STOP",
+        ),
+        "openai": (
+            _StopReasonClient(provider="openai", stop_reason="completed", text="oai"),
+            "completed",
+        ),
+    }
+    wrapped = {
+        name: CachingClient(base, cache, provider=name) for name, (base, _sr) in clients.items()
+    }
+
+    first_replies = {
+        name: w.complete(msgs, model="shared-model", system="shared-sys", temperature=0.0)
+        for name, w in wrapped.items()
+    }
+    assert len(cache) == 3
+    assert len({r.text for r in first_replies.values()}) == 3
+    for name, w in wrapped.items():
+        assert w.misses == 1 and w.hits == 0
+        assert clients[name][0].calls == 1
+
+    # Second call per provider hits its own entry without crossing providers.
+    for name, w in wrapped.items():
+        second = w.complete(msgs, model="shared-model", system="shared-sys", temperature=0.0)
+        assert second == first_replies[name]
+        assert second.cached is True
+        assert w.hits == 1
+        assert clients[name][0].calls == 1
+
+
+@pytest.mark.parametrize(
+    ("provider", "stop_reason"),
+    [
+        ("anthropic", "max_tokens"),
+        ("gemini", "MAX_TOKENS"),
+        ("openai", "max_output_tokens"),
+        ("anthropic", "model_context_window_exceeded"),
+        ("anthropic", "refusal"),
+        ("gemini", "SAFETY"),
+        ("gemini", "RECITATION"),
+        ("gemini", "PROHIBITED_CONTENT"),
+        ("gemini", "BLOCKLIST"),
+        ("openai", "content_filter"),
+    ],
+)
+def test_incomplete_and_refused_stop_reasons_excluded_across_providers(
+    provider: str, stop_reason: str
+) -> None:
+    base = _StopReasonClient(provider=provider, stop_reason=stop_reason, text="unusable")
+    cache = ResponseCache()
+    client = CachingClient(base, cache, provider=provider)
+    msgs = [{"role": "user", "content": "q"}]
+
+    r1 = client.complete(msgs, model="m")
+    r2 = client.complete(msgs, model="m")
+    assert r1.text != r2.text
+    assert len(cache) == 0
+    assert base.calls == 2
+    assert client.hits == 0 and client.misses == 2
+
+
+@pytest.mark.parametrize(
+    ("label", "kwargs"),
+    [
+        ("empty_text", {"stop_reason": "STOP", "text": ""}),
+        ("whitespace_text", {"stop_reason": "completed", "text": "   \t\n"}),
+        ("llm_error", {"stop_reason": "STOP", "exc": LLMError("boom")}),
+        ("llm_incomplete", {"stop_reason": "MAX_TOKENS", "exc": LLMIncomplete("cut off")}),
+        ("llm_refusal", {"stop_reason": "SAFETY", "exc": LLMRefusal("blocked")}),
+    ],
+)
+def test_empty_text_errors_and_interrupted_streams_remain_excluded(
+    label: str, kwargs: dict[str, Any]
+) -> None:
+    cache = ResponseCache()
+    msgs = [{"role": "user", "content": label}]
+
+    if "exc" in kwargs:
+        base = _StopReasonClient(provider="gemini", **kwargs)
+        client = CachingClient(base, cache, provider="gemini")
+        for _ in range(2):
+            with pytest.raises(type(kwargs["exc"])):
+                client.complete(msgs, model="m")
+        assert len(cache) == 0
+        assert base.calls == 2
+    else:
+        # Stub that returns exact empty/whitespace text without call suffix.
+        class _BlankClient:
+            def __init__(self, text: str, stop_reason: str) -> None:
+                self.calls = 0
+                self._text = text
+                self._stop_reason = stop_reason
+
+            def complete(self, *_args: Any, model: str, **_kw: Any) -> LLMResponse:
+                self.calls += 1
+                return LLMResponse(self._text, model, 10, 0, self._stop_reason)
+
+        blank = _BlankClient(kwargs["text"], kwargs["stop_reason"])
+        client = CachingClient(blank, cache, provider="openai")
+        client.complete(msgs, model="m")
+        client.complete(msgs, model="m")
+        assert len(cache) == 0
+        assert blank.calls == 2
+
+    # Interrupted/errored stream is never cached.
+    interrupted = _StopReasonClient(
+        provider="gemini", stop_reason="STOP", text="half", interrupt_stream=True
+    )
+    stream_client = CachingClient(interrupted, cache, provider="gemini")
+    for _ in range(2):
+        gen = stream_client.stream(msgs, model="gemini-2.5-flash")
+        assert next(gen) == "half"
+        with pytest.raises(LLMError, match="stream interrupted"):
+            next(gen)
+    assert len(cache) == 0
+    assert interrupted.calls == 2

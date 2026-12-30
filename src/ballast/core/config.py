@@ -114,10 +114,14 @@ def _extract_secret_value(raw: str, target: str) -> str:
     label = PROVIDER_LABELS[target]
     stripped = raw.strip()
     if stripped.startswith("{"):
+        invalid_json = False
+        data: Any = None
         try:
             data = json.loads(stripped)
         except json.JSONDecodeError:
-            raise RuntimeError(f"{label} API key secret contains invalid JSON.") from None
+            invalid_json = True
+        if invalid_json:
+            raise RuntimeError(f"{label} API key secret contains invalid JSON.")
         if not isinstance(data, dict) or not data:
             raise RuntimeError(f"{label} API key not found in JSON secret.")
         allowed = PROVIDER_JSON_KEYS[target]
@@ -392,20 +396,12 @@ class Settings(BaseSettings):
         known = ", ".join(sorted(PROVIDER_ENV_VARS))
         raise ValueError(f"unknown provider {provider!r}; expected one of: {known}")
 
-    def resolve_api_key(
+    def _resolve_provider_api_key(
         self,
-        provider: ProviderName | None = None,
+        target: ProviderName,
         *,
         fetch: SecretFetcher | None = None,
     ) -> str:
-        """Resolve API key for `provider` (default `self.llm_provider`), no cross-fallback.
-
-        - `env_first` (default): checks the provider's env var first; probes AWS Secrets Manager
-          only when that provider's `*_secret_id` is explicitly configured.
-        - `env_only`: checks only the provider's env var; never probes AWS Secrets Manager.
-        - `aws_only`: ignores ambient env keys and requires an explicit provider `*_secret_id`.
-        """
-        target = provider or self.llm_provider
         env_key, secret_id, region, env_var, secret_env_var = self._provider_fields(target)
         label = PROVIDER_LABELS[target]
         secret_id_clean = secret_id.strip() if secret_id else None
@@ -438,16 +434,21 @@ class Settings(BaseSettings):
 
         assert secret_id_clean is not None
         fetcher = fetch or fetch_raw_secret
+        raw: str | None = None
+        err_name: str | None = None
         try:
             raw = fetcher(secret_id_clean, region)
         except Exception as exc:  # noqa: BLE001 - discard potentially sensitive exception details
+            err_name = type(exc).__name__
+        if err_name is not None:
             raise RuntimeError(
                 f"could not read the {label} key from AWS Secrets Manager "
-                f"(secret {secret_id_clean!r}): {type(exc).__name__}. Set {env_var} for local "
+                f"(secret {secret_id_clean!r}): {err_name}. Set {env_var} for local "
                 "env-first execution, check AWS credentials, or use Settings.offline() "
                 "without keys."
-            ) from None
+            )
 
+        assert raw is not None
         resolved = _extract_secret_value(raw, target)
         if not resolved:
             raise RuntimeError(
@@ -456,13 +457,29 @@ class Settings(BaseSettings):
             )
         return resolved
 
+    def resolve_api_key(
+        self,
+        provider: ProviderName | None = None,
+        *,
+        fetch: SecretFetcher | None = None,
+    ) -> str:
+        """Resolve API key for `provider` (default `self.llm_provider`), no cross-fallback.
+
+        - `env_first` (default): checks the provider's env var first; probes AWS Secrets Manager
+          only when that provider's `*_secret_id` is explicitly configured.
+        - `env_only`: checks only the provider's env var; never probes AWS Secrets Manager.
+        - `aws_only`: ignores ambient env keys and requires an explicit provider `*_secret_id`.
+        """
+        target = provider or self.llm_provider
+        return self._resolve_provider_api_key(target, fetch=fetch)
+
     def resolve_openai_api_key(self, *, fetch: SecretFetcher | None = None) -> str:
         """Resolve the OpenAI API key without falling back to any other provider."""
-        return self.resolve_api_key("openai", fetch=fetch)
+        return self._resolve_provider_api_key("openai", fetch=fetch)
 
     def resolve_gemini_api_key(self, *, fetch: SecretFetcher | None = None) -> str:
         """Resolve the Gemini API key without falling back to any other provider."""
-        return self.resolve_api_key("gemini", fetch=fetch)
+        return self._resolve_provider_api_key("gemini", fetch=fetch)
 
 
 def load_thresholds(path: Path | None = None) -> dict[str, float]:

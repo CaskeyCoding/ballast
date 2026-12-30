@@ -240,6 +240,7 @@ def test_zero_credential_leakage_across_repr_str_dump_logs_and_exceptions() -> N
     assert aws_secret not in str(excinfo.value)
     assert realistic_key not in str(excinfo.value)
     assert excinfo.value.__cause__ is None
+    assert excinfo.value.__context__ is None
 
     # ClaudeClient repr and error messages never expose its API key.
     def _fail_create(**_kwargs: Any) -> Any:
@@ -449,6 +450,7 @@ def test_json_secret_rejects_cross_provider_keys_and_malformed_json() -> None:
     assert malformed not in str(exc.value)
     assert "{bad" not in str(exc.value)
     assert exc.value.__cause__ is None
+    assert exc.value.__context__ is None
 
     # Matching provider key and generic single-key dict continue to work.
     assert (
