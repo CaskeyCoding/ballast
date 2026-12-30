@@ -5,6 +5,10 @@ This is the single source of truth for the merge gate. `make local-ci` calls it,
 machines without `make` (this Windows box, for one) it runs directly:
 
     python scripts/local_ci.py
+    python scripts/local_ci.py --contributor
+
+`--contributor` relaxes or skips the checks that need maintainer-only files and history so the
+gate can pass on a fresh clone. Each relaxed or skipped check is printed.
 
 GitHub Actions is not used on this account; this script is the gate. The eval gate step also
 fails when the newest eval/history.jsonl entry is stale relative to HEAD; refresh it with
@@ -13,6 +17,7 @@ fails when the newest eval/history.jsonl entry is stale relative to HEAD; refres
 
 from __future__ import annotations
 
+import argparse
 import os
 import subprocess
 import sys
@@ -33,12 +38,41 @@ STEPS: list[tuple[str, list[str]]] = [
 ]
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--contributor",
+        action="store_true",
+        help="relax or skip checks that need maintainer-only files and history",
+    )
+    args = parser.parse_args(argv)
     failures: list[str] = []
-    for label, argv in STEPS:
+    for label, base_argv in STEPS:
+        step_argv = list(base_argv)
+        env: dict[str, str] | None = None
+        if args.contributor:
+            if label == "leak scan":
+                step_argv.append("--builtin-only")
+                print(
+                    "contributor mode: relaxed leak scan to --builtin-only (private terms skipped)",
+                    flush=True,
+                )
+            elif label == "pytest":
+                env = {k: v for k, v in os.environ.items() if k != "BALLAST_STRICT_LOCK"}
+                print(
+                    "contributor mode: relaxed pytest (BALLAST_STRICT_LOCK disabled)",
+                    flush=True,
+                )
+            elif label == "eval gate":
+                print(
+                    "contributor mode: skipped eval gate (maintainer evaluation history required)",
+                    flush=True,
+                )
+                continue
         print(f"\n=== {label} ===", flush=True)
-        env = {**os.environ, "BALLAST_STRICT_LOCK": "1"} if label == "pytest" else None
-        result = subprocess.run(argv, cwd=ROOT, env=env)
+        if label == "pytest" and env is None:
+            env = {**os.environ, "BALLAST_STRICT_LOCK": "1"}
+        result = subprocess.run(step_argv, cwd=ROOT, env=env)
         if result.returncode != 0:
             failures.append(label)
     print()
