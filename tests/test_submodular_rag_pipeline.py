@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
@@ -569,3 +570,85 @@ def test_prefix_chunk_ids_prunes_dropped_chunks_across_turns() -> None:
     r2 = graph.invoke({"question": "emergency fund cash reserve follow-up", "retries": 0}, cfg)
     assert recorder.received_priors == [None, ["surviving#0"]]
     assert r2["prefix_chunk_ids"] == ["surviving#0"]
+
+
+class _IdentityReranker:
+    """Deterministic reranker that keeps candidate order up to top_k."""
+
+    def rerank(self, query: str, candidates: Sequence[Retrieved], top_k: int) -> list[Retrieved]:
+        return list(candidates)[:top_k]
+
+
+def test_reranking_retriever_forwards_prior_prefix_ids_to_submodular_and_reconciles() -> None:
+    """F-13: RerankingRetriever implements PrefixAwareRetriever and preserves prefix state."""
+    store, embedder, pairs = _corpus_index()
+    sub = build_retriever("submodular", store, embedder, chunks=pairs, budget_tokens=550, pool=24)
+    assert isinstance(sub, SubmodularRetriever)
+
+    received_priors: list[list[str] | None] = []
+    orig_retrieve = sub.retrieve
+
+    def _spy_retrieve(
+        query: str,
+        k: int = 4,
+        *,
+        prior_prefix_ids: list[str] | None = None,
+    ) -> list[Retrieved]:
+        received_priors.append(list(prior_prefix_ids) if prior_prefix_ids is not None else None)
+        return orig_retrieve(query, k=k, prior_prefix_ids=prior_prefix_ids)
+
+    sub.retrieve = _spy_retrieve  # type: ignore[method-assign]
+
+    reranking = RerankingRetriever(base=sub, reranker=_IdentityReranker(), pool=12)
+    assert isinstance(reranking, PrefixAwareRetriever)
+
+    # Direct retrieve_with_prefix forwards prior_prefix_ids to the wrapped SubmodularRetriever.
+    direct_hits = reranking.retrieve_with_prefix(
+        "emergency fund cash reserve",
+        k=3,
+        prior_prefix_ids=["emergency-fund#0"],
+    )
+    assert direct_hits
+    assert received_priors[-1] == ["emergency-fund#0"]
+
+    # End-to-end 2-turn RAG graph: turn 1 drops index 1 during grading, and turn 2 receives
+    # only the surviving reconciled prefix_chunk_ids via the wrapped SubmodularRetriever.
+    received_priors.clear()
+    client = FakeLLMClient(
+        [
+            '{"relevant_indices": [0]}',
+            "Turn 1 grounded answer [1].",
+            '{"grounded": true, "relevant": true, "reason": "ok"}',
+            '{"relevant_indices": [0, 1]}',
+            "Turn 2 grounded answer [1].",
+            '{"grounded": true, "relevant": true, "reason": "ok"}',
+        ]
+    )
+    trace = Trace("f13-rerank-submodular-prefix")
+    graph = build_rag_graph(
+        reranking,
+        client,
+        ModelRegistry(),
+        trace,
+        k=3,
+        checkpointer=InMemorySaver(),
+        settings=Settings(rerank=True),
+    )
+    cfg = {"configurable": {"thread_id": "f13-rerank-prefix-thread"}}
+
+    r1 = graph.invoke(
+        {"question": "emergency fund cash reserve; FDIC deposit insurance coverage", "retries": 0},
+        cfg,
+    )
+    assert len(r1["documents"]) == 1
+    assert r1["prefix_chunk_ids"] == [r1["documents"][0].chunk.chunk_id]
+
+    r2 = graph.invoke(
+        {
+            "question": "emergency fund cash reserve; FDIC deposit insurance coverage; bonds",
+            "retries": 0,
+        },
+        cfg,
+    )
+    assert received_priors == [None, r1["prefix_chunk_ids"]]
+    assert r2["prefix_chunk_ids"] == [d.chunk.chunk_id for d in r2["documents"]]

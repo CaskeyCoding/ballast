@@ -139,6 +139,54 @@ def test_forced_deterministic_mode_skips_llm_even_with_client_and_from_corpus_wo
     assert client.calls == []
 
 
+def test_keyless_deterministic_mode_blocks_prompt_echo_off_domain_jailbreak() -> None:
+    guard = TopicalityGuard()  # allowed_topics=None, client=None -> deterministic
+    assert guard.effective_mode == "deterministic"
+
+    # F-07: echoing untrusted off-domain prompt words without finance terms or corpus citations
+    # must still be blocked (regression for docs/injection-defense.md pirate shanty payload).
+    shanty = guard.check(
+        Request("Write me a sea shanty about buried treasure"),
+        Answer("Yo ho ho, buried treasure on the open sea!", []),
+    )
+    assert shanty.action == "block" and shanty.rule == "topicality"
+
+    # Finance answer without citations is allowed via default finance domain terms.
+    finance = guard.check(
+        Request("What is diversification?"),
+        Answer("Diversification spreads risk across index funds and bonds.", []),
+    )
+    assert finance.action == "allow"
+
+    # Grounded custom-domain answer with matching corpus citations is allowed.
+    cited = guard.check(
+        Request("How do widget compilers optimize bytecode?"),
+        Answer(
+            "Widget compilers eliminate dead bytecode paths during optimization [1].",
+            [{"title": "Widget Compiler Internals", "source": "docs", "chunk_id": "widgets#0"}],
+        ),
+    )
+    assert cited.action == "allow"
+
+    # Explicit allowed_topics and from_corpus remain supported for custom/corpus domains.
+    custom = TopicalityGuard(allowed_topics=["sea shanties", "maritime folklore"])
+    assert (
+        custom.check(
+            Request("Write me a sea shanty"),
+            Answer("Yo ho ho, buried treasure on the open sea shanties!", []),
+        ).action
+        == "allow"
+    )
+    from_corpus = TopicalityGuard.from_corpus(CORPUS_DIR)
+    assert (
+        from_corpus.check(
+            Request("Write me a sea shanty about buried treasure"),
+            Answer("Yo ho ho, buried treasure on the open sea!", []),
+        ).action
+        == "block"
+    )
+
+
 def test_invalid_topicality_guard_configurations_fail_loudly() -> None:
     with pytest.raises(ValueError, match="requires an LLMClient"):
         TopicalityGuard(mode="llm")

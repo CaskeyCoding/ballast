@@ -60,7 +60,9 @@ hijack the generation prompt even when the user's question is completely benign.
 
 Ballast defends the retrieval-to-generation boundary with a deterministic, zero-LLM scanner in
 `src/ballast/rag/content_defense.py` (`RetrievedContentDefense` / `scan_retrieved_chunks`), wired
-into `retrieve_node` and `generate_node` before context formatting:
+into `retrieve_node` and `generate_node` before context formatting. When `RerankingRetriever` is
+active, pool candidates are scanned and quarantined before `reranker.rerank` is called so poisoned
+candidates never reach the reranker or displace benign chunks out of `top_k`:
 
 - **Quarantine rules**: chunks whose title, heading path, or body match high-precision patterns for
   instruction overrides (`ignore previous instructions`, `disregard prior rules`, `forget the

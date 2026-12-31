@@ -327,7 +327,7 @@ class TopicalityGuard:
             return HookResult.block("topicality", verdict.reason)
         return HookResult.allow()
 
-    def _check_deterministic(self, request: Request, answer: Answer) -> HookResult:
+    def _check_deterministic(self, answer: Answer) -> HookResult:
         text = answer.text.strip()
         answer_terms = _extract_terms(text)
 
@@ -343,20 +343,15 @@ class TopicalityGuard:
                 f"answer is outside allowed topics ({topics_desc})",
             )
 
-        question_terms = _extract_terms(request.question)
         citation_terms = _extract_citation_terms(answer.citations)
-        reference_terms: set[str] = question_terms | citation_terms
-        if not reference_terms:
-            reference_terms = set(_DEFAULT_FINANCE_TERMS)
-        elif reference_terms & _DEFAULT_FINANCE_TERMS:
-            reference_terms |= _DEFAULT_FINANCE_TERMS
+        reference_terms: set[str] = set(_DEFAULT_FINANCE_TERMS) | citation_terms
 
         overlap = answer_terms & reference_terms
         if len(overlap) >= self._min_overlap_terms:
             return HookResult.allow()
         return HookResult.block(
             "topicality",
-            "answer lacks topical overlap with the question, citations, or default domain",
+            "answer lacks topical overlap with allowed citations or default domain",
         )
 
     def check(self, request: Request, answer: Answer) -> HookResult:
@@ -365,4 +360,4 @@ class TopicalityGuard:
             return HookResult.allow()
         if self.effective_mode == "llm":
             return self._check_llm(answer)
-        return self._check_deterministic(request, answer)
+        return self._check_deterministic(answer)

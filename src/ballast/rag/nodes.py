@@ -88,6 +88,62 @@ def _reconcile_prefix_chunk_ids(
 
 def retrieve_node(state: RAGState, *, retriever: RetrieverLike, k: int, trace: Trace) -> RAGState:
     prior_prefix = state.get("prefix_chunk_ids")
+    if isinstance(retriever, RerankingRetriever):
+        try:
+            base = retriever.base
+            if isinstance(base, PrefixAwareRetriever):
+                candidates = base.retrieve_with_prefix(
+                    state["question"], k=retriever.pool, prior_prefix_ids=prior_prefix
+                )
+                prefix_tracked = True
+            elif isinstance(base, SubmodularRetriever):
+                candidates = base.retrieve(
+                    state["question"], k=retriever.pool, prior_prefix_ids=prior_prefix
+                )
+                prefix_tracked = True
+            else:
+                candidates = base.retrieve(state["question"], k=retriever.pool)
+                prefix_tracked = False
+        except Exception as exc:  # noqa: BLE001 - any retrieval failure degrades to fallback
+            return _node_failure(trace, "retrieve", exc)
+
+        defense = scan_retrieved_chunks(candidates, trace=trace)
+        if candidates and not defense.clean_chunks:
+            trace.record_decision(
+                "retrieved_content_defense",
+                "abstain",
+                "all retrieved chunks quarantined",
+                hook="retrieved_content_defense",
+            )
+            trace.record_node("retrieve", "0 chunks")
+            rerank_quarantined: RAGState = {
+                "documents": [],
+                "failed": True,
+                "content_quarantined_all": True,
+                "reranked": True,
+                "rerank_order": [],
+            }
+            if prefix_tracked or prior_prefix is not None:
+                rerank_quarantined["prefix_chunk_ids"] = []
+            return rerank_quarantined
+
+        try:
+            clean_docs = retriever.reranker.rerank(state["question"], defense.clean_chunks, k)
+        except Exception as exc:  # noqa: BLE001 - any reranker failure degrades to fallback
+            return _node_failure(trace, "retrieve", exc)
+
+        trace.record_node("retrieve", f"{len(clean_docs)} chunks")
+        rerank_update: RAGState = {
+            "documents": clean_docs,
+            "failed": False,
+            "content_quarantined_all": False,
+            "reranked": True,
+            "rerank_order": [d.chunk.chunk_id for d in clean_docs],
+        }
+        if prefix_tracked:
+            rerank_update["prefix_chunk_ids"] = [d.chunk.chunk_id for d in clean_docs]
+        return rerank_update
+
     try:
         if isinstance(retriever, PrefixAwareRetriever):
             docs = retriever.retrieve_with_prefix(
