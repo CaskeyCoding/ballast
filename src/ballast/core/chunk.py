@@ -64,6 +64,7 @@ def chunk_document(
     if overlap_tokens >= max_tokens:
         raise ValueError("overlap_tokens must be smaller than max_tokens")
     step = max_tokens - overlap_tokens
+    doc_prefix = doc.doc_id or doc.path.stem
     chunks: list[Chunk] = []
     idx = 0
     for heading_path, text in _sections(doc.body):
@@ -81,7 +82,7 @@ def chunk_document(
                     url=doc.url,
                     title=doc.title,
                     heading_path=heading_path or doc.title,
-                    chunk_id=f"{doc.path.stem}#{idx}",
+                    chunk_id=f"{doc_prefix}#{idx}",
                 )
             )
             idx += 1

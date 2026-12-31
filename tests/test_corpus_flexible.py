@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from ballast.core import corpus as corpus_mod
+from ballast.core.config import Settings
 from ballast.core.corpus import (
     BUNDLED_CORPUS_DIR,
     iter_corpus_paths,
@@ -18,6 +19,7 @@ from ballast.core.corpus import (
     resolve_strict_frontmatter,
 )
 from ballast.core.embed import HashingEmbedder
+from ballast.core.index import build_index as build_corpus_index
 from ballast.core.ingest import build_index, chunk_corpus
 from ballast.core.retrieve import Retriever
 
@@ -254,3 +256,97 @@ def test_bundled_corpus_returns_exact_24_sorted_documents() -> None:
     assert len(docs) == 24
     assert [p.name for p in paths] == expected_names
     assert [d.path.name for d in docs] == expected_names
+
+
+def test_subfolder_duplicate_filenames_produce_unique_posix_chunk_ids(tmp_path: Path) -> None:
+    (tmp_path / "sub_a").mkdir()
+    (tmp_path / "sub_b").mkdir()
+    (tmp_path / "guide.md").write_text(
+        "# Root Guide\n\nRoot pelican checklist applies to base deployments.",
+        encoding="utf-8",
+    )
+    (tmp_path / "sub_a" / "guide.md").write_text(
+        "# Alpha Guide\n\nAlpha narwhal procedure handles staging failovers.",
+        encoding="utf-8",
+    )
+    (tmp_path / "sub_b" / "guide.md").write_text(
+        "# Beta Guide\n\nBeta albatross runbook governs archive recovery.",
+        encoding="utf-8",
+    )
+    (tmp_path / "sub_a" / "notes.txt").write_text(
+        "Alpha txt cobalt alert threshold is 42.",
+        encoding="utf-8",
+    )
+    (tmp_path / "sub_b" / "notes.txt").write_text(
+        "Beta txt tungsten alert threshold is 99.",
+        encoding="utf-8",
+    )
+
+    chunks = chunk_corpus(tmp_path)
+    chunk_ids = [c.chunk_id for c in chunks]
+    assert len(chunk_ids) == 5
+    assert len(set(chunk_ids)) == 5
+    assert all("\\" not in cid for cid in chunk_ids)
+    assert set(chunk_ids) == {
+        "guide#0",
+        "sub_a/guide#0",
+        "sub_b/guide#0",
+        "sub_a/notes#0",
+        "sub_b/notes#0",
+    }
+
+    embedder = HashingEmbedder()
+    store = build_index(tmp_path, embedder)
+    assert store.count() == 5
+
+    cfg = Settings(_env_file=None, embedder="hashing", vector_store="memory")  # type: ignore[call-arg]
+    warm = build_corpus_index(tmp_path, settings=cfg, embedder=embedder)
+    assert warm.doc_count == 5
+    assert warm.chunk_count == 5
+    assert warm.store.count() == 5
+
+    retriever = warm.as_retriever(
+        Settings(_env_file=None, embedder="hashing", vector_store="memory", retrieval="hybrid")  # type: ignore[call-arg]
+    )
+    assert retriever.retrieve("narwhal staging failovers", k=1)[0].chunk.chunk_id == "sub_a/guide#0"
+    assert (
+        retriever.retrieve("albatross archive recovery", k=1)[0].chunk.chunk_id == "sub_b/guide#0"
+    )
+    assert retriever.retrieve("pelican base deployments", k=1)[0].chunk.chunk_id == "guide#0"
+    assert retriever.retrieve("cobalt alert threshold", k=1)[0].chunk.chunk_id == "sub_a/notes#0"
+    assert retriever.retrieve("tungsten alert threshold", k=1)[0].chunk.chunk_id == "sub_b/notes#0"
+
+
+def test_same_folder_md_and_txt_stems_do_not_collide(tmp_path: Path) -> None:
+    sub = tmp_path / "nested"
+    sub.mkdir()
+    (tmp_path / "foo.md").write_text("# Foo MD\n\nMarkdown obsidian facts.", encoding="utf-8")
+    (tmp_path / "foo.txt").write_text("Plaintext quartz facts.", encoding="utf-8")
+    (tmp_path / "foo.md.txt").write_text("Double extension amethyst facts.", encoding="utf-8")
+    (sub / "foo.md").write_text(
+        "# Nested Foo MD\n\nNested markdown jasper facts.", encoding="utf-8"
+    )
+    (sub / "foo.txt").write_text("Nested plaintext onyx facts.", encoding="utf-8")
+
+    chunks = chunk_corpus(tmp_path)
+    chunk_ids = [c.chunk_id for c in chunks]
+    assert len(chunk_ids) == 5
+    assert len(set(chunk_ids)) == 5
+    assert set(chunk_ids) == {
+        "foo.md#0",
+        "foo.txt#0",
+        "foo.md.txt#0",
+        "nested/foo.md#0",
+        "nested/foo.txt#0",
+    }
+
+    embedder = HashingEmbedder()
+    cfg = Settings(_env_file=None, embedder="hashing", vector_store="memory")  # type: ignore[call-arg]
+    warm = build_corpus_index(tmp_path, settings=cfg, embedder=embedder)
+    assert warm.store.count() == 5
+    retriever = warm.as_retriever()
+    assert retriever.retrieve("obsidian facts", k=1)[0].chunk.chunk_id == "foo.md#0"
+    assert retriever.retrieve("quartz facts", k=1)[0].chunk.chunk_id == "foo.txt#0"
+    assert retriever.retrieve("amethyst facts", k=1)[0].chunk.chunk_id == "foo.md.txt#0"
+    assert retriever.retrieve("jasper facts", k=1)[0].chunk.chunk_id == "nested/foo.md#0"
+    assert retriever.retrieve("onyx facts", k=1)[0].chunk.chunk_id == "nested/foo.txt#0"

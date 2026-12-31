@@ -10,7 +10,9 @@ safe, deterministic local provenance (`local:<posix_relpath>`), never leaking ab
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from collections import Counter
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import yaml
@@ -37,6 +39,7 @@ class Document:
     published: str
     body: str
     path: Path
+    doc_id: str = ""
 
 
 def _split_frontmatter(text: str) -> tuple[dict[str, str], str]:
@@ -106,6 +109,60 @@ def resolve_strict_frontmatter(corpus_dir: Path | str, strict_frontmatter: bool 
     return is_bundled_corpus(corpus_dir)
 
 
+def _has_sibling_stem_collision(path: Path, resolved_root: Path) -> bool:
+    """Return True if another supported corpus file in the same directory shares `path.stem`."""
+    try:
+        target_stem = path.stem.casefold()
+        target_name = path.name.casefold()
+        for sibling in path.parent.iterdir():
+            if sibling.name.casefold() == target_name:
+                continue
+            if sibling.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                continue
+            if sibling.stem.casefold() != target_stem:
+                continue
+            if _is_content(sibling, resolved_root):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _derive_doc_id(path: Path, corpus_dir: Path | None, rel_posix: str | None) -> str:
+    """Derive a collision-free POSIX document id relative to `corpus_dir`."""
+    if corpus_dir is None or rel_posix is None:
+        return path.stem
+    rel_path = Path(rel_posix)
+    base_id = rel_path.with_suffix("").as_posix()
+    try:
+        resolved_root = corpus_dir.resolve()
+    except OSError:
+        return base_id
+    if _has_sibling_stem_collision(path, resolved_root):
+        return f"{base_id}{path.suffix.lower()}"
+    return base_id
+
+
+def _disambiguate_doc_ids(docs: list[Document], root: Path) -> list[Document]:
+    """Ensure every document in a corpus has a unique `doc_id`."""
+    counts = Counter(doc.doc_id for doc in docs)
+    if all(count == 1 for count in counts.values()):
+        return docs
+    resolved = [
+        replace(doc, doc_id=_relative_posix(doc.path, root)) if counts[doc.doc_id] > 1 else doc
+        for doc in docs
+    ]
+    counts_after = Counter(doc.doc_id for doc in resolved)
+    if all(count == 1 for count in counts_after.values()):
+        return resolved
+    return [
+        replace(doc, doc_id=_relative_posix(doc.path, root))
+        if counts_after[doc.doc_id] > 1
+        else doc
+        for doc in resolved
+    ]
+
+
 def load_document(
     path: Path | str,
     *,
@@ -116,6 +173,7 @@ def load_document(
     rel_posix: str | None = None
     if corpus_dir is not None:
         rel_posix = _relative_posix(doc_path, corpus_dir)
+    doc_id = _derive_doc_id(doc_path, corpus_dir, rel_posix)
     meta, body = _split_frontmatter(doc_path.read_text(encoding="utf-8-sig"))
     if strict_frontmatter:
         missing = [f for f in REQUIRED_FIELDS if not meta.get(f)]
@@ -130,6 +188,7 @@ def load_document(
             published=meta["published"],
             body=body,
             path=doc_path,
+            doc_id=doc_id,
         )
 
     if rel_posix is None:
@@ -147,6 +206,7 @@ def load_document(
         published=meta.get("published") or "undated",
         body=body,
         path=doc_path,
+        doc_id=doc_id,
     )
 
 
@@ -228,6 +288,19 @@ def iter_corpus_paths(corpus_dir: Path | str) -> list[Path]:
     return [path for _, path in contained]
 
 
+def load_documents_for_paths(
+    corpus_dir: Path | str,
+    paths: Sequence[Path],
+    *,
+    strict_frontmatter: bool | None = None,
+) -> list[Document]:
+    """Load `paths` under `corpus_dir` with collision-free `doc_id` assignment."""
+    root = Path(corpus_dir)
+    strict = resolve_strict_frontmatter(root, strict_frontmatter)
+    docs = [load_document(p, strict_frontmatter=strict, corpus_dir=root) for p in paths]
+    return _disambiguate_doc_ids(docs, root)
+
+
 def load_corpus(
     corpus_dir: Path | str,
     *,
@@ -235,9 +308,8 @@ def load_corpus(
 ) -> list[Document]:
     """Load every knowledge `.md`/`.txt` under `corpus_dir` in deterministic sorted order."""
     root = Path(corpus_dir)
-    strict = resolve_strict_frontmatter(root, strict_frontmatter)
     paths = iter_corpus_paths(root)
-    docs = [load_document(p, strict_frontmatter=strict, corpus_dir=root) for p in paths]
+    docs = load_documents_for_paths(root, paths, strict_frontmatter=strict_frontmatter)
     if not docs:
         raise ValueError(f"no corpus documents found under {root}")
     return docs

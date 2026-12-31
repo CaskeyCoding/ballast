@@ -19,7 +19,10 @@ import numpy as np
 
 from ballast.core.chunk import Chunk, chunk_document
 from ballast.core.config import Settings
-from ballast.core.corpus import iter_corpus_paths, load_document, resolve_strict_frontmatter
+from ballast.core.corpus import (
+    iter_corpus_paths,
+    load_documents_for_paths,
+)
 from ballast.core.embed import Embedder, Vector, get_embedder
 from ballast.core.ingest import CORPUS_DIR
 from ballast.core.retrieve import RetrieverLike, build_retriever
@@ -145,8 +148,7 @@ def build_index(
     )
     collection_name = collection_name_for_fingerprint(fingerprint)
 
-    strict = resolve_strict_frontmatter(root, strict_frontmatter)
-    docs = [load_document(p, strict_frontmatter=strict, corpus_dir=root) for p in paths]
+    docs = load_documents_for_paths(root, paths, strict_frontmatter=strict_frontmatter)
     chunks: list[Chunk] = []
     for doc in docs:
         chunks.extend(chunk_document(doc, max_tokens=max_tokens, overlap_tokens=overlap_tokens))
