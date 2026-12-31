@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import uuid
+from pathlib import Path
 
 from ballast.core.config import Settings
 from ballast.core.cost import BudgetExceeded, CostMeter
@@ -34,6 +35,7 @@ def build_gateway(
     *,
     base_client: LLMClient | None = None,
     settings: Settings | None = None,
+    corpus_dir: Path = CORPUS_DIR,
 ) -> Gateway:
     settings = settings or Settings()
     registry = create_registry(settings)
@@ -41,8 +43,8 @@ def build_gateway(
     client = MeteredClient(base, CostMeter(settings.run_budget_usd), trace)
     embedder = get_embedder(settings.embedder, model_name=settings.embed_model, settings=settings)
     store = get_store(settings.vector_store, chroma_dir=settings.chroma_dir)
-    build_index(CORPUS_DIR, embedder, store=store)
-    pairs = [(c.chunk_id, c.text) for c in chunk_corpus(CORPUS_DIR)]
+    build_index(corpus_dir, embedder, store=store)
+    pairs = [(c.chunk_id, c.text) for c in chunk_corpus(corpus_dir)]
     graph = build_pipeline(
         settings, client, registry, trace, store=store, embedder=embedder, chunks=pairs
     )
