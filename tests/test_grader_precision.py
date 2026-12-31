@@ -1,4 +1,4 @@
-"""Offline regression coverage for strict topical document grading (M6)."""
+"""Offline regression coverage for strict topical document grading."""
 
 from __future__ import annotations
 
