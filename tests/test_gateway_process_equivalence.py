@@ -243,3 +243,41 @@ def test_advice_block_short_circuits_before_injection_classifier_call() -> None:
     assert failing_inj_client.calls == 0
     assert [e.hook for e in resp.audit] == ["advice-solicitation"]
     assert [e.action for e in resp.audit] == ["block"]
+
+
+def test_build_gateway_default_preserves_custom_answer_subclass_from_post_hook() -> None:
+    from ballast.core.config import Settings
+    from ballast.core.trace import Trace
+    from ballast.rag.ask import build_gateway
+
+    class _CustomAnswer(Answer):
+        pass
+
+    class _WrapSubclassPost:
+        name = "wrap-subclass"
+
+        def check(self, request: Request, answer: Answer) -> HookResult:
+            return HookResult.modify_answer(
+                _CustomAnswer(text=answer.text, citations=list(answer.citations)),
+                "wrap-subclass",
+                "wrapped in custom subclass",
+            )
+
+    client = FakeLLMClient(
+        [
+            '{"relevant_indices": [0]}',
+            "Diversification spreads risk [1].",
+            '{"grounded": true, "relevant": true, "reason": "supported"}',
+        ]
+    )
+    gw = build_gateway(
+        Trace("custom-answer-subclass"),
+        base_client=client,
+        settings=Settings.offline(),
+    )
+    gw._post.append(_WrapSubclassPost())
+    resp = gw.process("Why does diversification reduce risk?")
+
+    assert resp.blocked is False
+    assert resp.provenance is None
+    assert type(resp.answer) is _CustomAnswer

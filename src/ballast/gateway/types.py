@@ -6,18 +6,20 @@ lets pre-hooks and post-hooks compose in an ordered pipeline without each knowin
 
 `ProvenanceEnvelope` carries opt-in, monotone epistemic provenance across gateway hops. Envelopes
 are unsigned in-boundary metadata: callers must only pass `upstream_provenance` produced by trusted
-steps inside their own execution boundary.
+steps inside their own execution boundary. `confidence_cap` is a fixed ceiling for each grade, not
+a measured probability; a `cited` answer can still be wrong.
 """
 
 from __future__ import annotations
 
 import hashlib
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from ballast.core.epistemic import (
+    CorpusIndex,
     EpistemicEnvelope,
     EpistemicGrade,
     confidence_cap_for,
@@ -55,10 +57,16 @@ class Request:
 
 @dataclass
 class Answer:
+    """Handler output passed through output guardrails.
+
+    Optional provenance fields (`supplied_chunk_ids`, `critic_supported`, `abstained`) are excluded
+    from equality and `repr` so default callers see unchanged `Answer` semantics. Setting
+    `critic_supported=True` vouches that a critic checked and supported the answer; custom handlers
+    should only set it when a real verification check passed.
+    """
+
     text: str
     citations: list[dict[str, str]] = field(default_factory=list)
-    # Optional pipeline metadata used only when provenance is opted in; excluded from equality/repr
-    # so default callers and existing comparisons see unchanged Answer semantics.
     supplied_chunk_ids: tuple[str, ...] | None = field(default=None, repr=False, compare=False)
     critic_supported: bool | None = field(default=None, repr=False, compare=False)
     abstained: bool = field(default=False, repr=False, compare=False)
@@ -102,6 +110,11 @@ class AuditEntry:
 class ProvenanceEnvelope:
     """Immutable, unsigned in-boundary epistemic provenance envelope for gateway responses.
 
+    `confidence_cap` is a fixed limit for each grade (`cited` 1.0, `bounded_inference` 0.79,
+    `hypothesis` 0.49, `abstained` 0.0), not a measured probability. A `cited` answer can still be
+    wrong: nobody checks which cited source supports which individual sentence, and a refusal with
+    unusual wording can be missed.
+
     Trust boundary: envelopes are not cryptographically signed. Callers must only supply
     `upstream_provenance` envelopes produced by trusted upstream steps within the same trust
     boundary.
@@ -110,15 +123,16 @@ class ProvenanceEnvelope:
     claim_id: str
     statement: str
     grade: EpistemicGrade
-    confidence: float = 0.0
+    confidence_cap: float = 0.0
     cited_chunk_ids: tuple[str, ...] = ()
+    inherited_chunk_ids: tuple[str, ...] = ()
     missing_axes: frozenset[str] = frozenset()
     hop_depth: int = 0
     lineage: tuple[str, ...] = ()
     lineage_truncated: bool = False
     answer_sha256: str = ""
     answer_accepted: bool = True
-    critic_supported: bool | None = None
+    critic_supported: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.claim_id, str):
@@ -134,19 +148,21 @@ class ProvenanceEnvelope:
         if not isinstance(self.grade, EpistemicGrade):
             raise TypeError(f"grade must be EpistemicGrade, got {type(self.grade).__name__}")
 
-        if not _is_real_number(self.confidence):
+        if not _is_real_number(self.confidence_cap):
             raise TypeError(
-                f"confidence must be int or float, got {type(self.confidence).__name__}"
+                f"confidence_cap must be int or float, got {type(self.confidence_cap).__name__}"
             )
-        conf = float(self.confidence)
+        conf = float(self.confidence_cap)
         if not math.isfinite(conf) or conf < 0.0 or conf > 1.0:
-            raise ValueError(f"confidence must be finite and in [0.0, 1.0], got {self.confidence}")
+            raise ValueError(
+                f"confidence_cap must be finite and in [0.0, 1.0], got {self.confidence_cap}"
+            )
         cap = confidence_cap_for(self.grade)
         if conf > cap:
             raise ValueError(
-                f"confidence {conf} exceeds cap {cap} for grade {self.grade.name.lower()}"
+                f"confidence_cap {conf} exceeds cap {cap} for grade {self.grade.name.lower()}"
             )
-        object.__setattr__(self, "confidence", conf)
+        object.__setattr__(self, "confidence_cap", conf)
 
         if not isinstance(self.cited_chunk_ids, tuple):
             raise TypeError("cited_chunk_ids must be a tuple[str, ...]")
@@ -155,6 +171,14 @@ class ProvenanceEnvelope:
                 raise TypeError("cited_chunk_ids elements must be str")
             if not cid.strip():
                 raise ValueError("cited_chunk_ids elements must be non-empty strings")
+
+        if not isinstance(self.inherited_chunk_ids, tuple):
+            raise TypeError("inherited_chunk_ids must be a tuple[str, ...]")
+        for cid in self.inherited_chunk_ids:
+            if not isinstance(cid, str):
+                raise TypeError("inherited_chunk_ids elements must be str")
+            if not cid.strip():
+                raise ValueError("inherited_chunk_ids elements must be non-empty strings")
 
         if not isinstance(self.missing_axes, frozenset):
             raise TypeError("missing_axes must be a frozenset[str]")
@@ -190,29 +214,16 @@ class ProvenanceEnvelope:
         if not isinstance(self.answer_accepted, bool):
             raise TypeError("answer_accepted must be bool")
 
-        if self.critic_supported is not None and not isinstance(self.critic_supported, bool):
-            raise TypeError("critic_supported must be bool or None")
+        if not isinstance(self.critic_supported, bool):
+            raise TypeError(
+                f"critic_supported must be bool, got {type(self.critic_supported).__name__}"
+            )
 
         if self.grade == EpistemicGrade.ABSTAINED and self.answer_accepted:
             raise ValueError("abstained envelopes cannot have answer_accepted=True")
 
-        if self.grade == EpistemicGrade.CITED_FACT and not self.cited_chunk_ids:
-            raise ValueError("cited_fact requires at least one verified cited_chunk_id")
-
-    @property
-    def accepted(self) -> bool:
-        """Alias for `answer_accepted`."""
-        return self.answer_accepted
-
-    @property
-    def confidence_bound(self) -> float:
-        """Alias for `confidence` for interop with `EpistemicEnvelope`."""
-        return self.confidence
-
-    @property
-    def evidence_chunk_ids(self) -> frozenset[str]:
-        """Set projection of `cited_chunk_ids` for semilattice interop."""
-        return frozenset(self.cited_chunk_ids)
+        if self.grade == EpistemicGrade.CITED and not self.cited_chunk_ids:
+            raise ValueError("cited requires at least one verified cited_chunk_id")
 
     def matches_output(self, text: str) -> bool:
         """Return True iff `text` matches the accepted verified answer digest."""
@@ -222,12 +233,13 @@ class ProvenanceEnvelope:
 
     def to_epistemic_envelope(self) -> EpistemicEnvelope:
         """Convert to `ballast.core.epistemic.EpistemicEnvelope` for semilattice composition."""
+        all_evidence = frozenset(self.cited_chunk_ids) | frozenset(self.inherited_chunk_ids)
         return EpistemicEnvelope(
             claim_id=self.claim_id,
             statement=self.statement,
             grade=self.grade,
-            evidence_chunk_ids=frozenset(self.cited_chunk_ids),
-            confidence_bound=self.confidence,
+            evidence_chunk_ids=all_evidence,
+            confidence_bound=self.confidence_cap,
             missing_axes=self.missing_axes,
             hop_depth=self.hop_depth,
             lineage=self.lineage,
@@ -239,8 +251,9 @@ class ProvenanceEnvelope:
             "claim_id": self.claim_id,
             "statement": self.statement,
             "grade": self.grade.name.lower(),
-            "confidence": self.confidence,
+            "confidence_cap": self.confidence_cap,
             "cited_chunk_ids": list(self.cited_chunk_ids),
+            "inherited_chunk_ids": list(self.inherited_chunk_ids),
             "missing_axes": sorted(self.missing_axes),
             "hop_depth": self.hop_depth,
             "lineage": list(self.lineage),
@@ -252,7 +265,11 @@ class ProvenanceEnvelope:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ProvenanceEnvelope:
-        """Deserialize from a JSON-compatible mapping with strict type validation."""
+        """Deserialize from a JSON-compatible mapping with strict type validation.
+
+        Omitted `critic_supported` defaults fail-closed to `False`. Omitted `answer_accepted`
+        defaults to `False` for `abstained` and `True` otherwise.
+        """
         if not isinstance(data, Mapping):
             raise TypeError(f"data must be a mapping, got {type(data).__name__}")
 
@@ -272,6 +289,16 @@ class ProvenanceEnvelope:
         for item in raw_cited:
             if not isinstance(item, str):
                 raise TypeError("cited_chunk_ids elements must be str")
+
+        raw_inherited = data.get("inherited_chunk_ids", ())
+        if not isinstance(raw_inherited, list | tuple):
+            raise TypeError(
+                "inherited_chunk_ids must be a list or tuple of str, "
+                f"got {type(raw_inherited).__name__}"
+            )
+        for item in raw_inherited:
+            if not isinstance(item, str):
+                raise TypeError("inherited_chunk_ids elements must be str")
 
         raw_axes = data.get("missing_axes", ())
         if not isinstance(raw_axes, list | tuple | set | frozenset):
@@ -297,16 +324,112 @@ class ProvenanceEnvelope:
             claim_id=data.get("claim_id"),  # type: ignore[arg-type]
             statement=data.get("statement"),  # type: ignore[arg-type]
             grade=grade,
-            confidence=data.get("confidence", 0.0),
+            confidence_cap=data.get("confidence_cap", 0.0),
             cited_chunk_ids=tuple(raw_cited),
+            inherited_chunk_ids=tuple(raw_inherited),
             missing_axes=frozenset(raw_axes),
             hop_depth=data.get("hop_depth", 0),
             lineage=tuple(raw_lineage),
             lineage_truncated=data.get("lineage_truncated", False),
             answer_sha256=data.get("answer_sha256", ""),
             answer_accepted=data.get("answer_accepted", default_accepted),
-            critic_supported=data.get("critic_supported", None),
+            critic_supported=data.get("critic_supported", False),
         )
+
+
+@dataclass(frozen=True)
+class ProvenanceContext:
+    """Per-call provenance handoff and override options passed to `Gateway.process()`.
+
+    Trust boundary: `upstream_provenance` envelopes are unsigned in-boundary metadata. Only pass
+    envelopes produced by trusted upstream steps within your own execution boundary. Handlers that
+    set `Answer.critic_supported=True` vouch that a critic verified the answer.
+    """
+
+    upstream_provenance: Sequence[ProvenanceEnvelope] | ProvenanceEnvelope | None = ()
+    corpus_index: CorpusIndex | None = None
+    missing_axes: Sequence[str] | frozenset[str] | set[str] | None = None
+    claim_id: str | None = None
+    actor: str | None = None
+    proposed_grade: EpistemicGrade | None = None
+    proposed_confidence_cap: float | None = None
+
+    def __post_init__(self) -> None:
+        raw_up = self.upstream_provenance
+        if raw_up is None:
+            normalized_up: tuple[ProvenanceEnvelope, ...] = ()
+        elif isinstance(raw_up, ProvenanceEnvelope):
+            normalized_up = (raw_up,)
+        elif isinstance(raw_up, list | tuple):
+            for item in raw_up:
+                if not isinstance(item, ProvenanceEnvelope):
+                    raise TypeError(
+                        "upstream_provenance items must be ProvenanceEnvelope instances, "
+                        f"got {type(item).__name__}"
+                    )
+            normalized_up = tuple(raw_up)
+        else:
+            raise TypeError(
+                "upstream_provenance must be a ProvenanceEnvelope or a list/tuple of "
+                f"ProvenanceEnvelope instances, got {type(raw_up).__name__}"
+            )
+        object.__setattr__(self, "upstream_provenance", normalized_up)
+
+        if self.corpus_index is not None and not isinstance(self.corpus_index, CorpusIndex):
+            raise TypeError(
+                f"corpus_index must be CorpusIndex or None, got {type(self.corpus_index).__name__}"
+            )
+
+        raw_axes = self.missing_axes
+        if raw_axes is None:
+            normalized_axes: frozenset[str] | None = None
+        elif isinstance(raw_axes, list | tuple | set | frozenset):
+            cleaned: set[str] = set()
+            for axis in raw_axes:
+                if not isinstance(axis, str):
+                    raise TypeError(f"missing_axes items must be str, got {type(axis).__name__}")
+                stripped = axis.strip()
+                if not stripped:
+                    raise ValueError("missing_axes items must be non-empty strings")
+                cleaned.add(stripped)
+            normalized_axes = frozenset(cleaned)
+        else:
+            raise TypeError(
+                "missing_axes must be a list, tuple, set, or frozenset of str, "
+                f"got {type(raw_axes).__name__}"
+            )
+        object.__setattr__(self, "missing_axes", normalized_axes)
+
+        if self.claim_id is not None:
+            if not isinstance(self.claim_id, str):
+                raise TypeError(f"claim_id must be str or None, got {type(self.claim_id).__name__}")
+            if not self.claim_id.strip():
+                raise ValueError("claim_id must be a non-empty string")
+
+        if self.actor is not None:
+            if not isinstance(self.actor, str):
+                raise TypeError(f"actor must be str or None, got {type(self.actor).__name__}")
+            if not self.actor.strip():
+                raise ValueError("actor must be a non-empty string")
+
+        if self.proposed_grade is not None and not isinstance(self.proposed_grade, EpistemicGrade):
+            raise TypeError(
+                "proposed_grade must be EpistemicGrade or None, "
+                f"got {type(self.proposed_grade).__name__}"
+            )
+
+        if self.proposed_confidence_cap is not None:
+            if not _is_real_number(self.proposed_confidence_cap):
+                raise TypeError(
+                    "proposed_confidence_cap must be a finite int or float, "
+                    f"got {type(self.proposed_confidence_cap).__name__}"
+                )
+            conf = float(self.proposed_confidence_cap)
+            if not math.isfinite(conf) or conf < 0.0 or conf > 1.0:
+                raise ValueError(
+                    f"proposed_confidence_cap must be finite and in [0.0, 1.0], got {conf}"
+                )
+            object.__setattr__(self, "proposed_confidence_cap", conf)
 
 
 @dataclass

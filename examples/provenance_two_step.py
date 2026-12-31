@@ -2,10 +2,10 @@
 
 Demonstrates:
 1. Step 1 (`build_gateway(..., include_provenance=True)`): a critic-verified RAG answer citing `[1]`
-   earns `cited_fact` at confidence `1.0`.
+   earns `cited` with `confidence_cap=1.0` (a fixed grade ceiling, not a measured probability).
 2. Wire serialization: `to_dict()` -> JSON -> `ProvenanceEnvelope.from_dict(...)`.
-3. Step 2 (downstream synthesis `Gateway`, no critic): passing `upstream_provenance=[restored]`
-   caps the downstream answer at `bounded_inference` (`<= 0.79`).
+3. Step 2 (downstream synthesis `Gateway`, no critic): passing `ProvenanceContext` with
+   `upstream_provenance=(restored,)` caps the downstream answer at `bounded_inference` (`<= 0.79`).
 4. Uncited / unsupported answer: grades `abstained` (`0.0`) with `answer_accepted=False`.
 
 Trust boundary: `ProvenanceEnvelope` is unsigned in-boundary metadata. Only pass
@@ -21,14 +21,14 @@ from ballast.core.epistemic import DEFAULT_CORPUS_DIR, CorpusIndex
 from ballast.core.testing import FakeLLMClient
 from ballast.core.trace import Trace
 from ballast.gateway.gateway import Gateway
-from ballast.gateway.types import Answer, ProvenanceEnvelope
+from ballast.gateway.types import Answer, ProvenanceContext, ProvenanceEnvelope
 from ballast.rag.ask import build_gateway
 
 
 def main() -> None:
     settings = Settings.offline()
 
-    # Step 1: grounded RAG answer citing [1], approved by the pipeline critic -> cited_fact (1.0).
+    # Step 1: grounded RAG answer citing [1], approved by the pipeline critic -> cited (1.0).
     step1_client = FakeLLMClient(
         [
             '{"relevant_indices": [0]}',
@@ -47,7 +47,7 @@ def main() -> None:
 
     print(
         f"step1: grade={step1.provenance.grade.name.lower()} "
-        f"confidence={step1.provenance.confidence:.2f} "
+        f"confidence_cap={step1.provenance.confidence_cap:.2f} "
         f"accepted={step1.provenance.answer_accepted} "
         f"cited={list(step1.provenance.cited_chunk_ids)}"
     )
@@ -73,13 +73,13 @@ def main() -> None:
     )
     step2 = step2_gateway.process(
         "Summarize step 1 for a brief note",
-        upstream_provenance=[restored],
+        provenance_context=ProvenanceContext(upstream_provenance=(restored,)),
     )
     assert step2.provenance is not None
 
     print(
         f"step2: grade={step2.provenance.grade.name.lower()} "
-        f"confidence={step2.provenance.confidence:.2f} "
+        f"confidence_cap={step2.provenance.confidence_cap:.2f} "
         f"hop_depth={step2.provenance.hop_depth} "
         f"accepted={step2.provenance.answer_accepted}"
     )
@@ -103,7 +103,7 @@ def main() -> None:
 
     print(
         f"uncited: grade={uncited.provenance.grade.name.lower()} "
-        f"confidence={uncited.provenance.confidence:.2f} "
+        f"confidence_cap={uncited.provenance.confidence_cap:.2f} "
         f"accepted={uncited.provenance.answer_accepted}"
     )
 

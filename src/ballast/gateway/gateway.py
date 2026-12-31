@@ -5,15 +5,20 @@ allow, block (short-circuit to a typed fallback), or modify the request/answer. 
 recorded in an audit trail so you can see what was blocked, redacted, or rewritten and which rule.
 
 Callers may optionally opt into epistemic provenance (`include_provenance=True` or passing
-`upstream_provenance`) to attach a monotone `ProvenanceEnvelope` to `GatewayResponse.provenance`.
+`provenance_context`) to attach a monotone `ProvenanceEnvelope` to `GatewayResponse.provenance`.
 When not opted in, `Gateway.process()` behaves identically to the sequential baseline with
 `provenance=None`.
+
+Provenance limits to keep in mind: `confidence_cap` is a fixed limit for each grade (`cited` 1.0,
+`bounded_inference` 0.79, `hypothesis` 0.49, `abstained` 0.0), not a measured probability; nobody
+checks which cited source supports which individual sentence; a refusal with unusual wording can be
+missed; setting `Answer.critic_supported=True` vouches for the answer; and a `cited` answer can
+still be wrong.
 """
 
 from __future__ import annotations
 
 import logging
-import math
 import re
 from collections.abc import Callable, Iterable, Sequence
 from typing import Protocol
@@ -33,6 +38,7 @@ from ballast.gateway.types import (
     AuditEntry,
     GatewayResponse,
     HookResult,
+    ProvenanceContext,
     ProvenanceEnvelope,
     Request,
     sha256_text,
@@ -50,12 +56,28 @@ __all__ = [
     "MAX_LINEAGE_STEPS",
     "PostHook",
     "PreHook",
+    "ProvenanceContext",
     "ProvenanceEnvelope",
     "Request",
 ]
 
-# Matches inline 1-based numeric citation brackets such as [1], [2], [1, 2], or invalid [0]/[-1].
-_CITATION_BRACKET_RE = re.compile(r"\[(\s*-?\d+(?:\s*,\s*-?\d+)*\s*)\]")
+# Non-citation regions stripped before scanning prose for bracketed citation markers.
+_FENCED_CODE_RE = re.compile(r"```.*?```|~~~.*?~~~", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_MARKDOWN_LINK_RE = re.compile(r"!?\[[^\]]*\]\([^)\n]*\)")
+_MARKDOWN_REF_DEF_RE = re.compile(r"(?m)^\s*\[[^\]]+\]:\s*\S+[^\n]*$")
+_DOUBLE_QUOTED_RE = re.compile(r'"[^"\n]*"')
+_CURLY_DOUBLE_QUOTED_RE = re.compile(r"\u201c[^\u201d\n]*\u201d")
+_SINGLE_QUOTED_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:'[^\n]*?'(?![A-Za-z0-9])|\u2018[^\u2019\n]*?\u2019)"
+)
+
+# Bracketed marker classification on stripped prose.
+_BRACKET_RE = re.compile(r"\[([^\[\]]+)\]")
+_HAS_DIGIT_RE = re.compile(r"\d")
+_LONG_DIGIT_RUN_RE = re.compile(r"\d{7,}")
+_CLEAN_CITATION_RE = re.compile(r"^\s*-?\d{1,3}(?:\s*,\s*-?\d{1,3})*\s*$")
+_MEDIUM_INT_RE = re.compile(r"^\s*\d{4,6}\s*$")
 
 _ABSTENTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
@@ -112,13 +134,86 @@ def _is_abstention_text(text: str) -> bool:
     return any(pattern.search(normalized) for pattern in _ABSTENTION_PATTERNS)
 
 
-def _parse_citation_indices(text: str) -> list[int]:
-    """Extract all integer citation indices referenced in `[n]` / `[n, m]` markers in order."""
-    indices: list[int] = []
-    for match in _CITATION_BRACKET_RE.finditer(text):
-        for token in match.group(1).split(","):
-            indices.append(int(token.strip()))
-    return indices
+def _strip_non_citation_regions(text: str) -> str:
+    """Mask code blocks, inline code, markdown links/refs, and quoted spans before marker scan."""
+    masked = _FENCED_CODE_RE.sub(" ", text)
+    masked = _INLINE_CODE_RE.sub(" ", masked)
+    masked = _MARKDOWN_LINK_RE.sub(" ", masked)
+    masked = _MARKDOWN_REF_DEF_RE.sub(" ", masked)
+    masked = _DOUBLE_QUOTED_RE.sub(" ", masked)
+    masked = _CURLY_DOUBLE_QUOTED_RE.sub(" ", masked)
+    masked = _SINGLE_QUOTED_RE.sub(" ", masked)
+    return masked
+
+
+def _scan_citation_markers(
+    text: str,
+    supplied_ids: tuple[str, ...],
+    corpus_index: CorpusIndex,
+) -> tuple[tuple[str, ...], bool, bool]:
+    """Scan prose brackets and return `(cited_chunk_ids, has_invalid_citation, has_unreadable)`.
+
+    - Non-digit brackets (`[sic]`, `[note]`) are ignored.
+    - Clean 1-to-3-digit lists (`[1]`, `[1, 2]`, `[0]`, `[9]`) must map to verified supplied chunks;
+      out-of-range or unverified indices set `has_invalid_citation=True` (fail closed to abstained).
+    - Digit runs longer than 6 digits are never passed to `int()` and set `has_unreadable=True`.
+    - 4-to-6-digit integers above the supplied chunk count (`[2008]`) and mixed-digit brackets
+      (`[1-9]`, `[1-2]`, `[Source 9]`, `[Source 1]`, `[9; 10]`, `[p. 4]`) set `has_unreadable=True`.
+    """
+    prose = _strip_non_citation_regions(text)
+    has_invalid = False
+    has_unreadable = False
+    cited_ordered: list[str] = []
+    seen_cited: set[str] = set()
+
+    for match in _BRACKET_RE.finditer(prose):
+        inner = match.group(1)
+        if not _HAS_DIGIT_RE.search(inner):
+            continue
+        if _LONG_DIGIT_RUN_RE.search(inner):
+            has_unreadable = True
+            continue
+        if _CLEAN_CITATION_RE.match(inner):
+            for token in inner.split(","):
+                idx = int(token.strip())
+                if idx < 1 or idx > len(supplied_ids):
+                    has_invalid = True
+                    continue
+                cid = supplied_ids[idx - 1]
+                if not cid or cid not in corpus_index:
+                    has_invalid = True
+                    continue
+                if cid not in seen_cited:
+                    seen_cited.add(cid)
+                    cited_ordered.append(cid)
+            continue
+        if _MEDIUM_INT_RE.match(inner):
+            idx = int(inner.strip())
+            if 1 <= idx <= len(supplied_ids):
+                cid = supplied_ids[idx - 1]
+                if not cid or cid not in corpus_index:
+                    has_invalid = True
+                elif cid not in seen_cited:
+                    seen_cited.add(cid)
+                    cited_ordered.append(cid)
+            else:
+                has_unreadable = True
+            continue
+        has_unreadable = True
+
+    if has_invalid:
+        return (), True, has_unreadable
+    return tuple(cited_ordered), False, has_unreadable
+
+
+def _snapshot_supplied_ids(answer: Answer) -> tuple[str, ...]:
+    if answer.supplied_chunk_ids is not None:
+        return answer.supplied_chunk_ids
+    return tuple(
+        str(c.get("chunk_id", "")).strip()
+        for c in answer.citations
+        if isinstance(c, dict) and str(c.get("chunk_id", "")).strip()
+    )
 
 
 def _compact_lineage(
@@ -131,54 +226,18 @@ def _compact_lineage(
     return tuple(deduped), already_truncated
 
 
-def _normalize_upstream_provenance(
-    upstream_provenance: Sequence[ProvenanceEnvelope] | ProvenanceEnvelope | None,
-) -> list[ProvenanceEnvelope]:
-    if upstream_provenance is None:
-        return []
-    if isinstance(upstream_provenance, ProvenanceEnvelope):
-        return [upstream_provenance]
-    if isinstance(upstream_provenance, list | tuple):
-        out: list[ProvenanceEnvelope] = []
-        for item in upstream_provenance:
-            if not isinstance(item, ProvenanceEnvelope):
-                raise TypeError(
-                    "upstream_provenance items must be ProvenanceEnvelope instances, "
-                    f"got {type(item).__name__}"
-                )
-            out.append(item)
-        return out
-    raise TypeError(
-        "upstream_provenance must be a ProvenanceEnvelope or a list/tuple of "
-        f"ProvenanceEnvelope instances, got {type(upstream_provenance).__name__}"
-    )
-
-
-def _normalize_missing_axes(missing_axes: Sequence[str] | None) -> frozenset[str] | None:
-    if missing_axes is None:
-        return None
-    if not isinstance(missing_axes, list | tuple | set | frozenset):
-        raise TypeError(
-            "missing_axes must be a list, tuple, set, or frozenset of str, "
-            f"got {type(missing_axes).__name__}"
-        )
-    cleaned: set[str] = set()
-    for axis in missing_axes:
-        if not isinstance(axis, str):
-            raise TypeError(f"missing_axes items must be str, got {type(axis).__name__}")
-        stripped = axis.strip()
-        if not stripped:
-            raise ValueError("missing_axes items must be non-empty strings")
-        cleaned.add(stripped)
-    return frozenset(cleaned)
-
-
 class Gateway:
     """Ordered pre-hook -> handler -> post-hook pipeline with optional epistemic provenance.
 
-    When provenance is enabled, square-bracketed integers (`[1]`, `[1, 2]`) in answer text are
-    parsed as 1-based inline source citations against the turn's supplied chunks; non-positive,
-    out-of-range, or unverified markers fail closed to `abstained`.
+    When provenance is enabled, square-bracketed 1-to-3-digit integers (`[1]`, `[1, 2]`) in prose
+    outside code blocks, inline code, links, and quotes are parsed as 1-based inline source
+    citations against the turn's supplied chunks; non-positive, out-of-range, or unverified markers
+    fail closed to `abstained`, while unreadable digit markers (`[2008]`, `[1-2]`, `[Source 1]`)
+    stop at `bounded_inference` (`0.79`).
+
+    `confidence_cap` is a fixed limit for each grade, not a measured probability; nobody checks
+    which cited source supports which individual sentence; unusual refusals can be missed; and a
+    `cited` answer can still be wrong.
     """
 
     def __init__(
@@ -239,17 +298,11 @@ class Gateway:
     def _validate_provenance_inputs(
         self,
         *,
-        include_provenance: bool | None,
-        upstream_provenance: Sequence[ProvenanceEnvelope] | ProvenanceEnvelope | None,
-        corpus_index: CorpusIndex | None,
-        missing_axes: Sequence[str] | None,
-        claim_id: str | None,
-        actor: str | None,
-        proposed_grade: EpistemicGrade | None,
-        proposed_confidence: float | None,
+        include_provenance: bool,
+        provenance_context: ProvenanceContext | None,
     ) -> tuple[
         bool,
-        list[ProvenanceEnvelope],
+        tuple[ProvenanceEnvelope, ...],
         CorpusIndex | None,
         frozenset[str] | None,
         str | None,
@@ -258,56 +311,38 @@ class Gateway:
         float | None,
     ]:
         """Validate all provenance arguments fail-fast BEFORE any pre-hook or handler executes."""
-        if include_provenance is not None and not isinstance(include_provenance, bool):
+        if not isinstance(include_provenance, bool):
             raise TypeError(
-                f"include_provenance must be bool or None, got {type(include_provenance).__name__}"
+                f"include_provenance must be bool, got {type(include_provenance).__name__}"
             )
-        upstream_list = _normalize_upstream_provenance(upstream_provenance)
-        if corpus_index is not None and not isinstance(corpus_index, CorpusIndex):
+        if provenance_context is not None and not isinstance(provenance_context, ProvenanceContext):
             raise TypeError(
-                f"corpus_index must be CorpusIndex or None, got {type(corpus_index).__name__}"
+                "provenance_context must be ProvenanceContext or None, "
+                f"got {type(provenance_context).__name__}"
             )
-        local_missing = _normalize_missing_axes(missing_axes)
 
-        if claim_id is not None:
-            if not isinstance(claim_id, str):
-                raise TypeError(f"claim_id must be str or None, got {type(claim_id).__name__}")
-            if not claim_id.strip():
-                raise ValueError("claim_id must be a non-empty string")
-
+        ctx = provenance_context
+        want = self._include_provenance or include_provenance or (ctx is not None)
+        upstream: tuple[ProvenanceEnvelope, ...] = ()
+        ctx_index: CorpusIndex | None = None
+        local_missing: frozenset[str] | None = None
+        claim_id: str | None = None
         resolved_actor = self._provenance_actor
-        if actor is not None:
-            if not isinstance(actor, str):
-                raise TypeError(f"actor must be str or None, got {type(actor).__name__}")
-            if not actor.strip():
-                raise ValueError("actor must be a non-empty string")
-            resolved_actor = actor
+        proposed_grade: EpistemicGrade | None = None
+        proposed_conf: float | None = None
 
-        if proposed_grade is not None and not isinstance(proposed_grade, EpistemicGrade):
-            raise TypeError(
-                "proposed_grade must be EpistemicGrade or None, "
-                f"got {type(proposed_grade).__name__}"
-            )
+        if ctx is not None:
+            # ProvenanceContext.__post_init__ normalizes upstream_provenance and missing_axes.
+            upstream = tuple(ctx.upstream_provenance)  # type: ignore[arg-type]
+            ctx_index = ctx.corpus_index
+            local_missing = ctx.missing_axes  # type: ignore[assignment]
+            claim_id = ctx.claim_id
+            if ctx.actor is not None:
+                resolved_actor = ctx.actor
+            proposed_grade = ctx.proposed_grade
+            proposed_conf = ctx.proposed_confidence_cap
 
-        validated_conf: float | None = None
-        if proposed_confidence is not None:
-            if not isinstance(proposed_confidence, int | float) or isinstance(
-                proposed_confidence, bool
-            ):
-                raise TypeError(
-                    "proposed_confidence must be a finite int or float, "
-                    f"got {type(proposed_confidence).__name__}"
-                )
-            validated_conf = float(proposed_confidence)
-            if not math.isfinite(validated_conf) or validated_conf < 0.0 or validated_conf > 1.0:
-                raise ValueError(
-                    f"proposed_confidence must be finite and in [0.0, 1.0], got {validated_conf}"
-                )
-
-        want = (self._include_provenance if include_provenance is None else include_provenance) or (
-            upstream_provenance is not None
-        )
-        resolved_index = corpus_index if corpus_index is not None else self._corpus_index
+        resolved_index = ctx_index if ctx_index is not None else self._corpus_index
         if want and resolved_index is None:
             raise ValueError(
                 "include_provenance requires an explicit corpus_index "
@@ -316,13 +351,13 @@ class Gateway:
 
         return (
             want,
-            upstream_list,
+            upstream,
             resolved_index,
             local_missing,
             claim_id,
             resolved_actor,
             proposed_grade,
-            validated_conf,
+            proposed_conf,
         )
 
     def _resolve_provenance(
@@ -331,15 +366,18 @@ class Gateway:
         answer: Answer,
         blocked: bool,
         modified_by_post: bool,
+        pre_hook_supplied_ids: tuple[str, ...],
+        pre_hook_critic_supported: bool | None,
+        pre_hook_abstained: bool,
         audit: list[AuditEntry],
         want: bool,
-        upstream_list: list[ProvenanceEnvelope],
+        upstream_list: tuple[ProvenanceEnvelope, ...],
         resolved_index: CorpusIndex | None,
         local_missing: frozenset[str] | None,
         claim_id: str | None,
         resolved_actor: str,
         proposed_grade: EpistemicGrade | None,
-        proposed_confidence: float | None,
+        proposed_confidence_cap: float | None,
     ) -> ProvenanceEnvelope | None:
         if not want:
             return None
@@ -351,68 +389,47 @@ class Gateway:
             local_missing if local_missing is not None else frozenset()
         )
 
-        # Determine the ordered 1-based supplied sources for this turn.
-        if answer.supplied_chunk_ids is not None:
-            supplied_ids = answer.supplied_chunk_ids
-        else:
-            supplied_ids = tuple(
-                str(c.get("chunk_id", "")).strip()
-                for c in answer.citations
-                if isinstance(c, dict) and str(c.get("chunk_id", "")).strip()
-            )
-
-        # If a post-hook altered the shown answer after generation, the prior critic verdict no
-        # longer covers the shown text.
-        effective_critic: bool | None = None if modified_by_post else answer.critic_supported
+        # If a post-hook altered the shown answer (via modify_answer or in-place mutation), the
+        # prior critic verdict no longer covers the shown text.
+        critic_rejected = (pre_hook_critic_supported is False) and not modified_by_post
+        local_critic_supported = (
+            (pre_hook_critic_supported is True) and not modified_by_post and not blocked
+        )
         local_violations: list[str] = []
         if modified_by_post:
             local_violations.append("output_modified_by_post_hook")
 
-        # Parse [n] citation markers from the actual shown answer text and verify against the
-        # active corpus index.
-        marker_indices = _parse_citation_indices(shown_text)
-        has_invalid_citation = False
-        cited_ordered: list[str] = []
-        seen_cited: set[str] = set()
-        for idx in marker_indices:
-            if idx < 1 or idx > len(supplied_ids):
-                has_invalid_citation = True
-                continue
-            cid = supplied_ids[idx - 1]
-            if not cid or cid not in resolved_index:
-                has_invalid_citation = True
-                continue
-            if cid not in seen_cited:
-                seen_cited.add(cid)
-                cited_ordered.append(cid)
-
+        cited_tuple, has_invalid_citation, has_unreadable_marker = _scan_citation_markers(
+            shown_text, pre_hook_supplied_ids, resolved_index
+        )
         if has_invalid_citation:
             local_violations.append("invalid_citation")
-            cited_tuple: tuple[str, ...] = ()
-        else:
-            cited_tuple = tuple(cited_ordered)
 
+        has_verified_backing = any(cid in resolved_index for cid in pre_hook_supplied_ids) or bool(
+            upstream_list
+        )
         is_abstained = (
             blocked
-            or answer.abstained
-            or effective_critic is False
+            or pre_hook_abstained
+            or critic_rejected
             or _is_abstention_text(shown_text)
             or has_invalid_citation
-            or not cited_tuple
+            or (not cited_tuple and not (has_unreadable_marker and has_verified_backing))
         )
 
         if is_abstained:
             local_grade = EpistemicGrade.ABSTAINED
             local_conf = 0.0
             local_accepted = False
+            local_critic_supported = False
             cited_tuple = ()
-        elif effective_critic is True and not local_missing_set:
-            local_grade = EpistemicGrade.CITED_FACT
+        elif local_critic_supported and not local_missing_set and not has_unreadable_marker:
+            local_grade = EpistemicGrade.CITED
             local_conf = confidence_cap_for(local_grade)
             local_accepted = not modified_by_post
         else:
-            # Without an explicit passing critic verdict (or with unresolved missing axes),
-            # never grant CITED_FACT; stop at BOUNDED_INFERENCE (<= 0.79).
+            # Without an explicit passing critic verdict, with unresolved missing axes, or when
+            # unreadable digit markers appear, never grant CITED; stop at BOUNDED_INFERENCE (0.79).
             local_grade = EpistemicGrade.BOUNDED_INFERENCE
             local_conf = confidence_cap_for(local_grade)
             local_accepted = not modified_by_post
@@ -421,11 +438,14 @@ class Gateway:
             if proposed_grade is not None:
                 local_grade = EpistemicGrade(min(local_grade, proposed_grade))
                 local_conf = min(local_conf, confidence_cap_for(local_grade))
-            if proposed_confidence is not None:
-                local_conf = min(local_conf, proposed_confidence, confidence_cap_for(local_grade))
+            if proposed_confidence_cap is not None:
+                local_conf = min(
+                    local_conf, proposed_confidence_cap, confidence_cap_for(local_grade)
+                )
             if local_grade == EpistemicGrade.ABSTAINED:
                 local_conf = 0.0
                 cited_tuple = ()
+                local_critic_supported = False
             target_id = claim_id or f"{resolved_actor}-hop0"
             if local_violations:
                 note = f"hop0:{resolved_actor}:clamped({','.join(local_violations)})->{target_id}"
@@ -445,18 +465,23 @@ class Gateway:
                 claim_id=target_id,
                 statement=statement,
                 grade=local_grade,
-                confidence=min(local_conf, confidence_cap_for(local_grade)),
+                confidence_cap=min(local_conf, confidence_cap_for(local_grade)),
                 cited_chunk_ids=cited_tuple,
+                inherited_chunk_ids=(),
                 missing_axes=local_missing_set,
                 hop_depth=0,
                 lineage=lineage,
                 lineage_truncated=truncated,
                 answer_sha256=sha256_text(statement),
                 answer_accepted=local_accepted and local_grade != EpistemicGrade.ABSTAINED,
-                critic_supported=effective_critic,
+                critic_supported=local_critic_supported,
             )
 
         # Compose upstream envelopes through the epistemic semilattice, compacting lineage.
+        any_upstream_unaccepted = any(not u.answer_accepted for u in upstream_list)
+        any_upstream_not_critic = any(not u.critic_supported for u in upstream_list)
+        upstream_blocks_cited = any_upstream_unaccepted or any_upstream_not_critic
+
         upstream_truncated = any(u.lineage_truncated for u in upstream_list)
         upstream_epistemic = [u.to_epistemic_envelope() for u in upstream_list]
         upstream_met = (
@@ -466,6 +491,21 @@ class Gateway:
         )
         target_id = claim_id or upstream_met.claim_id
 
+        effective_local_grade = (
+            EpistemicGrade(min(local_grade, EpistemicGrade.BOUNDED_INFERENCE))
+            if upstream_blocks_cited
+            else local_grade
+        )
+        effective_local_conf = min(local_conf, confidence_cap_for(effective_local_grade))
+        effective_upstream_grade = (
+            EpistemicGrade(min(upstream_met.grade, EpistemicGrade.BOUNDED_INFERENCE))
+            if upstream_blocks_cited
+            else upstream_met.grade
+        )
+        effective_upstream_conf = min(
+            upstream_met.confidence_bound, confidence_cap_for(effective_upstream_grade)
+        )
+
         # Honest relays (unspecified overrides) stay within both upstream and local bounds.
         # Explicit caller overrides above upstream or local bounds are passed through so
         # laundering checks flag and clamp attempted amplification.
@@ -474,21 +514,23 @@ class Gateway:
             relay_proposed_conf = 0.0
         else:
             if proposed_grade is None:
-                relay_proposed_grade = EpistemicGrade(min(upstream_met.grade, local_grade))
+                relay_proposed_grade = EpistemicGrade(
+                    min(effective_upstream_grade, effective_local_grade)
+                )
             else:
                 relay_proposed_grade = proposed_grade
-                if proposed_grade > local_grade:
+                if proposed_grade > effective_local_grade:
                     local_violations.append("grade_amplification")
 
-            if proposed_confidence is None:
+            if proposed_confidence_cap is None:
                 relay_proposed_conf = min(
-                    upstream_met.confidence_bound,
-                    local_conf,
+                    effective_upstream_conf,
+                    effective_local_conf,
                     confidence_cap_for(relay_proposed_grade),
                 )
             else:
-                relay_proposed_conf = proposed_confidence
-                if proposed_confidence > local_conf:
+                relay_proposed_conf = proposed_confidence_cap
+                if proposed_confidence_cap > effective_local_conf:
                     local_violations.append("confidence_inflation")
 
         relay = relay_claim(
@@ -505,31 +547,40 @@ class Gateway:
         )
         relayed = relay.envelope
 
-        # Enforce local cap as well (e.g. local abstention or no-critic BOUNDED_INFERENCE cap).
-        enforced_grade = EpistemicGrade(min(relayed.grade, local_grade))
+        # Enforce both upstream-flag and local caps.
+        enforced_grade = EpistemicGrade(min(relayed.grade, effective_local_grade))
         enforced_cap = confidence_cap_for(enforced_grade)
-        enforced_conf = min(relayed.confidence_bound, local_conf, enforced_cap)
+        enforced_conf = min(relayed.confidence_bound, effective_local_conf, enforced_cap)
         if enforced_grade == EpistemicGrade.ABSTAINED:
             enforced_conf = 0.0
             final_cited: tuple[str, ...] = ()
+            final_inherited: tuple[str, ...] = ()
         else:
-            # Preserve citation order: cited chunks from this hop, plus valid upstream evidence if
-            # this hop carried verified citations.
-            merged_cited = list(cited_tuple)
-            for cid in sorted(relayed.evidence_chunk_ids):
-                if cid not in seen_cited:
-                    seen_cited.add(cid)
-                    merged_cited.append(cid)
-            final_cited = tuple(merged_cited)
+            final_cited = cited_tuple
+            inherited_ordered: list[str] = []
+            seen_inherited: set[str] = set()
+            for up in upstream_list:
+                for cid in (*up.cited_chunk_ids, *up.inherited_chunk_ids):
+                    if cid in resolved_index and cid not in seen_inherited:
+                        seen_inherited.add(cid)
+                        inherited_ordered.append(cid)
+            final_inherited = tuple(inherited_ordered)
 
         all_violations = list(dict.fromkeys([*relay.violations, *local_violations]))
         statement_changed = relayed.statement != statement
         final_accepted = (
             local_accepted
             and enforced_grade != EpistemicGrade.ABSTAINED
+            and not any_upstream_unaccepted
             and not statement_changed
             and not relay.laundering_blocked
             and not local_violations
+        )
+        final_critic_supported = (
+            local_critic_supported
+            and not upstream_blocks_cited
+            and enforced_grade != EpistemicGrade.ABSTAINED
+            and final_accepted
         )
 
         raw_lineage = list(relayed.lineage)
@@ -556,42 +607,30 @@ class Gateway:
             claim_id=relayed.claim_id,
             statement=relayed.statement,
             grade=enforced_grade,
-            confidence=enforced_conf,
+            confidence_cap=enforced_conf,
             cited_chunk_ids=final_cited,
+            inherited_chunk_ids=final_inherited,
             missing_axes=relayed.missing_axes,
             hop_depth=relayed.hop_depth,
             lineage=lineage,
             lineage_truncated=truncated,
             answer_sha256=sha256_text(relayed.statement),
             answer_accepted=final_accepted,
-            critic_supported=effective_critic,
+            critic_supported=final_critic_supported,
         )
 
     def _run_post(
         self, request: Request, answer: Answer, audit: list[AuditEntry]
-    ) -> tuple[Answer, HookResult | None, bool]:
-        """Run post-hooks; return (answer, first blocking result, modified_text)."""
-        modified_text = False
+    ) -> tuple[Answer, HookResult | None]:
+        """Run post-hooks; return (answer, first blocking result) without rebuilding Answer."""
         for post in self._post:
             result = post.check(request, answer)
             audit.append(AuditEntry("output", post.name, result.action, result.rule, result.reason))
             if result.action == "block":
-                return answer, result, modified_text
+                return answer, result
             if result.action == "modify" and result.answer is not None:
-                if result.answer.text != answer.text:
-                    modified_text = True
-                # Preserve pipeline supplied_chunk_ids / abstained if the post-hook rebuilt Answer.
-                updated = result.answer
-                if updated.supplied_chunk_ids is None and answer.supplied_chunk_ids is not None:
-                    updated = Answer(
-                        text=updated.text,
-                        citations=updated.citations,
-                        supplied_chunk_ids=answer.supplied_chunk_ids,
-                        critic_supported=None if modified_text else answer.critic_supported,
-                        abstained=answer.abstained,
-                    )
-                answer = updated
-        return answer, None, modified_text
+                answer = result.answer
+        return answer, None
 
     def _finalize_response(
         self,
@@ -599,20 +638,26 @@ class Gateway:
         answer: Answer,
         blocked: bool,
         modified_by_post: bool,
+        pre_hook_supplied_ids: tuple[str, ...],
+        pre_hook_critic_supported: bool | None,
+        pre_hook_abstained: bool,
         audit: list[AuditEntry],
         want: bool,
-        upstream_list: list[ProvenanceEnvelope],
+        upstream_list: tuple[ProvenanceEnvelope, ...],
         resolved_index: CorpusIndex | None,
         local_missing: frozenset[str] | None,
         claim_id: str | None,
         resolved_actor: str,
         proposed_grade: EpistemicGrade | None,
-        proposed_confidence: float | None,
+        proposed_confidence_cap: float | None,
     ) -> GatewayResponse:
         provenance = self._resolve_provenance(
             answer=answer,
             blocked=blocked,
             modified_by_post=modified_by_post,
+            pre_hook_supplied_ids=pre_hook_supplied_ids,
+            pre_hook_critic_supported=pre_hook_critic_supported,
+            pre_hook_abstained=pre_hook_abstained,
             audit=audit,
             want=want,
             upstream_list=upstream_list,
@@ -621,7 +666,7 @@ class Gateway:
             claim_id=claim_id,
             resolved_actor=resolved_actor,
             proposed_grade=proposed_grade,
-            proposed_confidence=proposed_confidence,
+            proposed_confidence_cap=proposed_confidence_cap,
         )
         self._record_audit(audit)
         return GatewayResponse(answer=answer, blocked=blocked, audit=audit, provenance=provenance)
@@ -630,14 +675,8 @@ class Gateway:
         self,
         question: str,
         *,
-        include_provenance: bool | None = None,
-        upstream_provenance: Sequence[ProvenanceEnvelope] | ProvenanceEnvelope | None = None,
-        corpus_index: CorpusIndex | None = None,
-        missing_axes: Sequence[str] | None = None,
-        claim_id: str | None = None,
-        actor: str | None = None,
-        proposed_grade: EpistemicGrade | None = None,
-        proposed_confidence: float | None = None,
+        include_provenance: bool = False,
+        provenance_context: ProvenanceContext | None = None,
     ) -> GatewayResponse:
         (
             want,
@@ -650,13 +689,7 @@ class Gateway:
             validated_conf,
         ) = self._validate_provenance_inputs(
             include_provenance=include_provenance,
-            upstream_provenance=upstream_provenance,
-            corpus_index=corpus_index,
-            missing_axes=missing_axes,
-            claim_id=claim_id,
-            actor=actor,
-            proposed_grade=proposed_grade,
-            proposed_confidence=proposed_confidence,
+            provenance_context=provenance_context,
         )
 
         audit: list[AuditEntry] = []
@@ -670,6 +703,9 @@ class Gateway:
                     answer=fallback.blocked_input(result.reason),
                     blocked=True,
                     modified_by_post=False,
+                    pre_hook_supplied_ids=(),
+                    pre_hook_critic_supported=None,
+                    pre_hook_abstained=True,
                     audit=audit,
                     want=want,
                     upstream_list=upstream_list,
@@ -678,26 +714,37 @@ class Gateway:
                     claim_id=validated_claim_id,
                     resolved_actor=resolved_actor,
                     proposed_grade=validated_grade,
-                    proposed_confidence=validated_conf,
+                    proposed_confidence_cap=validated_conf,
                 )
             if result.action == "modify" and result.request is not None:
                 request = result.request
 
         answer = self._handler(request.question, None)
-        answer, blocked, modified_by_post = self._run_post(request, answer, audit)
+        pre_hook_text = answer.text
+        pre_hook_supplied_ids = _snapshot_supplied_ids(answer)
+        pre_hook_critic_supported = answer.critic_supported
+        pre_hook_abstained = answer.abstained
+        answer, blocked = self._run_post(request, answer, audit)
 
         if blocked is not None:
             # GW-12: one corrected retry before falling back.
             correction = f"A prior answer was rejected ({blocked.rule}): {blocked.reason}. Fix it."
             audit.append(AuditEntry("output", "auto-retry", "retry", blocked.rule, correction))
             answer = self._handler(request.question, correction)
-            answer, blocked, modified_by_post = self._run_post(request, answer, audit)
+            pre_hook_text = answer.text
+            pre_hook_supplied_ids = _snapshot_supplied_ids(answer)
+            pre_hook_critic_supported = answer.critic_supported
+            pre_hook_abstained = answer.abstained
+            answer, blocked = self._run_post(request, answer, audit)
 
         if blocked is not None:
             return self._finalize_response(
                 answer=fallback.blocked_output(blocked.reason),
                 blocked=True,
                 modified_by_post=False,
+                pre_hook_supplied_ids=(),
+                pre_hook_critic_supported=None,
+                pre_hook_abstained=True,
                 audit=audit,
                 want=want,
                 upstream_list=upstream_list,
@@ -706,12 +753,17 @@ class Gateway:
                 claim_id=validated_claim_id,
                 resolved_actor=resolved_actor,
                 proposed_grade=validated_grade,
-                proposed_confidence=validated_conf,
+                proposed_confidence_cap=validated_conf,
             )
+
+        modified_by_post = answer.text != pre_hook_text
         return self._finalize_response(
             answer=answer,
             blocked=False,
             modified_by_post=modified_by_post,
+            pre_hook_supplied_ids=pre_hook_supplied_ids,
+            pre_hook_critic_supported=pre_hook_critic_supported,
+            pre_hook_abstained=pre_hook_abstained,
             audit=audit,
             want=want,
             upstream_list=upstream_list,
@@ -720,5 +772,5 @@ class Gateway:
             claim_id=validated_claim_id,
             resolved_actor=resolved_actor,
             proposed_grade=validated_grade,
-            proposed_confidence=validated_conf,
+            proposed_confidence_cap=validated_conf,
         )
