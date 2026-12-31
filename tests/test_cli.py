@@ -444,3 +444,191 @@ def test_guardrail_report_delegates_to_real_analytics(
     report = json.loads(out_json.read_text(encoding="utf-8"))
     assert report["runs"] == 0
     assert "wrote" in capsys.readouterr().out
+
+
+def _make_fake_provenance_module() -> types.ModuleType:
+    """Build a synthetic `ballast.provenance` module exposing `CorpusIndex.from_texts`."""
+    prov_mod = types.ModuleType("ballast.provenance")
+
+    class FakeProvenanceCorpusIndex:
+        def __init__(self, texts: dict[str, str]) -> None:
+            self.texts = dict(texts)
+
+        @classmethod
+        def from_texts(cls, texts: dict[str, str]) -> FakeProvenanceCorpusIndex:
+            return cls(texts)
+
+        def validate_chunk_ids(self, chunk_ids: list[str] | set[str]) -> frozenset[str]:
+            return frozenset(cid for cid in chunk_ids if cid not in self.texts)
+
+    prov_mod.CorpusIndex = FakeProvenanceCorpusIndex  # type: ignore[attr-defined]
+    return prov_mod
+
+
+def test_build_live_ask_gateway_wires_custom_corpus_provenance_and_txt_bridge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ballast.gateway.gateway as gw_mod
+    from ballast.core.testing import FakeLLMClient
+    from ballast.core.trace import Trace
+
+    corpus_dir = _write_mini_corpus(tmp_path / "custom_corpus")
+    (corpus_dir / "ops").mkdir()
+    (corpus_dir / "ops" / "runbook.txt").write_text(
+        "Pager runbook: fail over to warm standby when p95 latency exceeds 500ms.\n",
+        encoding="utf-8",
+    )
+
+    md_cid = "index_basics.md#0"
+    txt_cid = "ops/runbook.txt#0"
+    fake_index_mod = types.ModuleType("ballast.core.index")
+
+    @dataclass(frozen=True)
+    class FakeBuiltIndex:
+        bm25_chunks: tuple[tuple[str, str], ...] = (
+            (md_cid, "Diversification spreads investment risk across many holdings."),
+            (txt_cid, "Pager runbook: fail over to warm standby."),
+        )
+
+    def fake_build_index(path: Path, *, settings: Any, embedder: Any, store: Any) -> FakeBuiltIndex:
+        assert path == corpus_dir
+        return FakeBuiltIndex()
+
+    fake_index_mod.build_index = fake_build_index  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "ballast.core.index", fake_index_mod)
+    monkeypatch.setitem(sys.modules, "ballast.provenance", _make_fake_provenance_module())
+
+    captured: dict[str, Any] = {}
+
+    class ProvenanceAwareGateway(Gateway):
+        def __init__(
+            self,
+            handler: Any,
+            *,
+            pre_hooks: Any = (),
+            post_hooks: Any = (),
+            trace: Any = None,
+            corpus_index: Any = None,
+            include_provenance: bool = False,
+        ) -> None:
+            captured["corpus_index"] = corpus_index
+            captured["include_provenance"] = include_provenance
+            super().__init__(handler, pre_hooks=pre_hooks, post_hooks=post_hooks, trace=trace)
+
+    monkeypatch.setattr(gw_mod, "Gateway", ProvenanceAwareGateway)
+
+    settings = cli._build_settings(offline=True)
+    gw = cli._build_live_ask_gateway(
+        Trace(run_id="live-prov"),
+        settings,
+        base_client=FakeLLMClient(default="grounded"),
+        corpus_dir=corpus_dir,
+        policy_path=None,
+        include_provenance=True,
+    )
+    assert isinstance(gw, ProvenanceAwareGateway)
+    assert captured["include_provenance"] is True
+    assert captured["corpus_index"] is not None
+    assert captured["corpus_index"].validate_chunk_ids([md_cid, txt_cid]) == frozenset()
+    assert captured["corpus_index"].validate_chunk_ids([md_cid, txt_cid, "missing#9"]) == {
+        "missing#9"
+    }
+
+
+def test_build_live_ask_gateway_wires_custom_corpus_provenance_standalone_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ballast.gateway.gateway as gw_mod
+    from ballast.core.ingest import chunk_corpus
+    from ballast.core.testing import FakeLLMClient
+    from ballast.core.trace import Trace
+
+    corpus_dir = _write_mini_corpus(tmp_path / "standalone_corpus")
+    expected_ids = {c.chunk_id for c in chunk_corpus(corpus_dir)}
+    assert expected_ids
+
+    monkeypatch.setitem(sys.modules, "ballast.core.index", None)  # type: ignore[arg-type]
+    monkeypatch.setitem(sys.modules, "ballast.provenance", None)  # type: ignore[arg-type]
+
+    captured: dict[str, Any] = {}
+
+    class ProvenanceAwareGateway(Gateway):
+        def __init__(
+            self,
+            handler: Any,
+            *,
+            pre_hooks: Any = (),
+            post_hooks: Any = (),
+            trace: Any = None,
+            corpus_index: Any = None,
+            include_provenance: bool = False,
+        ) -> None:
+            captured["corpus_index"] = corpus_index
+            captured["include_provenance"] = include_provenance
+            super().__init__(handler, pre_hooks=pre_hooks, post_hooks=post_hooks, trace=trace)
+
+    monkeypatch.setattr(gw_mod, "Gateway", ProvenanceAwareGateway)
+
+    settings = cli._build_settings(offline=True)
+    cli._build_live_ask_gateway(
+        Trace(run_id="standalone-prov"),
+        settings,
+        base_client=FakeLLMClient(default="grounded"),
+        corpus_dir=corpus_dir,
+        policy_path=None,
+        include_provenance=True,
+    )
+    assert captured["include_provenance"] is True
+    assert captured["corpus_index"] is not None
+    assert captured["corpus_index"].validate_chunk_ids(expected_ids) == frozenset()
+    assert captured["corpus_index"].validate_chunk_ids([*expected_ids, "bogus#0"]) == {"bogus#0"}
+
+
+def test_ask_offline_wires_custom_corpus_index_when_gateway_supports_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import ballast.gateway.gateway as gw_mod
+    from ballast.core.ingest import chunk_corpus
+
+    corpus_dir = _write_mini_corpus(tmp_path / "offline_prov_corpus")
+    expected_ids = {c.chunk_id for c in chunk_corpus(corpus_dir)}
+    assert expected_ids
+
+    monkeypatch.setitem(sys.modules, "ballast.provenance", _make_fake_provenance_module())
+    captured: dict[str, Any] = {}
+
+    class ProvenanceAwareGateway(Gateway):
+        def __init__(
+            self,
+            handler: Any,
+            *,
+            pre_hooks: Any = (),
+            post_hooks: Any = (),
+            trace: Any = None,
+            corpus_index: Any = None,
+            include_provenance: bool = False,
+        ) -> None:
+            captured["corpus_index"] = corpus_index
+            captured["include_provenance"] = include_provenance
+            super().__init__(handler, pre_hooks=pre_hooks, post_hooks=post_hooks, trace=trace)
+
+    monkeypatch.setattr(gw_mod, "Gateway", ProvenanceAwareGateway)
+
+    rc = cli.main(
+        [
+            "ask",
+            "Why does diversification reduce risk?",
+            "--offline",
+            "--corpus",
+            str(corpus_dir),
+            "--provenance",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["blocked"] is False
+    assert captured["include_provenance"] is True
+    assert captured["corpus_index"] is not None
+    assert captured["corpus_index"].validate_chunk_ids(expected_ids) == frozenset()
+    assert captured["corpus_index"].validate_chunk_ids([*expected_ids, "bogus#0"]) == {"bogus#0"}

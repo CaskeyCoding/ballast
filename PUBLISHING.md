@@ -131,39 +131,36 @@ It runs the pull request's code next to the private terms.
 2. Run the full gate on `main`. It must print `local-ci PASSED`.
 3. Read through the whole tree once more for anything that should not be public.
 
-## Provisional 0.0.2 and 0.1.0 Release Candidates and `ballast-llm` PyPI Release Gate
+## Provisional `v0.1.0` Release Candidate and `ballast-llm` PyPI Release Gate
 
-> **Provisional groupings:** Both release-candidate groupings below are **provisional** pending
-> maintainer confirmation. Do not create git tags (`v0.0.2`, `v0.1.0`) or upload distributions to
-> PyPI until candidate-specific live evaluation passes AND Eric explicitly approves.
+> **Provisional release plan:** The consolidated `v0.1.0` release candidate below is
+> **provisional** pending maintainer confirmation and owner approval. Consolidating into a single
+> `v0.1.0` release candidate avoids duplicate paid evaluation runs. Do not create git tags
+> (`v0.1.0`) or upload `ballast-llm` distributions to PyPI until candidate-specific live evaluation
+> passes AND Eric explicitly approves.
 
-### Provisional `0.0.2` RC checklist
+### Consolidated provisional `v0.1.0` RC checklist (`ballast-llm` on PyPI)
 
+- [x] PR #42: Claude 5.5 default models and unusable-reply rejection (merged).
+- [x] PR #44: opt-in OpenAI GPT-6 provider (merged).
 - [ ] PR #31: package default `ballast/gateway/policy.yaml` in wheels.
 - [ ] PR #25 + index isolation: custom corpus directory support with isolated index state.
-- [ ] PR #28: Claude 5.5 default models and unusable-reply rejection.
 - [ ] K3.2 contributor checks + SEC-7 leak-scan documentation and enforcement.
-- [ ] W1-A: flexible user corpus (`.md`/`.txt`), configurable policy, and reusable `CorpusIndex`.
-- [ ] W1-B: retrieved-content injection defense, offline topicality, and post-rerank truncation/prefix sync.
-- [ ] Candidate-specific live evaluation evidence recorded for the `0.0.2` candidate commit and gate green (`local-ci PASSED`).
-- [ ] Explicit maintainer approval from Eric before tagging `v0.0.2`.
-
-### Provisional `0.1.0` RC checklist (`ballast-llm` on PyPI)
-
-- [ ] PR #30: opt-in OpenAI provider.
-- [ ] W1-C: async gateway, concurrent independent hooks, safe streaming, opt-in provenance, and stdio MCP server.
-- [ ] W2-A: env-first credentials, offline preset, and caching (held pending Opus paid-runner confirmation).
-- [ ] W2-B: opt-in Gemini provider.
-- [ ] W2-C: unified `ballast` CLI, `ballast-llm` PyPI packaging, and versioned install docs.
-- [ ] Wheel verification on the release candidate: `ballast_llm-*.whl` includes `ballast/cli.py`, `ballast/py.typed`, `ballast/gateway/policy.yaml`, and `ballast/mcp/server.py`, leaks no `tests/`, `eval/`, `corpus/`, or private files, and passes offline CLI (`ballast --version`, `ballast guard`, `ballast mcp --offline`) and `PolicyGuard.from_yaml()` smoke checks from a fresh install outside the checkout.
-- [ ] Candidate-specific live evaluation evidence recorded for the `0.1.0` candidate commit and gate green (`local-ci PASSED`).
+- [ ] W1-A (#32): flexible user corpus (`.md`/`.txt`), configurable policy, and reusable `CorpusIndex`.
+- [ ] W1-B (#34): retrieved-content injection defense, offline topicality, and post-rerank truncation/prefix sync.
+- [ ] W1-C (#33): async gateway, concurrent independent hooks, safe streaming, opt-in provenance, and stdio MCP server.
+- [ ] W2-A (#37): env-first credentials, offline preset, and caching (**held** pending verified isolated paid-runner invocation via `isolated_runner_env` and AWS OpenAI key confirmation).
+- [ ] W2-B (#35): opt-in Gemini provider.
+- [ ] W2-C (#36): unified `ballast` CLI, `ballast-llm` PyPI packaging, and versioned install docs.
+- [ ] Wheel verification on the consolidated `v0.1.0` release candidate: `ballast_llm-*.whl` includes `ballast/cli.py`, `ballast/py.typed`, `ballast/gateway/policy.yaml`, and `ballast/mcp/server.py`, leaks no `tests/`, `eval/`, `corpus/`, or private files, and passes offline CLI (`ballast --version`, `ballast guard`, `ballast mcp --offline`) and `PolicyGuard.from_yaml()` smoke checks from a fresh install outside the checkout.
+- [ ] Candidate-specific live evaluation evidence recorded for the consolidated `v0.1.0` candidate commit and gate green (`local-ci PASSED`).
 - [ ] Explicit maintainer approval from Eric before tagging `v0.1.0` or uploading `ballast-llm` to PyPI.
 
 ### Mandatory release-gate rule
 
-- **Candidate-specific live evaluation evidence is required for every release candidate** within
-  existing approval and spending gates. Changes that modify quarantine, ranking, or prompt context
-  (such as W1-B) are answer-affecting and **cannot** rely on prior evaluation runs from earlier
-  commits.
-- **Git tags (`v0.0.2`, `v0.1.0`) and PyPI uploads (`ballast-llm`) remain strictly held** until
-  candidate-specific live evaluation passes AND Eric approves.
+- **Candidate-specific live evaluation evidence is required for the `v0.1.0` release candidate**
+  within existing approval and spending gates. Changes that modify quarantine, ranking, or prompt
+  context (such as W1-B) are answer-affecting and **cannot** rely on prior evaluation runs from
+  earlier commits.
+- **Git tags (`v0.1.0`) and PyPI uploads (`ballast-llm`) remain strictly held** until
+  candidate-specific live evaluation passes AND Eric explicitly approves.

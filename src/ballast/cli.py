@@ -387,6 +387,76 @@ def _invoke_gateway(
     return response, deltas
 
 
+def _load_corpus_chunks(
+    corpus_dir: Path,
+    settings: Settings,
+    *,
+    embedder: Any,
+    store: Any,
+) -> list[tuple[str, str]]:
+    """Index `corpus_dir` into `store` and return `(chunk_id, text)` pairs.
+
+    Bridges `ballast.core.index.build_index` (`bm25_chunks`) when installed so `.txt` user docs
+    are included alongside `.md` docs; falls back to `ballast.core.ingest` standalone.
+    """
+    from ballast.core.ingest import build_index as ingest_build_index
+    from ballast.core.ingest import chunk_corpus
+
+    try:
+        index_mod = importlib.import_module("ballast.core.index")
+    except ModuleNotFoundError:
+        index_mod = None
+
+    index_builder = getattr(index_mod, "build_index", None) if index_mod is not None else None
+    if callable(index_builder):
+        index_obj = index_builder(
+            corpus_dir,
+            settings=settings,
+            embedder=embedder,
+            store=store,
+        )
+        bm25_chunks = getattr(index_obj, "bm25_chunks", None)
+        if bm25_chunks is not None:
+            return [(str(cid), str(txt)) for cid, txt in bm25_chunks]
+        return [(c.chunk_id, c.text) for c in chunk_corpus(corpus_dir)]
+
+    ingest_build_index(corpus_dir, embedder, store=store)
+    return [(c.chunk_id, c.text) for c in chunk_corpus(corpus_dir)]
+
+
+def _build_provenance_corpus_index(pairs: Sequence[tuple[str, str]]) -> Any | None:
+    """Build a provenance `CorpusIndex` from `(chunk_id, text)` pairs when supported."""
+    chunk_map = dict(pairs)
+    for mod_name in ("ballast.provenance", "ballast.core.epistemic"):
+        try:
+            mod = importlib.import_module(mod_name)
+        except ModuleNotFoundError:
+            continue
+        corpus_index_cls = getattr(mod, "CorpusIndex", None)
+        from_texts = getattr(corpus_index_cls, "from_texts", None)
+        if callable(from_texts):
+            return from_texts(chunk_map)
+    return None
+
+
+def _gateway_provenance_kwargs(
+    gateway_cls: type[Any],
+    *,
+    pairs: Sequence[tuple[str, str]],
+    include_provenance: bool,
+) -> dict[str, Any]:
+    """Return optional provenance kwargs accepted by `gateway_cls.__init__`."""
+    sig = inspect.signature(gateway_cls)
+    kwargs: dict[str, Any] = {}
+    if "corpus_index" in sig.parameters and pairs:
+        prov_index = _build_provenance_corpus_index(pairs)
+        if prov_index is not None:
+            kwargs["corpus_index"] = prov_index
+    if "include_provenance" in sig.parameters:
+        kwargs["include_provenance"] = include_provenance
+    return kwargs
+
+
 def _build_live_ask_gateway(
     trace: Trace,
     settings: Settings,
@@ -398,8 +468,7 @@ def _build_live_ask_gateway(
 ) -> Gateway:
     from ballast.core.cost import CostMeter
     from ballast.core.embed import get_embedder
-    from ballast.core.ingest import CORPUS_DIR, chunk_corpus
-    from ballast.core.ingest import build_index as ingest_build_index
+    from ballast.core.ingest import CORPUS_DIR
     from ballast.core.store import get_store
     from ballast.core.trace import MeteredClient
     from ballast.gateway.compose import HookContext, compose_pre
@@ -421,8 +490,11 @@ def _build_live_ask_gateway(
             kwargs["policy_path"] = policy_path
         else:
             can_delegate = False
-    if include_provenance and "include_provenance" in sig.parameters:
-        kwargs["include_provenance"] = True
+    if include_provenance:
+        if "include_provenance" in sig.parameters:
+            kwargs["include_provenance"] = True
+        elif "corpus_index" in inspect.signature(Gateway).parameters:
+            can_delegate = False
 
     if can_delegate:
         return build_gateway(trace, **kwargs)
@@ -430,8 +502,7 @@ def _build_live_ask_gateway(
     client = MeteredClient(base_client, CostMeter(settings.run_budget_usd), trace)
     embedder = get_embedder(settings.embedder, model_name=settings.embed_model)
     store = get_store(settings.vector_store, chroma_dir=settings.chroma_dir)
-    ingest_build_index(corpus_dir, embedder, store=store)
-    pairs = [(c.chunk_id, c.text) for c in chunk_corpus(corpus_dir)]
+    pairs = _load_corpus_chunks(corpus_dir, settings, embedder=embedder, store=store)
     registry = _build_model_registry(settings)
     graph = build_pipeline(
         settings, client, registry, trace, store=store, embedder=embedder, chunks=pairs
@@ -442,12 +513,20 @@ def _build_live_ask_gateway(
         return Answer(text=result["answer"], citations=result.get("citations", []))
 
     ctx = HookContext(client, registry, settings)
-    return Gateway(
+    gw_kwargs = _gateway_provenance_kwargs(
+        Gateway,
+        pairs=pairs,
+        include_provenance=include_provenance,
+    )
+    gateway_ctor: Any = Gateway
+    gateway: Gateway = gateway_ctor(
         handler,
         pre_hooks=compose_pre(settings.pre_hooks, ctx),
         post_hooks=_compose_post_hooks(settings, ctx, policy_path=policy_path),
         trace=trace,
+        **gw_kwargs,
     )
+    return gateway
 
 
 def _cmd_guard(args: argparse.Namespace) -> int:
@@ -539,7 +618,6 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
 def _cmd_ask(args: argparse.Namespace) -> int:
     from ballast.core.config import ModelRegistry
     from ballast.core.embed import get_embedder
-    from ballast.core.ingest import build_index as ingest_build_index
     from ballast.core.store import get_store
     from ballast.core.testing import FakeLLMClient
     from ballast.core.trace import Trace
@@ -569,13 +647,23 @@ def _cmd_ask(args: argparse.Namespace) -> int:
                 print(f"error: {exc}", file=sys.stderr)
                 return 1
 
+        offline_embedder: Any = None
+        offline_store: Any = None
+        offline_pairs: list[tuple[str, str]] = []
+        if corpus_dir is not None:
+            offline_embedder = get_embedder(settings.embedder, model_name=settings.embed_model)
+            offline_store = get_store("memory", chroma_dir=settings.chroma_dir)
+            offline_pairs = _load_corpus_chunks(
+                corpus_dir,
+                settings,
+                embedder=offline_embedder,
+                store=offline_store,
+            )
+
         def offline_handler(question: str, _correction: str | None) -> Answer:
             citations: list[dict[str, str]] = []
-            if corpus_dir is not None:
-                embedder = get_embedder(settings.embedder, model_name=settings.embed_model)
-                store = get_store("memory", chroma_dir=settings.chroma_dir)
-                ingest_build_index(corpus_dir, embedder, store=store)
-                for hit in store.search(embedder.embed(question), k=3):
+            if offline_store is not None and offline_embedder is not None:
+                for hit in offline_store.search(offline_embedder.embed(question), k=3):
                     chunk = hit.chunk
                     citations.append(
                         {
@@ -593,11 +681,18 @@ def _cmd_ask(args: argparse.Namespace) -> int:
                 citations=citations,
             )
 
-        gateway = Gateway(
+        gw_kwargs = _gateway_provenance_kwargs(
+            Gateway,
+            pairs=offline_pairs,
+            include_provenance=args.provenance,
+        )
+        gateway_ctor: Any = Gateway
+        gateway: Gateway = gateway_ctor(
             offline_handler,
             pre_hooks=compose_pre(settings.pre_hooks, ctx),
             post_hooks=post_hooks,
             trace=trace,
+            **gw_kwargs,
         )
     else:
         assert corpus_dir is not None
