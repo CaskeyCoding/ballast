@@ -111,7 +111,10 @@ def retrieve_node(state: RAGState, *, retriever: RetrieverLike, k: int, trace: T
         else:
             docs = retriever.retrieve(state["question"], k=k)
     except Exception as exc:  # noqa: BLE001 - any retrieval failure degrades to fallback
-        return _node_failure(trace, "retrieve", exc)
+        failure = _node_failure(trace, "retrieve", exc)
+        if state.get("documents") and not state.get("retries"):
+            failure["documents"] = []  # left from the previous turn, so not sources for this one
+        return failure
 
     reranked = _uses_reranker(retriever)
     trace.record_node("retrieve", f"{len(docs)} chunks")
@@ -188,6 +191,8 @@ def grade_documents_node(
     documents = state.get("documents", [])
     if not documents:
         empty_update: RAGState = {"documents": []}
+        if state.get("failed") and not state.get("retries"):  # no new sources: keep the prefix
+            return empty_update
         reconciled = _reconcile_prefix_chunk_ids(state, [])
         if reconciled is not None:
             empty_update["prefix_chunk_ids"] = reconciled
