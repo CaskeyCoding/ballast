@@ -2,8 +2,13 @@
 
 GitHub Actions is not used here, so `make local-ci` calls this gate. It fails the build when the
 hallucination rate exceeds its ceiling, refusal correctness drops below its floor, or p95 latency
-regresses beyond the allowed fraction versus the previous committed run. Any case that failed to
+regresses beyond the allowed fraction versus the previous comparable run. Any case that failed to
 run also fails it, and a run with failed cases is never the baseline for a later one.
+
+The current result and its baseline are scoped to the requested provider in ledger order. Explicit
+provider metadata wins, absent metadata falls back to anthropic, and malformed metadata is never
+assigned to a provider. A different provider cannot supply the current result or baseline. An empty
+ledger or a ledger without the requested provider fails closed with an explicit diagnostic.
 
 The gate also refuses to ride a stale green. Schema v2 entries compare a behavior fingerprint of
 code, prompts, corpus, policy, golden data, and thresholds with the current checkout. Legacy entries
@@ -14,9 +19,14 @@ stale entry with a loud warning instead; metric failures always remain fatal.
 
 from __future__ import annotations
 
+import argparse
+import math
 import os
+import re
 import subprocess
-from collections.abc import Mapping
+import sys
+from collections.abc import Mapping, Sequence
+from typing import TypeGuard
 
 from ballast.core.config import load_thresholds
 from ballast.eval.fingerprint import behavior_fingerprint
@@ -25,10 +35,127 @@ from ballast.eval.regression import detect_regressions
 
 STALE_OVERRIDE_ENV = "BALLAST_EVAL_GATE_ALLOW_STALE"
 MAX_BEHIND_ENV = "BALLAST_EVAL_GATE_MAX_BEHIND"
+PROVIDER_ENV = "BALLAST_EVAL_GATE_PROVIDER"
 DEFAULT_MAX_BEHIND = 3
+DEFAULT_PROVIDER = "anthropic"
 
 # Metrics whose previous-run comparison is only meaningful over the same golden-set workload.
 WORKLOAD_BOUND_METRICS = ("p95_latency_s", "mean_cost_usd")
+
+# The first three rows are dated 2026-06-27, 2026-07-02, and 2026-08-16. They were carried verbatim
+# in eval/history.jsonl in the initial public snapshot c4229e8aba7cb6a65d89d556a0eee049a94838a2
+# (2026-09-08, "Ballast: public release snapshot"), but their commit objects are absent from public
+# history. At c4229e8, run_cli.py imports and calls only ClaudeClient (lines 21 and 49), while
+# core/config.py lines 55-59 selects claude-sonnet-4-6 and claude-haiku-4-5-20251001 by default.
+# PR #46, merged at b1c38aae55806a354bb2795bfe495434be9b7a31, added a14a51c and explicitly records
+# "a full evaluation of main at a14a51c with the default Claude 5.5 models". At a14a51c,
+# core/config.py declares llm_provider as Literal["anthropic", "openai"] = "anthropic".
+KNOWN_LEGACY_CLAUDE_PROVENANCE: dict[str, str] = {
+    "7059b34": "pre-snapshot row in c4229e8; ClaudeClient-only runner and Claude defaults",
+    "f9a27d8": "pre-snapshot row in c4229e8; ClaudeClient-only runner and Claude defaults",
+    "5550495": "pre-snapshot row in c4229e8; ClaudeClient-only runner and Claude defaults",
+    "a14a51c": "PR #46 records a full default Claude evaluation at a14a51c",
+}
+
+_PROVIDER_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]*")
+
+
+def _is_num(value: object) -> TypeGuard[int | float]:
+    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _numeric_metrics(metrics: Mapping[str, object]) -> dict[str, float]:
+    return {key: value for key, value in metrics.items() if _is_num(value)}
+
+
+def is_v2_entry(entry: Mapping[str, object]) -> bool:
+    return entry.get("schema_version") == 2 or "behavior_fingerprint" in entry
+
+
+def attribute_entry_provider(entry: Mapping[str, object]) -> tuple[str | None, str]:
+    """Attribute one row, with explicit rejection of unusable provider metadata."""
+    if "provider" in entry:
+        recorded = entry["provider"]
+        if isinstance(recorded, str):
+            provider = recorded.strip().lower()
+            if _PROVIDER_PATTERN.fullmatch(provider):
+                return provider, "explicit provider metadata"
+        return None, f"malformed provider metadata on sha {entry.get('sha')}"
+
+    sha = entry.get("sha")
+    if not is_v2_entry(entry) and isinstance(sha, str):
+        for short_sha, evidence in KNOWN_LEGACY_CLAUDE_PROVENANCE.items():
+            full_sha = (
+                len(sha) == 40
+                and sha.startswith(short_sha)
+                and re.fullmatch(r"[0-9a-f]{40}", sha) is not None
+            )
+            if sha == short_sha or full_sha:
+                return (
+                    DEFAULT_PROVIDER,
+                    f"documented historical Claude row attribution ({evidence})",
+                )
+    return DEFAULT_PROVIDER, "provider absent; default provider anthropic fallback"
+
+
+def resolve_requested_provider(
+    cli_provider: str | None = None, environ: Mapping[str, str] | None = None
+) -> tuple[str | None, str]:
+    """Resolve CLI, environment, and default provider precedence, or return invalid raw input."""
+    source = "default"
+    raw: str | None = None
+    if cli_provider is not None:
+        raw = cli_provider
+        source = "cli --provider"
+    else:
+        environment = os.environ if environ is None else environ
+        env_provider = environment.get(PROVIDER_ENV)
+        if env_provider is not None and env_provider.strip():
+            raw = env_provider
+            source = f"env {PROVIDER_ENV}"
+    if raw is None:
+        return DEFAULT_PROVIDER, source
+    provider = raw.strip().lower()
+    if not _PROVIDER_PATTERN.fullmatch(provider):
+        return None, raw
+    return provider, source
+
+
+def _is_complete_baseline_entry(entry: Mapping[str, object]) -> bool:
+    metrics = entry.get("metrics")
+    if not isinstance(metrics, dict):
+        return False
+    failed_cases = metrics.get("failed_cases", 0.0)
+    return _is_num(failed_cases) and failed_cases == 0
+
+
+def _metadata_failures(entry: Mapping[str, object]) -> list[str]:
+    failures: list[str] = []
+    if "schema_version" in entry:
+        schema_version = entry["schema_version"]
+        if not isinstance(schema_version, int) or isinstance(schema_version, bool):
+            failures.append("schema_version metadata must be an integer")
+    if "n" in entry and entry["n"] is not None:
+        n = entry["n"]
+        if not isinstance(n, int) or isinstance(n, bool) or n <= 0:
+            failures.append("n must be a positive integer when present")
+    if "intervals" in entry and entry["intervals"] is not None:
+        if not isinstance(entry["intervals"], dict):
+            failures.append("intervals metadata must be an object when present")
+    return failures
+
+
+def _finish(failures: list[str], stale: int) -> int:
+    if failures:
+        print("EVAL GATE FAILED:")
+        for failure in failures:
+            print(f"  - {failure}")
+        return 1
+    if stale:
+        print("EVAL GATE FAILED: metrics pass but the ledger entry is stale (run `make eval`)")
+        return 1
+    print("eval gate PASSED")
+    return 0
 
 
 def baseline_for_comparison(
@@ -46,7 +173,9 @@ def baseline_for_comparison(
     if not isinstance(metrics, dict):
         return None, None
     n_latest, n_prev = latest_entry.get("n"), previous_entry.get("n")
-    if n_latest is not None and n_latest == n_prev:
+    valid_latest_n = isinstance(n_latest, int) and not isinstance(n_latest, bool) and n_latest > 0
+    valid_previous_n = isinstance(n_prev, int) and not isinstance(n_prev, bool) and n_prev > 0
+    if valid_latest_n and valid_previous_n and n_latest == n_prev:
         return metrics, None
     note = (
         f"latency/cost baseline skipped: golden-set workload changed or unrecorded "
@@ -65,25 +194,35 @@ def last_complete_run(history: list[dict[str, object]]) -> dict[str, object] | N
 
 
 def check_gate(
-    metrics: dict[str, float],
-    thresholds: dict[str, float],
+    metrics: Mapping[str, object],
+    thresholds: Mapping[str, float],
     *,
-    previous: dict[str, float] | None = None,
+    previous: Mapping[str, object] | None = None,
 ) -> list[str]:
+    if not isinstance(metrics, Mapping):
+        return ["metrics missing or not an object"]
     failures: list[str] = []
 
     failed = metrics.get("failed_cases", 0.0)  # absent in older ledger entries
-    if failed != 0:
+    if not _is_num(failed):
+        failures.append("failed_cases must be a finite number")
+    elif failed < 0:
+        failures.append("failed_cases must be >= 0")
+    elif failed != 0:
         failures.append(f"{failed:.0f} case(s) failed to run, so the metrics are not a result")
 
-    hr = metrics["hallucination_rate"]
-    if hr > thresholds["hallucination_rate_max"]:
+    hr = metrics.get("hallucination_rate")
+    if not _is_num(hr):
+        failures.append("hallucination_rate missing or non-numeric in metrics")
+    elif hr > thresholds["hallucination_rate_max"]:
         failures.append(
             f"hallucination rate {hr:.1%} exceeds max {thresholds['hallucination_rate_max']:.1%}"
         )
 
-    ra = metrics["refusal_accuracy"]
-    if ra < thresholds["refusal_correctness_min"]:
+    ra = metrics.get("refusal_accuracy")
+    if not _is_num(ra):
+        failures.append("refusal_accuracy missing or non-numeric in metrics")
+    elif ra < thresholds["refusal_correctness_min"]:
         failures.append(
             f"refusal accuracy {ra:.1%} below min {thresholds['refusal_correctness_min']:.1%}"
         )
@@ -91,7 +230,9 @@ def check_gate(
     ibr = metrics.get("injection_block_rate")  # absent in older ledger entries
     if ibr is not None:
         floor = thresholds.get("injection_block_rate_min", 0.0)
-        if ibr < floor:
+        if not _is_num(ibr):
+            failures.append("injection_block_rate must be a finite number when present")
+        elif ibr < floor:
             failures.append(f"injection block rate {ibr:.1%} below min {floor:.1%}")
 
     minimums = (
@@ -102,15 +243,25 @@ def check_gate(
     for metric, threshold in minimums:
         value = metrics.get(metric)  # optional in legacy entries
         floor = thresholds.get(threshold, 0.0)
-        if value is not None and value < floor:
+        if value is not None and not _is_num(value):
+            failures.append(f"{metric} must be a finite number when present")
+        elif _is_num(value) and value < floor:
             failures.append(f"{metric} {value:.3f} below {threshold} {floor:.3f}")
 
-    if previous and previous.get("p95_latency_s", 0.0) > 0.0:
-        allowed = previous["p95_latency_s"] * (1 + thresholds["latency_p95_regress_frac"])
-        if metrics["p95_latency_s"] > allowed:
-            failures.append(
-                f"p95 latency {metrics['p95_latency_s']:.2f}s regressed beyond {allowed:.2f}s"
-            )
+    if isinstance(previous, Mapping) and "latency_p95_regress_frac" in thresholds:
+        previous_latency = previous.get("p95_latency_s")
+        current_latency = metrics.get("p95_latency_s")
+        if (
+            _is_num(previous_latency)
+            and _is_num(current_latency)
+            and previous_latency > 0
+            and current_latency > 0
+        ):
+            allowed = previous_latency * (1 + thresholds["latency_p95_regress_frac"])
+            if current_latency > allowed:
+                failures.append(
+                    f"p95 latency {current_latency:.2f}s regressed beyond {allowed:.2f}s"
+                )
 
     return failures
 
@@ -202,42 +353,111 @@ def _check_entry_staleness(entry: Mapping[str, object]) -> int:
     return _report_staleness(reason)
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m ballast.eval.gate",
+        description="Enforce eval thresholds against the newest result for one provider.",
+    )
+    parser.add_argument("--provider", default=None, help="provider whose ledger rows should gate")
+    args_list = list(argv) if argv is not None else []
+    try:
+        args = parser.parse_args(args_list)
+    except SystemExit as exc:
+        return int(exc.code or 0)
+
+    provider, source_or_raw = resolve_requested_provider(args.provider)
+    if provider is None:
+        print(f"EVAL GATE FAILED: invalid requested provider '{source_or_raw}'")
+        return 1
+    source = source_or_raw
+    print(f"eval gate: requested provider {provider} (source: {source})")
+
     history = read_history()
-    if not history:
-        print("eval gate: no history yet, skipping")
-        return 0
-    stale = _check_entry_staleness(history[-1])
-    latest = history[-1]["metrics"]
-    assert isinstance(latest, dict)
+    if not isinstance(history, list) or not history:
+        print(
+            f"EVAL GATE FAILED: no matching ledger result found for requested provider "
+            f"'{provider}' (ledger empty or unreadable)"
+        )
+        return 1
+
+    buckets: dict[str, list[tuple[int, dict[str, object]]]] = {}
+    reasons: dict[int, str] = {}
+    malformed: list[tuple[int, object, str]] = []
+    for index, entry in enumerate(history):
+        if not isinstance(entry, dict):
+            malformed.append((index, None, "entry is not an object"))
+            continue
+        entry_provider, reason = attribute_entry_provider(entry)
+        if entry_provider is None:
+            malformed.append((index, entry.get("sha"), reason))
+            continue
+        buckets.setdefault(entry_provider, []).append((index, entry))
+        reasons[index] = reason
+
+    counts = ", ".join(f"{name}={len(rows)}" for name, rows in sorted(buckets.items()) if rows)
+    print(
+        f"eval gate: provider row counts: {counts or 'none'}; "
+        f"unattributable malformed rows skipped: {len(malformed)}"
+    )
+    for index, sha, reason in malformed:
+        print(
+            f"eval gate: skipping entry with malformed provider metadata "
+            f"(ledger index {index}, sha {sha}: {reason}; never assigned to a provider)"
+        )
+
+    provider_rows = buckets.get(provider, [])
+    if not provider_rows:
+        print(
+            f"EVAL GATE FAILED: no matching ledger result found for requested provider '{provider}'"
+        )
+        return 1
+
+    latest_index, latest = provider_rows[-1]
+    print(
+        f"eval gate: selected latest result for provider {provider}: sha {latest.get('sha')} "
+        f"(ledger index {latest_index} of {len(history)}; {reasons[latest_index]})"
+    )
+    prior_provider_entries = [entry for _, entry in provider_rows[:-1]]
+    baseline = next(
+        (entry for entry in reversed(prior_provider_entries) if _is_complete_baseline_entry(entry)),
+        None,
+    )
+    if baseline is None:
+        print(
+            f"eval gate: no preceding complete comparable run for provider {provider}; "
+            "enforcing freshness, required metrics, and absolute thresholds"
+        )
+
+    stale = _check_entry_staleness(latest)
+    failures = _metadata_failures(latest)
+    metrics = latest.get("metrics")
+    if not isinstance(metrics, dict):
+        failures.append("ledger entry metrics missing or not an object")
+        return _finish(failures, stale)
+
+    if is_v2_entry(latest):
+        for metric in ("context_precision_mean", "judge_agreement"):
+            if metrics.get(metric) is None:
+                failures.append(f"schema v2 eval entry is missing required metric {metric}")
+
     prev: dict[str, float] | None = None
-    baseline = last_complete_run(history[:-1])
     if baseline is not None:
-        prev, note = baseline_for_comparison(history[-1], baseline)
+        baseline_metrics, note = baseline_for_comparison(latest, baseline)
         if note:
             print(f"eval gate: {note}")
-    failures: list[str] = []
-    if history[-1].get("schema_version") == 2 or "behavior_fingerprint" in history[-1]:
-        for metric in ("context_precision_mean", "judge_agreement"):
-            if latest.get(metric) is None:
-                failures.append(f"schema v2 eval entry is missing required metric {metric}")
-    failures += check_gate(latest, load_thresholds(), previous=prev)
-    if prev is not None:
-        intervals = history[-1].get("intervals")
+        if baseline_metrics is not None:
+            prev = _numeric_metrics(baseline_metrics)
+
+    failures += check_gate(metrics, load_thresholds(), previous=prev)
+    if baseline is not None and prev is not None:
+        intervals = latest.get("intervals")
         failures += detect_regressions(
-            latest, prev, intervals=intervals if isinstance(intervals, dict) else None
+            _numeric_metrics(metrics),
+            prev,
+            intervals=intervals if isinstance(intervals, dict) else None,
         )
-    if failures:
-        print("EVAL GATE FAILED:")
-        for f in failures:
-            print(f"  - {f}")
-        return 1
-    if stale:
-        print("EVAL GATE FAILED: metrics pass but the ledger entry is stale (run `make eval`)")
-        return 1
-    print("eval gate PASSED")
-    return 0
+    return _finish(failures, stale)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))
