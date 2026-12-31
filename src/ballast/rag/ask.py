@@ -20,7 +20,7 @@ from ballast.core.embed import get_embedder
 from ballast.core.ingest import CORPUS_DIR, build_index, chunk_corpus
 from ballast.core.llm import LLMClient, LLMError
 from ballast.core.providers import create_client, create_registry
-from ballast.core.store import get_store
+from ballast.core.store import ChromaStore, get_corpus_store
 from ballast.core.trace import MeteredClient, Trace
 from ballast.gateway.compose import HookContext, compose_post, compose_pre
 from ballast.gateway.fallback import INSUFFICIENT
@@ -42,9 +42,17 @@ def build_gateway(
     base = base_client if base_client is not None else create_client(settings)
     client = MeteredClient(base, CostMeter(settings.run_budget_usd), trace)
     embedder = get_embedder(settings.embedder, model_name=settings.embed_model, settings=settings)
-    store = get_store(settings.vector_store, chroma_dir=settings.chroma_dir)
+    store = get_corpus_store(
+        settings.vector_store,
+        chroma_dir=settings.chroma_dir,
+        corpus_dir=corpus_dir,
+        embedder=embedder,
+        bundled=corpus_dir.resolve() == CORPUS_DIR.resolve(),
+    )
     build_index(corpus_dir, embedder, store=store)
     pairs = [(c.chunk_id, c.text) for c in chunk_corpus(corpus_dir)]
+    if isinstance(store, ChromaStore):  # a saved database may hold edited or deleted documents
+        store.keep_only([chunk_id for chunk_id, _ in pairs])
     graph = build_pipeline(
         settings, client, registry, trace, store=store, embedder=embedder, chunks=pairs
     )

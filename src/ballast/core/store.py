@@ -8,7 +8,9 @@ needs to change to swap it in.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import hashlib
+import os
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -16,7 +18,7 @@ from typing import Any, Protocol, runtime_checkable
 import numpy as np
 
 from ballast.core.chunk import Chunk
-from ballast.core.embed import Vector
+from ballast.core.embed import Embedder, Vector, _embedder_identity
 
 
 @dataclass(frozen=True)
@@ -77,6 +79,10 @@ class ChromaStore:
         self._col: Any = client.get_or_create_collection(
             collection, metadata={"hnsw:space": "cosine"}
         )
+        self._persist_dir = persist_dir
+        # The size of the vectors already saved, or None. Reading a saved vector instead can fail
+        # now and then with "Nothing found on disk".
+        self.saved_dimension: int | None = self._col.get_model().dimension
 
     @staticmethod
     def _to_chunk(chunk_id: str, text: str, meta: dict[str, Any]) -> Chunk:
@@ -101,6 +107,19 @@ class ChromaStore:
             ],
             documents=[c.text for c, _ in records],
         )
+
+    def keep_only(self, chunk_ids: Collection[str]) -> None:
+        """Delete every other saved chunk, and check that all of `chunk_ids` are saved."""
+        wanted = set(chunk_ids)
+        extra = [cid for cid in self._col.get(include=[])["ids"] if cid not in wanted]
+        if extra:
+            self._col.delete(ids=extra)
+        if self.count() != len(wanted):
+            raise RuntimeError(
+                f"the Chroma database in {self._persist_dir} does not match the documents "
+                f"({self.count()} saved chunks, {len(wanted)} expected). Another process may be "
+                "writing to it. Try again, or set CHROMA_DIR to a new folder."
+            )
 
     def count(self) -> int:
         return int(self._col.count())
@@ -127,3 +146,31 @@ def get_store(name: str, *, chroma_dir: Path) -> VectorStore:
     if name == "chroma":
         return ChromaStore(chroma_dir)
     raise ValueError(f"unknown vector_store {name!r}; use 'memory' or 'chroma'")
+
+
+# Vector sizes of the two standard embedders. They may keep using the database in `chroma_dir`.
+_STANDARD_SIZES = {"hashing:4096": 4096, "sentence-transformers:all-MiniLM-L6-v2": 384}
+
+
+def get_corpus_store(
+    name: str, *, chroma_dir: Path, corpus_dir: Path, embedder: Embedder, bundled: bool
+) -> VectorStore:
+    """The store for one folder of documents, so folders can share one `chroma_dir`.
+
+    Each folder and embedding model gets its own database in a subfolder. The bundled documents
+    stay directly in `chroma_dir` when the vectors there fit, so existing databases stay in use.
+
+    Separate databases rather than collections of one database: Chroma 1.5.9 can fail to read a
+    small collection after another one in the same database pushed it out of its cache
+    (https://github.com/chroma-core/chroma/issues/7946).
+    """
+    if name != "chroma":
+        return get_store(name, chroma_dir=chroma_dir)
+    embedder_id = getattr(embedder, "embedder_id", None) or _embedder_identity(embedder)
+    if bundled and embedder_id in _STANDARD_SIZES:
+        original = ChromaStore(chroma_dir)
+        if original.saved_dimension in (None, _STANDARD_SIZES[embedder_id]):
+            return original
+    folder = os.path.normcase(corpus_dir.resolve())
+    digest = hashlib.sha256(f"{folder}\n{embedder_id}".encode()).hexdigest()
+    return ChromaStore(chroma_dir / f"folder_{digest[:32]}")
