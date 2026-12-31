@@ -7,8 +7,8 @@ machines without `make` (this Windows box, for one) it runs directly:
     python scripts/local_ci.py
     python scripts/local_ci.py --contributor
 
-`--contributor` relaxes or skips the checks that need maintainer-only files and history so the
-gate can pass on a fresh clone. Each relaxed or skipped check is printed.
+`--contributor` relaxes or skips the checks that need maintainer-only files or a paid evaluation
+so the gate can pass on a fresh clone. Each relaxed or skipped check is printed.
 
 GitHub Actions is not used on this account; this script is the gate. The eval gate step also
 fails when the newest eval/history.jsonl entry is stale relative to HEAD; refresh it with
@@ -43,7 +43,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--contributor",
         action="store_true",
-        help="relax or skip checks that need maintainer-only files and history",
+        help="relax or skip checks that need maintainer-only files or a paid evaluation",
     )
     args = parser.parse_args(argv)
     failures: list[str] = []
@@ -65,7 +65,11 @@ def main(argv: list[str] | None = None) -> int:
                 )
             elif label == "eval gate":
                 print(
-                    "contributor mode: skipped eval gate (maintainer evaluation history required)",
+                    (
+                        "contributor mode: skipped eval gate (checks a paid evaluation that "
+                        "goes out of date after a few commits; contributors never need to "
+                        "refresh it)"
+                    ),
                     flush=True,
                 )
                 continue

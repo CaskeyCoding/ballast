@@ -58,12 +58,14 @@ python scripts/local_ci.py --contributor
 
 Contributor mode prints every check it relaxes or skips: the leak scan runs with
 `--builtin-only` (private `.leak_scan_terms` patterns skipped), pytest does not require
-`BALLAST_STRICT_LOCK=1`, and the eval gate is skipped because it needs the maintainer's
-evaluation history. It passes on a fresh clone without the private terms file. The default mode is
-still the maintainer's gate: its leak scan needs the private terms file, its eval gate expects a
-ledger entry from the maintainer's own history, and its strict pytest step fails after a normal
-install because package versions differ from `requirements.lock`. The maintainer never runs
-outside code in a folder that holds the private terms file.
+`BALLAST_STRICT_LOCK=1`, and the eval gate is skipped because it checks a paid evaluation. That
+evaluation goes out of date after a few commits, and contributors never need to refresh it. It
+passes on a fresh clone without the private terms file.
+
+Do not expect `python scripts/local_ci.py` to pass on your clone. Its leak scan needs a private
+terms file, and its strict pytest step fails after a normal install because its package versions
+differ from `requirements.lock`. The maintainer runs these checks separately and never runs outside
+code in a folder that holds the private terms file.
 
 ### Review and merge
 
@@ -98,75 +100,4 @@ For any other change, the maintainer may accept a stale ledger entry by setting
 answers. If you are not sure, say so, and treat it as a change that can.
 
 An evaluation of an outside pull request runs that code with an API key. Follow step 4 of "Review an
-outside pull request" in `PUBLISHING.md`, and never use your normal key or AWS login.
-
-The setting only waives the age of the newest `eval/history.jsonl` entry. The metric thresholds in
-`thresholds.yaml` still apply. The gate's own message calls the setting "docs-only"; the rule here is
-the current one.
-
-## Maintainer workflow
-
-Public `main` is the source of truth. Maintainer changes use the same route as everyone else's: a
-topic branch from `origin/main`, a pull request, then a squash merge. `PUBLISHING.md` covers pushing
-and releases.
-
-An older local `master` branch, with its own separate history, still holds work that is not on
-`main`. That work moves over in ordinary pull requests, and `master` is retired once all of it has
-moved. This has not happened yet. Until then, do not start new work on `master` and never push or
-merge it.
-
-Planned work is in `specs/BACKLOG.md`. The governing design is `specs/DESIGN.md` (stack and
-non-goals; do not relitigate them per item), and the decision records are in `adr/index.md`. For each
-backlog item:
-
-1. **Branch**: `git fetch origin`, then `git switch --no-track -c <topic> origin/main`.
-2. **Pick** the next ready item:
-   `python specs/_shared/tooling/backlog.py next` (prints `NONE` when the queue is drained).
-3. **Claim** it: `python specs/_shared/tooling/backlog.py start <ID>` (open -> in-progress).
-4. **Implement** scoped strictly to the item's `accept`, following the existing patterns: protocols
-   in `src/ballast/core/`, hooks in `src/ballast/gateway/`, nodes in
-   `src/ballast/rag/`, metrics in `src/ballast/eval/`. All LLM calls go through
-   `core.llm.LLMClient`, never the anthropic SDK directly outside `core`. Write tests with
-   `FakeLLMClient` so they need no API key.
-5. **Verify** with the gate below.
-6. **Close** it: `python specs/_shared/tooling/backlog.py close <ID>` (sets status: done), and commit.
-7. **Open a pull request** against `main`.
-
-## The gate
-
-`python scripts/local_ci.py` is the maintainer's gate. It runs, in order: a secret scan
-(`scripts/secret_scan.py`), a leak scan (`scripts/leak_scan.py`), a dependency audit
-(`scripts/dep_audit.py`), `ruff check`, `ruff format --check`, `mypy`, `pytest`, and the eval gate
-(`python -m ballast.eval.gate`). Run it in an environment built from `requirements.lock`, with the
-private `.leak_scan_terms` file in place. Use it only on your own changes, never on an outside pull
-request.
-
-The eval gate also fails when the newest `eval/history.jsonl` entry is stale: more than 3 commits
-behind HEAD, or recorded at a commit that is not in this history. The entry on `main` today is the
-second kind, so the gate stays red until the next live evaluation is recorded, unless the stale
-setting above applies. Squash merging gives a change a new commit ID, so record an evaluation after
-the merge, in its own pull request.
-
-The line-length limit is 100. Fix lint with `python -m ruff format src tests` and
-`python -m ruff check --fix src tests`. The same surface is available through the Makefile; run
-`make help` to list every target.
-
-## Definition of done (every backlog item)
-
-1. Code plus unit tests; `python scripts/local_ci.py` prints `local-ci PASSED`, or the pull request
-   names each failing step and its cause.
-2. No em dashes in code, comments, docs, or output (project style rule).
-3. No private finance data anywhere; public methodology corpus only (see `specs/DESIGN.md` non-goals
-   and `adr/0005-public-methodology-corpus.md`).
-4. All LLM calls go through `core.llm.LLMClient`; never the anthropic SDK directly outside `core`.
-5. No external API failure collapses to a silent zero; use a tri-state result (ok / stale / failed).
-6. The commit message names the item id and a one-line summary.
-
-## Guardrails
-
-- One backlog item per pull request.
-- An automated loop may commit to a topic branch. Pushing, merging and releasing are separate,
-  deliberate steps (`PUBLISHING.md`), and a local pre-push hook guards the push.
-- If an item's `accept` cannot be met without a product decision, do the smallest honest thing (often
-  an investigate or propose note), run `python specs/_shared/tooling/backlog.py block <ID> "<why>"`,
-  and stop rather than guessing.
+outside pull request" in `PUBLISHING.md`, and never use your normal key or AWS logù¥¸¸()Q¡”Í•ÑÑ¥¹œ½¹±äİ…¥Ù•ÌÑ¡”…”½˜Ñ¡”¹•İ•ÍĞ•Ù…°½¡¥ÍÑ½Éä¹©Í½¹±€•¹ÑÉä¸Q¡”µ•ÑÉ¥ŒÑ¡É•Í¡½±‘Ì¥¸)Ñ¡É•Í¡½±‘Ì¹å…µ±€ÍÑ¥±°…ÁÁ±ä¸Q¡”…Ñ”Ì½İ¸µ•ÍÍ…”…±±ÌÑ¡”Í•ÑÑ¥¹œ€‰‘½Ìµ½¹±äˆìÑ¡”ÉÕ±”¡•É”¥Ì)Ñ¡”ÕÉÉ•¹Ğ½¹”¸((ŒŒ5…¥¹Ñ…¥¹•Èİ½É­™±½Ü()AÕ‰±¥Œµ…¥¹€¥ÌÑ¡”Í½ÕÉ”½˜ÑÉÕÑ ¸5…¥¹Ñ…¥¹•È¡…¹•ÌÕÍ”Ñ¡”Í…µ”É½ÕÑ”…Ì•Ù•Éå½¹”•±Í”Ìè„)Ñ½Á¥Œ‰É…¹ ™É½´½É¥¥¸½µ…¥¹€°„ÁÕ±°É•ÅÕ•ÍĞ°Ñ¡•¸„ÍÅÕ…Í µ•É”¸AU	1%M!%9¹µ‘€½Ù•ÉÌÁÕÍ¡¥¹œ)…¹É•±•…Í•Ì¸()¸½±‘•È±½…°µ…ÍÑ•É€‰É…¹ °İ¥Ñ ¥ÑÌ½İ¸Í•Á…É…Ñ”¡¥ÍÑ½Éä°ÍÑ¥±°¡½±‘Ìİ½É¬Ñ¡…Ğ¥Ì¹½Ğ½¸)µ…¥¹€¸Q¡…Ğİ½É¬µ½Ù•Ì½Ù•È¥¸½É‘¥¹…ÉäÁÕ±°É•ÅÕ•ÍÑÌ°…¹µ…ÍÑ•É€¥ÌÉ•Ñ¥É•½¹”…±°½˜¥Ğ¡…Ì)µ½Ù•¸Q¡¥Ì¡…Ì¹½Ğ¡…ÁÁ•¹•å•Ğ¸U¹Ñ¥°Ñ¡•¸°‘¼¹½ĞÍÑ…ÉĞ¹•Üİ½É¬½¸µ…ÍÑ•É€…¹¹•Ù•ÈÁÕÍ ½È)µ•É”¥Ğ¸()A±…¹¹•İ½É¬¥Ì¥¸ÍÁ•Ì½	-1=¹µ‘€¸Q¡”½Ù•É¹¥¹œ‘•Í¥¸¥ÌÍÁ•Ì½M%8¹µ‘€€¡ÍÑ…¬…¹)¹½¸µ½…±Ìì‘¼¹½ĞÉ•±¥Ñ¥…Ñ”Ñ¡•´Á•È¥Ñ•´¤°…¹Ñ¡”‘•¥Í¥½¸É•½É‘Ì…É”¥¸…‘È½¥¹‘•à¹µ‘€¸½È•… )‰…­±½œ¥Ñ•´è((Ä¸€¨©	É…¹ ¨¨è¥Ğ™•Ñ ½É¥¥¹€°Ñ¡•¸¥ĞÍİ¥Ñ €´µ¹¼µÑÉ…¬€µŒ€ñÑ½Á¥Œø½É¥¥¸½µ…¥¹€¸(È¸€¨©A¥¬¨¨Ñ¡”¹•áĞÉ•…‘ä¥Ñ•´è(€€ÁåÑ¡½¸ÍÁ•Ì½}Í¡…É•½Ñ½½±¥¹œ½‰…­±½œ¹Áä¹•áÑ€€¡ÁÉ¥¹ÑÌ9=9€İ¡•¸Ñ¡”ÅÕ•Õ”¥Ì‘É…¥¹•¤¸(Ì¸€¨©±…¥´¨¨¥ĞèÁåÑ¡½¸ÍÁ•Ì½}Í¡…É•½Ñ½½±¥¹œ½‰…­±½œ¹ÁäÍÑ…ÉĞ€ñ%ù€€¡½Á•¸€´ø¥¸µÁÉ½É•ÍÌ¤¸(Ğ¸€¨©%µÁ±•µ•¹Ğ¨¨Í½Á•ÍÑÉ¥Ñ±äÑ¼Ñ¡”¥Ñ•´Ì…•ÁÑ€°™½±±½İ¥¹œÑ¡”•á¥ÍÑ¥¹œÁ…ÑÑ•É¹ÌèÁÉ½Ñ½½±Ì(€€¥¸ÍÉŒ½‰…±±…ÍĞ½½É”½€°¡½½­Ì¥¸ÍÉŒ½‰…±±…ÍĞ½…Ñ•İ…ä½€°¹½‘•Ì¥¸(€€ÍÉŒ½‰…±±…ÍĞ½É…œ½€°µ•ÑÉ¥Ì¥¸ÍÉŒ½‰…±±…ÍĞ½•Ù…°½€¸±°114…±±Ì¼Ñ¡É½Õ (€€½É”¹±±´¹115±¥•¹Ñ€°¹•Ù•ÈÑ¡”…¹Ñ¡É½Á¥ŒM,‘¥É•Ñ±ä½ÕÑÍ¥‘”½É•€¸]É¥Ñ”Ñ•ÍÑÌİ¥Ñ (€€…­•115±¥•¹Ñ€Í¼Ñ¡•ä¹••¹¼A$­•ä¸(Ô¸€¨©Y•É¥™ä¨¨İ¥Ñ Ñ¡”…Ñ”‰•±½Ü¸(Ø¸€¨©±½Í”¨¨¥ĞèÁåÑ¡½¸ÍÁ•Ì½}Í¡…É•½Ñ½½±¥¹œ½‰…­±½œ¹Áä±½Í”€ñ%ù€€¡Í•ÑÌÍÑ…ÑÕÌè‘½¹”¤°…¹½µµ¥Ğ¸(Ü¸€¨©=Á•¸„ÁÕ±°É•ÅÕ•ÍĞ¨¨……¥¹ÍĞµ…¥¹€¸((ŒŒQ¡”…Ñ”()ÁåÑ¡½¸ÍÉ¥ÁÑÌ½±½…±}¤¹Áå€¥ÌÑ¡”µ…¥¹Ñ…¥¹•ÈÌ…Ñ”¸%ĞÉÕ¹Ì°¥¸½É‘•Èè„Í•É•ĞÍ…¸(¡ÍÉ¥ÁÑÌ½Í•É•Ñ}Í…¸¹Áå€¤°„±•…¬Í…¸€¡ÍÉ¥ÁÑÌ½±•…­}Í…¸¹Áå€¤°„‘•Á•¹‘•¹ä…Õ‘¥Ğ(¡ÍÉ¥ÁÑÌ½‘•Á}…Õ‘¥Ğ¹Áå€¤°ÉÕ™˜¡•­€°ÉÕ™˜™½Éµ…Ğ€´µ¡•­€°µåÁå€°ÁåÑ•ÍÑ€°…¹Ñ¡”•Ù…°…Ñ”(¡ÁåÑ¡½¸€µ´‰…±±…ÍĞ¹•Ù…°¹…Ñ•€¤¸IÕ¸¥Ğ¥¸…¸•¹Ù¥É½¹µ•¹Ğ‰Õ¥±Ğ™É½´É•ÅÕ¥É•µ•¹ÑÌ¹±½­€°İ¥Ñ Ñ¡”)ÁÉ¥Ù…Ñ”€¹±•…­}Í…¹}Ñ•ÉµÍ€™¥±”¥¸Á±…”¸UÍ”¥Ğ½¹±ä½¸å½ÕÈ½İ¸¡…¹•Ì°¹•Ù•È½¸…¸½ÕÑÍ¥‘”ÁÕ±°)É•ÅÕ•ÍĞ¸()Q¡”•Ù…°…Ñ”…±Í¼™…¥±Ìİ¡•¸Ñ¡”¹•İ•ÍĞ•Ù…°½¡¥ÍÑ½Éä¹©Í½¹±€•¹ÑÉä¥ÌÍÑ…±”èµ½É”Ñ¡…¸€Ì½µµ¥ÑÌ)‰•¡¥¹!°½ÈÉ•½É‘•…Ğ„½µµ¥ĞÑ¡…Ğ¥Ì¹½Ğ¥¸Ñ¡¥Ì¡¥ÍÑ½Éä¸Q¡”ÍÑ…±”Í•ÑÑ¥¹œ…‰½Ù”İ…¥Ù•Ì)Ñ¡¥Ìİ¡•¸¥Ğ…ÁÁ±¥•Ì¸Ù•Éä½µµ¥Ğ½¸µ…¥¹€½Õ¹ÑÌ°¥¹±Õ‘¥¹œÑ¡”½¹”Ñ¡…ĞÉ•½É‘ÌÑ¡”•¹ÑÉä°Í¼)Ñ¡”•¹ÑÉä½•ÌÍÑ…±”……¥¸…™Ñ•È„™•Üµ•É•Ì¸MÅÕ…Í µ•É¥¹œ¥Ù•Ì„¡…¹”„¹•Ü½µµ¥Ğ%°Í¼)É•½É…¸•Ù…±Õ…Ñ¥½¸…™Ñ•ÈÑ¡”µ•É”°¥¸¥ÑÌ½İ¸ÁÕ±°É•ÅÕ•ÍĞ¸()Q¡”±¥¹”µ±•¹Ñ ±¥µ¥Ğ¥Ì€ÄÀÀ¸¥à±¥¹Ğİ¥Ñ ÁåÑ¡½¸€µ´ÉÕ™˜™½Éµ…ĞÍÉŒÑ•ÍÑÍ€…¹)ÁåÑ¡½¸€µ´ÉÕ™˜¡•¬€´µ™¥àÍÉŒÑ•ÍÑÍ€¸Q¡”Í…µ”ÍÕÉ™…”¥Ì…Ù…¥±…‰±”Ñ¡É½Õ Ñ¡”5…­•™¥±”ìÉÕ¸)µ…­”¡•±Á€Ñ¼±¥ÍĞ•Ù•ÉäÑ…É•Ğ¸((ŒŒ•™¥¹¥Ñ¥½¸½˜‘½¹”€¡•Ù•Éä‰…­±½œ¥Ñ•´¤((Ä¸½‘”Á±ÕÌÕ¹¥ĞÑ•ÍÑÌìÁåÑ¡½¸ÍÉ¥ÁÑÌ½±½…±}¤¹Áå€ÁÉ¥¹ÑÌ±½…°µ¤AMM€°½ÈÑ¡”ÁÕ±°É•ÅÕ•ÍĞ(€€¹…µ•Ì•… ™…¥±¥¹œÍÑ•À…¹¥ÑÌ…ÕÍ”¸(È¸9¼•´‘…Í¡•Ì¥¸½‘”°½µµ•¹ÑÌ°‘½Ì°½È½ÕÑÁÕĞ€¡ÁÉ½©•ĞÍÑå±”ÉÕ±”¤¸(Ì¸9¼ÁÉ¥Ù…Ñ”™¥¹…¹”‘…Ñ„…¹åİ¡•É”ìÁÕ‰±¥Œµ•Ñ¡½‘½±½ä½ÉÁÕÌ½¹±ä€¡Í•”ÍÁ•Ì½M%8¹µ‘€¹½¸µ½…±Ì(€€…¹…‘È¼ÀÀÀÔµÁÕ‰±¥Œµµ•Ñ¡½‘½±½äµ½ÉÁÕÌ¹µ‘€¤¸(Ğ¸±°114…±±Ì¼Ñ¡É½Õ ½É”¹±±´¹115±¥•¹Ñ€ì¹•Ù•ÈÑ¡”…¹Ñ¡É½Á¥ŒM,‘¥É•Ñ±ä½ÕÑÍ¥‘”½É•€¸(Ô¸9¼•áÑ•É¹…°A$™…¥±ÕÉ”½±±…ÁÍ•ÌÑ¼„Í¥±•¹Ğé•É¼ìÕÍ”„ÑÉ¤µÍÑ…Ñ”É•ÍÕ±Ğ€¡½¬€¼ÍÑ…±”€¼™…¥±•¤¸(Ø¸Q¡”½µµ¥Ğµ•ÍÍ…”¹…µ•ÌÑ¡”¥Ñ•´¥…¹„½¹”µ±¥¹”ÍÕµµ…Éä¸((ŒŒÕ…É‘É…¥±Ì((´=¹”‰…­±½œ¥Ñ•´Á•ÈÁÕ±°É•ÅÕ•ÍĞ¸(´¸…ÕÑ½µ…Ñ•±½½Àµ…ä½µµ¥ĞÑ¼„Ñ½Á¥Œ‰É…¹ ¸AÕÍ¡¥¹œ°µ•É¥¹œ…¹É•±•…Í¥¹œ…É”Í•Á…É…Ñ”°(€‘•±¥‰•É…Ñ”ÍÑ•ÁÌ€¡AU	1%M!%9¹µ‘€¤°…¹„±½…°ÁÉ”µÁÕÍ ¡½½¬Õ…É‘ÌÑ¡”ÁÕÍ ¸(´%˜…¸¥Ñ•´Ì…•ÁÑ€…¹¹½Ğ‰”µ•Ğİ¥Ñ¡½ÕĞ„ÁÉ½‘ÕĞ‘•¥Í¥½¸°‘¼Ñ¡”Íµ…±±•ÍĞ¡½¹•ÍĞÑ¡¥¹œ€¡½™Ñ•¸(€…¸¥¹Ù•ÍÑ¥…Ñ”½ÈÁÉ½Á½Í”¹½Ñ”¤°ÉÕ¸ÁåÑ¡½¸ÍÁ•Ì½}Í¡…É•½Ñ½½±¥¹œ½‰…­±½œ¹Áä‰±½¬€ñ%ø€ˆñİ¡äø‰€°(€…¹ÍÑ½ÀÉ…Ñ¡•ÈÑ¡…¸Õ•ÍÍ¥¹œ¸
