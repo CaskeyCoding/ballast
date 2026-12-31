@@ -75,7 +75,8 @@ The self-healing RAG graph (`rag/graph.py`):
 
 ```mermaid
 flowchart TD
-    START --> retrieve
+    START --> start_turn
+    start_turn --> retrieve
     retrieve --> grade_documents
     grade_documents -->|relevant docs| generate
     grade_documents -->|none relevant| rewrite_query
@@ -89,6 +90,8 @@ flowchart TD
     rewrite_query -->|node failed| fallback
     fallback --> END
 ```
+
+`start_turn` only matters for saved conversations: it clears what the previous turn left behind.
 
 The full request path: `input guardrails -> RAG graph -> output + policy guardrails`, with an audit
 trail, cost metering, and a per-run trace on every call.

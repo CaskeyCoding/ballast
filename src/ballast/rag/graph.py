@@ -2,10 +2,12 @@
 
 Flow:
 
-    START -> retrieve -> grade_documents -> (generate | rewrite_query | fallback)
+    START -> start_turn -> retrieve -> grade_documents -> (generate | rewrite_query | fallback)
     generate -> critic -> (END if grounded | rewrite_query if retries left | fallback)
     rewrite_query -> retrieve   (the cycle; fallback if the rewrite call itself fails)
     fallback -> END
+
+`start_turn` clears what the previous turn of a saved conversation left behind.
 
 The conditional edges plus the `retries` counter make this stateful and cyclical rather than a
 linear chain: the graph critiques its own answer and either re-retrieves with a rewritten query or
@@ -25,12 +27,14 @@ from ballast.core.retrieve import RetrieverLike
 from ballast.core.trace import Trace
 from ballast.rag.nodes import (
     GENERATE_SYSTEM,
+    START_TURN,
     critic_node,
     fallback_node,
     generate_node,
     grade_documents_node,
     retrieve_node,
     rewrite_query_node,
+    start_turn_node,
 )
 from ballast.rag.state import RAGState
 
@@ -109,6 +113,7 @@ def build_rag_graph(
     invoked with the same thread_id reuses the prior conversation history.
     """
     g = StateGraph(RAGState)
+    g.add_node(START_TURN, start_turn_node)
     g.add_node("retrieve", partial(retrieve_node, retriever=retriever, k=k, trace=trace))
     g.add_node(
         "grade_documents",
@@ -132,7 +137,8 @@ def build_rag_graph(
     )
     g.add_node("fallback", partial(fallback_node, trace=trace))
 
-    g.add_edge(START, "retrieve")
+    g.add_edge(START, START_TURN)
+    g.add_edge(START_TURN, "retrieve")
     g.add_edge("retrieve", "grade_documents")
     g.add_conditional_edges(
         "grade_documents",

@@ -138,13 +138,9 @@ def test_failure_is_still_reported_in_its_own_turn() -> None:
 
 
 def test_conversation_saved_with_the_failed_flag_recovers() -> None:
-    """A checkpoint written before the flag stopped being saved still holds `failed: True`."""
-
-    class SavedState(RAGState, total=False):
-        failed: bool
-
+    """The older graph had no step that clears `failed` when a turn starts."""
     saver = InMemorySaver()
-    old = StateGraph(SavedState)
+    old = StateGraph(RAGState)
     old.add_node("fallback", lambda state: {"failed": True, "answer": INSUFFICIENT})
     old.add_edge(START, "fallback")
     old.add_edge("fallback", END)
@@ -165,6 +161,13 @@ def test_each_turn_gets_its_own_retries_when_the_caller_omits_them() -> None:
     assert (first["answer"], first["retries"]) == (INSUFFICIENT, 2)
     second = graph.invoke({"question": "two"})
     assert (second["answer"], second["retries"]) == ("a good answer [1]", 1)
+
+
+def test_first_turn_keeps_the_retries_the_caller_passed() -> None:
+    client = _Client([KEEP_NONE])
+    result = _graph(client).invoke({"question": "one", "retries": 2})
+    assert (result["answer"], result["retries"]) == (INSUFFICIENT, 2)
+    assert len(client.calls) == 1
 
 
 def test_correction_applies_only_to_its_own_turn() -> None:
@@ -188,7 +191,7 @@ def test_failed_retrieval_does_not_reuse_the_previous_turn() -> None:
 
     assert second["answer"] == INSUFFICIENT
     assert second["documents"] == []
-    assert not {"grounded", "relevant", "critique"} & second.keys()
+    assert not any(second[field] for field in ("grounded", "relevant", "critique"))
     assert len(client.calls) == 3  # the first turn's sources are not graded for the second question
 
 

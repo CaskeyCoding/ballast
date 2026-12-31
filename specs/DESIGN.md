@@ -56,7 +56,7 @@ ballast/
     config.py     env + thresholds loading
   rag/          Project 1: self-healing RAG (LangGraph stateful graph)
     state.py      RAGState TypedDict (question, docs, answer, critique, retries, ...)
-    nodes.py      retrieve, grade_documents, generate, critic, rewrite_query, fallback
+    nodes.py      start_turn, retrieve, grade_documents, generate, critic, rewrite_query, fallback
     graph.py      StateGraph wiring with conditional edges + retry loop
     ask.py        CLI entrypoint that runs the graph and streams the trace
   gateway/      Project 2: guardrails middleware (wraps rag)

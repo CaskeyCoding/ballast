@@ -17,6 +17,7 @@ from ballast.core.retrieve import Retriever
 from ballast.core.testing import FakeLLMClient
 from ballast.core.trace import Trace
 from ballast.rag.graph import build_rag_graph
+from ballast.rag.nodes import START_TURN
 from ballast.rag.state import RAGState
 
 HERE = Path(__file__).resolve().parent
@@ -40,6 +41,8 @@ def sample_run_states(graph: Any, state: RAGState) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
     for event in graph.stream(state):
         for node, update in event.items():
+            if node == START_TURN:  # only clears saved state, so it says nothing about the run
+                continue
             entry: dict[str, Any] = {"node": node, "updated": sorted(update.keys())}
             if isinstance(update.get("answer"), str):
                 entry["answer"] = update["answer"]
