@@ -183,7 +183,7 @@ class ProvenanceEnvelope:
         if not isinstance(self.answer_sha256, str):
             raise TypeError("answer_sha256 must be str")
         if not self.answer_sha256:
-            object.__setattr__(self, "answer_sha256", sha256_text(self.statement))
+            object.__setattr__(self, "answer_sha256", sha256_text(self.statement.strip()))
         elif not _is_valid_sha256_hex(self.answer_sha256):
             raise ValueError("answer_sha256 must be a 64-character lowercase hex digest")
 
@@ -192,6 +192,9 @@ class ProvenanceEnvelope:
 
         if self.critic_supported is not None and not isinstance(self.critic_supported, bool):
             raise TypeError("critic_supported must be bool or None")
+
+        if self.grade == EpistemicGrade.ABSTAINED and self.answer_accepted:
+            raise ValueError("abstained envelopes cannot have answer_accepted=True")
 
         if self.grade == EpistemicGrade.CITED_FACT and not self.cited_chunk_ids:
             raise ValueError("cited_fact requires at least one verified cited_chunk_id")
@@ -215,7 +218,7 @@ class ProvenanceEnvelope:
         """Return True iff `text` matches the accepted verified answer digest."""
         if not isinstance(text, str):
             raise TypeError(f"text must be str, got {type(text).__name__}")
-        return self.answer_accepted and sha256_text(text) == self.answer_sha256
+        return self.answer_accepted and sha256_text(text.strip()) == self.answer_sha256
 
     def to_epistemic_envelope(self) -> EpistemicEnvelope:
         """Convert to `ballast.core.epistemic.EpistemicEnvelope` for semilattice composition."""
@@ -288,6 +291,8 @@ class ProvenanceEnvelope:
             if not isinstance(item, str):
                 raise TypeError("lineage elements must be str")
 
+        default_accepted = grade != EpistemicGrade.ABSTAINED
+
         return cls(
             claim_id=data.get("claim_id"),  # type: ignore[arg-type]
             statement=data.get("statement"),  # type: ignore[arg-type]
@@ -299,7 +304,7 @@ class ProvenanceEnvelope:
             lineage=tuple(raw_lineage),
             lineage_truncated=data.get("lineage_truncated", False),
             answer_sha256=data.get("answer_sha256", ""),
-            answer_accepted=data.get("answer_accepted", True),
+            answer_accepted=data.get("answer_accepted", default_accepted),
             critic_supported=data.get("critic_supported", None),
         )
 

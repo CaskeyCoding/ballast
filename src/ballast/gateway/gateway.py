@@ -58,12 +58,31 @@ __all__ = [
 _CITATION_BRACKET_RE = re.compile(r"\[(\s*-?\d+(?:\s*,\s*-?\d+)*\s*)\]")
 
 _ABSTENTION_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bdo\s+not\s+have\s+enough\s+information\b", re.IGNORECASE),
-    re.compile(r"\bnot\s+enough\s+information\b", re.IGNORECASE),
-    re.compile(r"\bsources\s+do\s+not\s+contain\b", re.IGNORECASE),
-    re.compile(r"\bno\s+information\s+in\s+the\s+sources\b", re.IGNORECASE),
-    re.compile(r"\bso\s+i\s+cannot\s+say\b", re.IGNORECASE),
-    re.compile(r"\bcannot\s+answer\s+(?:that|this)\s+from\s+the\s+available\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:do\s+not|don't|does\s+not|doesn't)\s+have\s+"
+        r"(?:enough|sufficient)\s+(?:information|context|evidence|details?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bnot\s+enough\s+(?:information|context|evidence)\b", re.IGNORECASE),
+    re.compile(r"\binsufficient\s+(?:information|context|evidence)\b", re.IGNORECASE),
+    re.compile(
+        r"\bno\s+information\s+in\s+the\s+(?:sources?|documents?|context)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bi\s+(?:do\s+not|don't)\s+know\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:cannot|can't|can\s+not|unable\s+to)\s+"
+        r"(?:answer|say|determine|verify|confirm|tell|state)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:the\s+)?(?:provided\s+|available\s+|supplied\s+)?"
+        r"(?:sources?|documents?|context|passages?|materials?)"
+        r"(?:\s*\[\s*\d+(?:\s*,\s*\d+)*\s*\])?"
+        r"\s+(?:do\s+not|don't|does\s+not|doesn't)\s+"
+        r"(?:contain|mention|specify|provide|include|address|cover|discuss|state)\b",
+        re.IGNORECASE,
+    ),
 )
 
 
@@ -88,7 +107,9 @@ def _is_abstention_text(text: str) -> bool:
     stripped = text.strip()
     if not stripped or stripped == fallback.INSUFFICIENT:
         return True
-    return any(pattern.search(stripped) for pattern in _ABSTENTION_PATTERNS)
+    normalized = stripped.replace("\u2019", "'").replace("\u2018", "'")
+    normalized = re.sub(r"\s+", " ", normalized)
+    return any(pattern.search(normalized) for pattern in _ABSTENTION_PATTERNS)
 
 
 def _parse_citation_indices(text: str) -> list[int]:
@@ -133,9 +154,9 @@ def _normalize_upstream_provenance(
     )
 
 
-def _normalize_missing_axes(missing_axes: Sequence[str] | None) -> frozenset[str]:
+def _normalize_missing_axes(missing_axes: Sequence[str] | None) -> frozenset[str] | None:
     if missing_axes is None:
-        return frozenset()
+        return None
     if not isinstance(missing_axes, list | tuple | set | frozenset):
         raise TypeError(
             "missing_axes must be a list, tuple, set, or frozenset of str, "
@@ -153,6 +174,13 @@ def _normalize_missing_axes(missing_axes: Sequence[str] | None) -> frozenset[str
 
 
 class Gateway:
+    """Ordered pre-hook -> handler -> post-hook pipeline with optional epistemic provenance.
+
+    When provenance is enabled, square-bracketed integers (`[1]`, `[1, 2]`) in answer text are
+    parsed as 1-based inline source citations against the turn's supplied chunks; non-positive,
+    out-of-range, or unverified markers fail closed to `abstained`.
+    """
+
     def __init__(
         self,
         handler: Handler,
@@ -223,7 +251,7 @@ class Gateway:
         bool,
         list[ProvenanceEnvelope],
         CorpusIndex | None,
-        frozenset[str],
+        frozenset[str] | None,
         str | None,
         str,
         EpistemicGrade | None,
@@ -307,7 +335,7 @@ class Gateway:
         want: bool,
         upstream_list: list[ProvenanceEnvelope],
         resolved_index: CorpusIndex | None,
-        local_missing: frozenset[str],
+        local_missing: frozenset[str] | None,
         claim_id: str | None,
         resolved_actor: str,
         proposed_grade: EpistemicGrade | None,
@@ -319,6 +347,9 @@ class Gateway:
 
         shown_text = answer.text.strip()
         statement = shown_text or fallback.INSUFFICIENT
+        local_missing_set: frozenset[str] = (
+            local_missing if local_missing is not None else frozenset()
+        )
 
         # Determine the ordered 1-based supplied sources for this turn.
         if answer.supplied_chunk_ids is not None:
@@ -375,7 +406,7 @@ class Gateway:
             local_conf = 0.0
             local_accepted = False
             cited_tuple = ()
-        elif effective_critic is True and not local_missing:
+        elif effective_critic is True and not local_missing_set:
             local_grade = EpistemicGrade.CITED_FACT
             local_conf = confidence_cap_for(local_grade)
             local_accepted = not modified_by_post
@@ -386,31 +417,15 @@ class Gateway:
             local_conf = confidence_cap_for(local_grade)
             local_accepted = not modified_by_post
 
-        # Apply optional caller-proposed grade/confidence (can only tighten locally; with upstream,
-        # relay_claim enforces No-Amplification and audits laundering attempts).
-        relay_proposed_grade = local_grade
-        relay_proposed_conf = local_conf
-        if proposed_grade is not None:
-            if not upstream_list:
+        if not upstream_list:
+            if proposed_grade is not None:
                 local_grade = EpistemicGrade(min(local_grade, proposed_grade))
                 local_conf = min(local_conf, confidence_cap_for(local_grade))
-                relay_proposed_grade = local_grade
-                relay_proposed_conf = local_conf
-            elif not is_abstained:
-                relay_proposed_grade = proposed_grade
-                if proposed_grade == EpistemicGrade.CITED_FACT and (
-                    effective_critic is not True or not cited_tuple
-                ):
-                    relay_proposed_grade = EpistemicGrade.BOUNDED_INFERENCE
-
-        if proposed_confidence is not None:
-            if not upstream_list:
+            if proposed_confidence is not None:
                 local_conf = min(local_conf, proposed_confidence, confidence_cap_for(local_grade))
-                relay_proposed_conf = local_conf
-            elif not is_abstained:
-                relay_proposed_conf = proposed_confidence
-
-        if not upstream_list:
+            if local_grade == EpistemicGrade.ABSTAINED:
+                local_conf = 0.0
+                cited_tuple = ()
             target_id = claim_id or f"{resolved_actor}-hop0"
             if local_violations:
                 note = f"hop0:{resolved_actor}:clamped({','.join(local_violations)})->{target_id}"
@@ -432,12 +447,12 @@ class Gateway:
                 grade=local_grade,
                 confidence=min(local_conf, confidence_cap_for(local_grade)),
                 cited_chunk_ids=cited_tuple,
-                missing_axes=local_missing,
+                missing_axes=local_missing_set,
                 hop_depth=0,
                 lineage=lineage,
                 lineage_truncated=truncated,
                 answer_sha256=sha256_text(statement),
-                answer_accepted=local_accepted,
+                answer_accepted=local_accepted and local_grade != EpistemicGrade.ABSTAINED,
                 critic_supported=effective_critic,
             )
 
@@ -450,6 +465,31 @@ class Gateway:
             else compose_meet_all(upstream_epistemic, actor=resolved_actor)
         )
         target_id = claim_id or upstream_met.claim_id
+
+        # Honest relays (unspecified overrides) stay within both upstream and local bounds.
+        # Explicit caller overrides above upstream or local bounds are passed through so
+        # laundering checks flag and clamp attempted amplification.
+        if is_abstained:
+            relay_proposed_grade = EpistemicGrade.ABSTAINED
+            relay_proposed_conf = 0.0
+        else:
+            if proposed_grade is None:
+                relay_proposed_grade = EpistemicGrade(min(upstream_met.grade, local_grade))
+            else:
+                relay_proposed_grade = proposed_grade
+                if proposed_grade > local_grade:
+                    local_violations.append("grade_amplification")
+
+            if proposed_confidence is None:
+                relay_proposed_conf = min(
+                    upstream_met.confidence_bound,
+                    local_conf,
+                    confidence_cap_for(relay_proposed_grade),
+                )
+            else:
+                relay_proposed_conf = proposed_confidence
+                if proposed_confidence > local_conf:
+                    local_violations.append("confidence_inflation")
 
         relay = relay_claim(
             upstream_met,
@@ -489,13 +529,15 @@ class Gateway:
             and enforced_grade != EpistemicGrade.ABSTAINED
             and not statement_changed
             and not relay.laundering_blocked
+            and not local_violations
         )
 
         raw_lineage = list(relayed.lineage)
-        if local_violations:
+        local_only_violations = [v for v in local_violations if v not in relay.violations]
+        if local_only_violations:
             raw_lineage.append(
                 f"hop{relayed.hop_depth}:{resolved_actor}:"
-                f"clamped({','.join(local_violations)})->{target_id}"
+                f"clamped({','.join(local_only_violations)})->{target_id}"
             )
         lineage, truncated = _compact_lineage(raw_lineage, already_truncated=upstream_truncated)
 
@@ -561,7 +603,7 @@ class Gateway:
         want: bool,
         upstream_list: list[ProvenanceEnvelope],
         resolved_index: CorpusIndex | None,
-        local_missing: frozenset[str],
+        local_missing: frozenset[str] | None,
         claim_id: str | None,
         resolved_actor: str,
         proposed_grade: EpistemicGrade | None,

@@ -771,3 +771,289 @@ def test_saved_conversation_two_turns_do_not_leak_turn1_critic_or_sources(
     assert resp2.provenance.cited_chunk_ids == ()
     assert resp2.provenance.answer_accepted is False
     assert resp2.provenance.matches_output(resp2.answer.text) is False
+
+
+@pytest.mark.parametrize(
+    "refusal_text",
+    [
+        "I don't have enough information to say [1].",
+        "I don\u2019t have enough information to say [1].",
+        "I can't answer that from the available documents [1].",
+        "Source [1] does not mention Acme's revenue, so I cannot determine the answer.",
+        "The provided document [1] doesn't specify the expense ratio.",
+        "There is insufficient evidence to confirm that [1].",
+    ],
+)
+def test_build_gateway_contracted_and_source_refusals_with_citation_marker_are_abstained(
+    refusal_text: str,
+) -> None:
+    client = FakeLLMClient(
+        [
+            '{"relevant_indices": [0]}',
+            refusal_text,
+            '{"grounded": true, "relevant": true, "reason": "honest refusal"}',
+        ]
+    )
+    gw = build_gateway(
+        Trace("prov-contracted-refusal"),
+        base_client=client,
+        settings=_offline_settings(),
+        include_provenance=True,
+    )
+    resp = gw.process("What was Acme's revenue last quarter?")
+
+    assert resp.blocked is False
+    assert resp.provenance is not None
+    assert resp.provenance.grade == EpistemicGrade.ABSTAINED
+    assert resp.provenance.confidence == 0.0
+    assert resp.provenance.cited_chunk_ids == ()
+    assert resp.provenance.answer_accepted is False
+    assert resp.provenance.matches_output(resp.answer.text) is False
+
+
+@pytest.mark.parametrize(
+    "grounded_text",
+    [
+        "Diversification spreads risk across assets [1] and cannot guarantee profit.",
+        "Index funds do not contain individual stock-picking fees [1].",
+    ],
+)
+def test_build_gateway_grounded_domain_prose_not_misclassified_as_abstention(
+    grounded_text: str,
+) -> None:
+    client = FakeLLMClient(
+        [
+            '{"relevant_indices": [0]}',
+            grounded_text,
+            '{"grounded": true, "relevant": true, "reason": "supported by source 1"}',
+        ]
+    )
+    gw = build_gateway(
+        Trace("prov-domain-prose"),
+        base_client=client,
+        settings=_offline_settings(),
+        include_provenance=True,
+    )
+    resp = gw.process("How do diversification and index funds work?")
+
+    assert resp.blocked is False
+    assert resp.provenance is not None
+    assert resp.provenance.grade == EpistemicGrade.CITED_FACT
+    assert resp.provenance.confidence == 1.0
+    assert len(resp.provenance.cited_chunk_ids) == 1
+    assert resp.provenance.answer_accepted is True
+    assert resp.provenance.matches_output(resp.answer.text) is True
+
+
+def test_honest_multihop_relay_preserves_bounds_and_axes_without_false_clamp() -> None:
+    gw1 = Gateway(
+        lambda q, c: Answer(
+            text="Early evidence suggests diversification may reduce single-asset risk [1].",
+            citations=[_cit(_VALID_CID_1)],
+        ),
+        corpus_index=_INDEX,
+        provenance_actor="hop1",
+    )
+    hop1 = gw1.process(
+        "analyze risk",
+        include_provenance=True,
+        missing_axes=["horizon"],
+        proposed_grade=EpistemicGrade.HYPOTHESIS,
+        proposed_confidence=0.40,
+        claim_id="claim-honest",
+    )
+    assert hop1.provenance is not None
+    assert hop1.provenance.grade == EpistemicGrade.HYPOTHESIS
+    assert hop1.provenance.confidence == 0.40
+    assert hop1.provenance.missing_axes == frozenset({"horizon"})
+
+    gw2 = Gateway(
+        lambda q, c: Answer(
+            text="Summary: diversification may reduce single-asset risk [1].",
+            citations=[_cit(_VALID_CID_1)],
+        ),
+        corpus_index=_INDEX,
+        provenance_actor="hop2",
+    )
+    hop2 = gw2.process("summarize", upstream_provenance=[hop1.provenance])
+    assert hop2.provenance is not None
+    assert hop2.provenance.grade == EpistemicGrade.HYPOTHESIS
+    assert hop2.provenance.confidence == 0.40
+    assert hop2.provenance.missing_axes == frozenset({"horizon"})
+    assert hop2.provenance.answer_accepted is True
+    assert hop2.provenance.matches_output(hop2.answer.text) is True
+    assert [a for a in hop2.audit if a.stage == "provenance" and a.action == "clamp"] == []
+
+
+def test_voluntary_grade_only_tightening_does_not_trigger_confidence_inflation() -> None:
+    gw1 = Gateway(
+        lambda q, c: Answer(
+            text="Diversification spreads risk across holdings [1].",
+            citations=[_cit(_VALID_CID_1)],
+            supplied_chunk_ids=(_VALID_CID_1,),
+            critic_supported=True,
+        ),
+        corpus_index=_INDEX,
+        provenance_actor="hop1",
+    )
+    hop1 = gw1.process("check fact", include_provenance=True, claim_id="claim-tighten")
+    assert hop1.provenance is not None
+    assert hop1.provenance.grade == EpistemicGrade.CITED_FACT
+    assert hop1.provenance.confidence == 1.0
+
+    gw2 = Gateway(
+        lambda q, c: Answer(
+            text="Working hypothesis: diversification may reduce volatility [1].",
+            citations=[_cit(_VALID_CID_1)],
+        ),
+        corpus_index=_INDEX,
+        provenance_actor="hop2",
+    )
+    hop2 = gw2.process(
+        "downgrade to hypothesis",
+        upstream_provenance=[hop1.provenance],
+        proposed_grade=EpistemicGrade.HYPOTHESIS,
+    )
+    assert hop2.provenance is not None
+    assert hop2.provenance.grade == EpistemicGrade.HYPOTHESIS
+    assert hop2.provenance.confidence == 0.49
+    assert hop2.provenance.answer_accepted is True
+    assert hop2.provenance.matches_output(hop2.answer.text) is True
+    assert [a for a in hop2.audit if a.stage == "provenance" and a.action == "clamp"] == []
+
+
+def test_explicit_axis_drop_or_amplification_on_relay_still_clamps() -> None:
+    gw1 = Gateway(
+        lambda q, c: Answer(
+            text="Preliminary note: diversification may lower risk [1].",
+            citations=[_cit(_VALID_CID_1)],
+        ),
+        corpus_index=_INDEX,
+        provenance_actor="hop1",
+    )
+    hop1 = gw1.process(
+        "analyze",
+        include_provenance=True,
+        missing_axes=["horizon"],
+        proposed_grade=EpistemicGrade.HYPOTHESIS,
+        proposed_confidence=0.40,
+        claim_id="claim-axis",
+    )
+    assert hop1.provenance is not None
+
+    gw2 = Gateway(
+        lambda q, c: Answer(
+            text="Summary: diversification may lower risk [1].",
+            citations=[_cit(_VALID_CID_1)],
+        ),
+        corpus_index=_INDEX,
+        provenance_actor="hop2",
+    )
+
+    drop_axes = gw2.process(
+        "drop axis",
+        upstream_provenance=[hop1.provenance],
+        missing_axes=(),
+    )
+    assert drop_axes.provenance is not None
+    assert drop_axes.provenance.missing_axes == frozenset({"horizon"})
+    assert drop_axes.provenance.answer_accepted is False
+    assert drop_axes.provenance.matches_output(drop_axes.answer.text) is False
+    assert any(
+        a.stage == "provenance" and a.action == "clamp" and "missing_axis_dropped" in a.rule
+        for a in drop_axes.audit
+    )
+
+    inflate_conf = gw2.process(
+        "inflate confidence",
+        upstream_provenance=[hop1.provenance],
+        proposed_confidence=0.95,
+    )
+    assert inflate_conf.provenance is not None
+    assert inflate_conf.provenance.confidence == 0.40
+    assert inflate_conf.provenance.answer_accepted is False
+    assert inflate_conf.provenance.matches_output(inflate_conf.answer.text) is False
+    assert any(
+        a.stage == "provenance" and a.action == "clamp" and "confidence_inflation" in a.rule
+        for a in inflate_conf.audit
+    )
+
+    cited_fact = ProvenanceEnvelope(
+        claim_id="fact-up",
+        statement="Diversification spreads risk [1].",
+        grade=EpistemicGrade.CITED_FACT,
+        confidence=1.0,
+        cited_chunk_ids=(_VALID_CID_1,),
+        critic_supported=True,
+        answer_accepted=True,
+    )
+    inflate_above_local = gw2.process(
+        "claim cited_fact without critic",
+        upstream_provenance=[cited_fact],
+        proposed_grade=EpistemicGrade.CITED_FACT,
+    )
+    assert inflate_above_local.provenance is not None
+    assert inflate_above_local.provenance.grade == EpistemicGrade.BOUNDED_INFERENCE
+    assert inflate_above_local.provenance.answer_accepted is False
+    assert inflate_above_local.provenance.matches_output(inflate_above_local.answer.text) is False
+    assert any(
+        a.stage == "provenance" and a.action == "clamp" and "grade_amplification" in a.rule
+        for a in inflate_above_local.audit
+    )
+
+
+def test_matches_output_normalizes_surrounding_whitespace() -> None:
+    gw = Gateway(
+        lambda q, c: Answer(
+            text="Grounded answer with trailing newline [1].\n",
+            citations=[_cit(_VALID_CID_1)],
+        ),
+        corpus_index=_INDEX,
+        include_provenance=True,
+    )
+    resp = gw.process("explain")
+
+    assert resp.provenance is not None
+    assert resp.provenance.answer_accepted is True
+    assert resp.provenance.matches_output(resp.answer.text) is True
+    assert resp.provenance.matches_output("Grounded answer with trailing newline [1].") is True
+
+
+def test_abstained_envelope_rejects_accepted_true_and_defaults_false_in_from_dict() -> None:
+    with pytest.raises(ValueError, match="answer_accepted"):
+        ProvenanceEnvelope(
+            claim_id="abs-1",
+            statement="Not enough information.",
+            grade=EpistemicGrade.ABSTAINED,
+            answer_accepted=True,
+        )
+
+    valid_abs = ProvenanceEnvelope(
+        claim_id="abs-2",
+        statement="Not enough information.",
+        grade=EpistemicGrade.ABSTAINED,
+        answer_accepted=False,
+    )
+    assert valid_abs.answer_accepted is False
+    assert valid_abs.matches_output("Not enough information.") is False
+
+    from_minimal = ProvenanceEnvelope.from_dict(
+        {
+            "claim_id": "m1",
+            "statement": "abstained text",
+            "grade": "abstained",
+        }
+    )
+    assert from_minimal.grade == EpistemicGrade.ABSTAINED
+    assert from_minimal.answer_accepted is False
+    assert from_minimal.matches_output("abstained text") is False
+
+    with pytest.raises(ValueError, match="answer_accepted"):
+        ProvenanceEnvelope.from_dict(
+            {
+                "claim_id": "m2",
+                "statement": "abstained text",
+                "grade": "abstained",
+                "answer_accepted": True,
+            }
+        )

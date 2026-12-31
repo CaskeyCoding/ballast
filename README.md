@@ -307,6 +307,10 @@ Provenance tracking is off by default (`resp.provenance is None`), leaving defau
   answer declines, no `[n]` citation marker appears in the answer, or any `[n]` marker is out of
   range or unverified.
 
+Square-bracketed integers (`[1]`, `[1, 2]`) in answer text are parsed as 1-based inline source
+citations against the turn's supplied chunks; non-positive, out-of-range, or unverified markers
+fail closed to `abstained`.
+
 Serialize envelopes between agent steps with `env.to_dict()` / `ProvenanceEnvelope.from_dict(...)`
 and verify that shown output still matches the accepted claim via `env.matches_output(text)`.
 `ProvenanceEnvelope` is unsigned in-boundary metadata: only pass `upstream_provenance` produced by
