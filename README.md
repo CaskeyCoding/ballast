@@ -287,6 +287,34 @@ The pipeline makes several model calls per question (grade, generate, critique),
 scripts a reply for each one. `tests/test_demo.py` shows complete scripts for a block, a retry and a
 cited answer.
 
+## Opt-in epistemic provenance
+
+Provenance tracking is off by default (`resp.provenance is None`), leaving default
+`Gateway.process()` behavior unchanged. Pass `include_provenance=True` to `build_gateway(...)` or
+`gateway.process(...)` (or pass `upstream_provenance` on a downstream step) to attach a monotone
+`ProvenanceEnvelope`:
+
+- `cited_fact` (`<= 1.0`): granted only when the pipeline critic explicitly verified the final
+  unmodified answer and every `[n]` marker in the shown text maps to a supplied chunk verified in
+  the active corpus index.
+- `bounded_inference` (`<= 0.79`): maximum grade when valid verified `[n]` citations exist without
+  a passing critic verdict (for example, a custom handler or downstream synthesizer), when missing
+  evidence axes remain, or when a post-hook rewrote the answer after critic verification.
+- `abstained` (`0.0`): assigned when a guard blocks the turn, the critic rejects support, the
+  answer declines, no `[n]` citation marker appears in the answer, or any `[n]` marker is out of
+  range or unverified.
+
+Serialize envelopes between agent steps with `env.to_dict()` / `ProvenanceEnvelope.from_dict(...)`
+and verify that shown output still matches the accepted claim via `env.matches_output(text)`.
+`ProvenanceEnvelope` is unsigned in-boundary metadata: only pass `upstream_provenance` produced by
+trusted steps within your own execution boundary.
+
+Run the offline, no-key two-step handoff example:
+
+```bash
+python examples/provenance_two_step.py
+```
+
 ## Configuration
 
 Strategy, credential, caching, and guardrail options are config-driven (`core.config.Settings`, via

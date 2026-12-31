@@ -12,10 +12,12 @@ from __future__ import annotations
 import argparse
 import json
 import uuid
+from pathlib import Path
 
 from ballast.core.config import Settings
 from ballast.core.cost import BudgetExceeded, CostMeter
 from ballast.core.embed import get_embedder
+from ballast.core.epistemic import CorpusIndex
 from ballast.core.ingest import CORPUS_DIR, build_index, chunk_corpus
 from ballast.core.llm import LLMClient, LLMError
 from ballast.core.providers import create_client, create_registry
@@ -34,6 +36,8 @@ def build_gateway(
     *,
     base_client: LLMClient | None = None,
     settings: Settings | None = None,
+    corpus_dir: Path | None = None,
+    include_provenance: bool = False,
 ) -> Gateway:
     settings = settings or Settings()
     registry = create_registry(settings)
@@ -41,15 +45,32 @@ def build_gateway(
     client = MeteredClient(base, CostMeter(settings.run_budget_usd), trace)
     embedder = get_embedder(settings.embedder, model_name=settings.embed_model, settings=settings)
     store = get_store(settings.vector_store, chroma_dir=settings.chroma_dir)
-    build_index(CORPUS_DIR, embedder, store=store)
-    pairs = [(c.chunk_id, c.text) for c in chunk_corpus(CORPUS_DIR)]
+    active_corpus_dir = corpus_dir if corpus_dir is not None else CORPUS_DIR
+    build_index(active_corpus_dir, embedder, store=store)
+    loaded_chunks = chunk_corpus(active_corpus_dir)
+    pairs = [(c.chunk_id, c.text) for c in loaded_chunks]
+    corpus_index = CorpusIndex.from_texts({c.chunk_id: c.text for c in loaded_chunks})
     graph = build_pipeline(
         settings, client, registry, trace, store=store, embedder=embedder, chunks=pairs
     )
 
     def handler(question: str, correction: str | None) -> Answer:
         result = graph.invoke({"question": question, "correction": correction or "", "retries": 0})
-        return Answer(text=result["answer"], citations=result.get("citations", []))
+        docs = result.get("documents", [])
+        supplied = tuple(d.chunk.chunk_id for d in docs)
+        grounded = result.get("grounded")
+        relevant = result.get("relevant")
+        failed = bool(result.get("failed", False))
+        answer_text = result["answer"]
+        critic_supported = bool(grounded is True and relevant is True and not failed)
+        abstained = failed or answer_text.strip() == INSUFFICIENT or not critic_supported
+        return Answer(
+            text=answer_text,
+            citations=result.get("citations", []),
+            supplied_chunk_ids=supplied,
+            critic_supported=critic_supported,
+            abstained=abstained,
+        )
 
     ctx = HookContext(client, registry, settings)
     return Gateway(
@@ -57,6 +78,8 @@ def build_gateway(
         pre_hooks=compose_pre(settings.pre_hooks, ctx),
         post_hooks=compose_post(settings.post_hooks, ctx),
         trace=trace,
+        include_provenance=include_provenance,
+        corpus_index=corpus_index,
     )
 
 
