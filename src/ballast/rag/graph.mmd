@@ -5,6 +5,7 @@ config:
 ---
 graph TD;
 	__start__([<p>__start__</p>]):::first
+	start_turn(start_turn)
 	retrieve(retrieve)
 	grade_documents(grade_documents)
 	generate(generate)
@@ -12,7 +13,7 @@ graph TD;
 	rewrite_query(rewrite_query)
 	fallback(fallback)
 	__end__([<p>__end__</p>]):::last
-	__start__ --> retrieve;
+	__start__ --> start_turn;
 	critic -. &nbsp;end&nbsp; .-> __end__;
 	critic -.-> fallback;
 	critic -.-> rewrite_query;
@@ -22,7 +23,9 @@ graph TD;
 	grade_documents -.-> generate;
 	grade_documents -.-> rewrite_query;
 	retrieve --> grade_documents;
-	rewrite_query --> retrieve;
+	rewrite_query -.-> fallback;
+	rewrite_query -.-> retrieve;
+	start_turn --> retrieve;
 	fallback --> __end__;
 	classDef default fill:#f2f0ff,line-height:1.2
 	classDef first fill-opacity:0

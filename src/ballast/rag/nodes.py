@@ -24,6 +24,8 @@ from ballast.rag.state import Citation, RAGState, Turn
 from ballast.rag.truncate import format_context as format_context
 from ballast.rag.truncate import truncate_sources
 
+START_TURN = "start_turn"  # the graph's name for `start_turn_node`
+
 INSUFFICIENT = "I do not have enough information to answer that from the available material."
 
 
@@ -98,6 +100,35 @@ def _reconcile_prefix_chunk_ids(
     return list(dict.fromkeys(d.chunk.chunk_id for d in surviving_documents))
 
 
+def start_turn_node(state: RAGState) -> RAGState:
+    """Clear what an earlier turn of a saved conversation left behind.
+
+    This runs once, when a turn starts. Resuming a stopped turn does not run it again, so that turn
+    keeps its retry count, failure flag and correction. It writes only fields that hold something,
+    so the first turn of a conversation is unchanged.
+    """
+    update: RAGState = {}
+    if state.get("documents"):
+        update["documents"] = []
+    if state.get("failed"):
+        update["failed"] = False
+    if state.get("retries") and "documents" in state:  # on a first turn the caller set it
+        update["retries"] = 0
+    if state.get("critique"):
+        update["critique"] = ""
+    if state.get("grounded"):
+        update["grounded"] = False
+    if state.get("relevant"):
+        update["relevant"] = False
+    # A saved correction looks the same as a new one, so move it out of the input field. If the next
+    # turn brings no correction, the input field is then empty and this one is cleared.
+    correction = state.get("correction", "")
+    if correction or state.get("turn_correction"):
+        update["correction"] = ""
+        update["turn_correction"] = correction
+    return update
+
+
 def retrieve_node(state: RAGState, *, retriever: RetrieverLike, k: int, trace: Trace) -> RAGState:
     prior_prefix = state.get("prefix_chunk_ids")
     prefix_tracked = _tracks_prefix(retriever)
@@ -152,7 +183,7 @@ def generate_node(
     documents = truncated.kept
     reconciled_prefix = _reconcile_prefix_chunk_ids(state, documents)
     context = format_context(documents)
-    correction = state.get("correction", "")
+    correction = state.get("turn_correction") or state.get("correction", "")
     extra = f"\n\nIMPORTANT: {correction}" if correction else ""
     history = state.get("history", [])
     prior = "".join(f"\nEarlier Q: {t['question']}\nEarlier A: {t['answer']}" for t in history)
@@ -188,6 +219,8 @@ def grade_documents_node(
     documents = state.get("documents", [])
     if not documents:
         empty_update: RAGState = {"documents": []}
+        if state.get("failed") and not state.get("retries"):  # no new sources: keep the prefix
+            return empty_update
         reconciled = _reconcile_prefix_chunk_ids(state, [])
         if reconciled is not None:
             empty_update["prefix_chunk_ids"] = reconciled

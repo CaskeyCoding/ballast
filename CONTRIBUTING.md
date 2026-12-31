@@ -50,6 +50,18 @@ A normal test run checks the lockfile without requiring your installed versions 
 To compare installed versions too, set `BALLAST_STRICT_LOCK=1` before running pytest.
 `scripts/local_ci.py` enables this check for its pytest step.
 
+To run all the contributor checks with one command, use:
+
+```bash
+python scripts/local_ci.py --contributor
+```
+
+Contributor mode prints every check it relaxes or skips: the leak scan runs with
+`--builtin-only` (private `.leak_scan_terms` patterns skipped), pytest does not require
+`BALLAST_STRICT_LOCK=1`, and the eval gate is skipped because it checks a paid evaluation. That
+evaluation goes out of date after a few commits, and contributors never need to refresh it. It
+passes on a fresh clone without the private terms file.
+
 Do not expect `python scripts/local_ci.py` to pass on your clone. Its leak scan needs a private
 terms file, and its strict pytest step fails after a normal install because its package versions
 differ from `requirements.lock`. The maintainer runs these checks separately and never runs outside
