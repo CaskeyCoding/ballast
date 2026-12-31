@@ -808,3 +808,127 @@ def test_check_gate_skips_malformed_latency_values_without_raising() -> None:
 
     assert failures == []
     assert gate.check_gate(_metrics(), _THRESHOLDS, previous={"p95_latency_s": 2.0}) == []
+
+
+@pytest.mark.parametrize(
+    "bad_interval",
+    [
+        "bad",
+        [0.1],
+        [0.1, None],
+        ["x", "y"],
+        [0.0, 0.1, 0.2],
+        [True, 0.2],
+        [float("nan"), 0.2],
+        None,
+    ],
+)
+@pytest.mark.parametrize("allow_stale", [False, True])
+def test_nested_malformed_intervals_fail_cleanly_without_override_bypass(
+    bad_interval: object,
+    allow_stale: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _wire_real_history(monkeypatch, tmp_path)
+    _append_v2(tmp_path, "openai", metrics=_metrics(faithfulness_mean=1.0))
+    mixed: dict[str, object] = {"p95_latency_s": [0.9, 1.1], "faithfulness_mean": bad_interval}
+    _append_v2(
+        tmp_path,
+        "openai",
+        metrics=_metrics(faithfulness_mean=0.6),
+        intervals=mixed,
+    )
+    if allow_stale:
+        monkeypatch.setenv(gate.STALE_OVERRIDE_ENV, "1")
+
+    assert gate.main(["--provider", "openai"]) == 1
+    out = capsys.readouterr().out
+    assert "intervals metadata" in out
+    assert "Traceback" not in out
+    assert "eval gate PASSED" not in out
+
+
+def test_malformed_interval_for_untracked_metric_still_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _wire_real_history(monkeypatch, tmp_path)
+    _append_v2(tmp_path, "anthropic", intervals={"untracked_metric": [0.1, 0.2, 0.3]})
+
+    assert gate.main() == 1
+    assert "intervals metadata" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("mode", ["missing", "none", "empty", "blank", "int"])
+@pytest.mark.parametrize("allow_stale", [False, True])
+def test_schema_v2_requires_nonempty_string_behavior_fingerprint(
+    mode: str,
+    allow_stale: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _wire_real_history(monkeypatch, tmp_path)
+    metadata = _metadata("anthropic")
+    metadata["schema_version"] = 2
+    if mode == "missing":
+        metadata.pop("behavior_fingerprint", None)
+    elif mode == "none":
+        metadata["behavior_fingerprint"] = None
+    elif mode == "empty":
+        metadata["behavior_fingerprint"] = ""
+    elif mode == "blank":
+        metadata["behavior_fingerprint"] = "   "
+    else:
+        metadata["behavior_fingerprint"] = 12345
+    _append_row(tmp_path, _metrics(), metadata=metadata)
+    if allow_stale:
+        monkeypatch.setenv(gate.STALE_OVERRIDE_ENV, "1")
+
+    assert gate.main() == 1
+    out = capsys.readouterr().out
+    assert "behavior_fingerprint must be a non-empty string" in out
+    assert "eval gate PASSED" not in out
+
+
+def test_legacy_entry_without_behavior_fingerprint_still_uses_legacy_staleness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _wire_real_history(monkeypatch, tmp_path)
+    metadata: dict[str, object] = {"provider": "anthropic"}
+    _append_row(tmp_path, _metrics(), metadata=metadata, sha=HEAD_SHORT)
+
+    assert gate.main() == 0
+    out = capsys.readouterr().out
+    assert "behavior_fingerprint must be a non-empty string" not in out
+    assert "eval gate PASSED" in out
+
+
+def test_truncated_jsonl_ledger_fails_with_explicit_unreadable_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _wire_real_history(monkeypatch, tmp_path)
+    _append_v2(tmp_path, "anthropic")
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write('{"sha": "truncated"\n')
+
+    assert gate.main() == 1
+    out = capsys.readouterr().out
+    assert "no matching ledger result" in out
+    assert "ledger empty or unreadable" in out
+    assert "eval gate PASSED" not in out
+
+
+def test_unreadable_ledger_oserror_fails_with_explicit_unreadable_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def _raise_oserror() -> list[dict[str, object]]:
+        raise OSError("simulated unreadable ledger")
+
+    monkeypatch.setattr(gate, "read_history", _raise_oserror)
+
+    assert gate.main() == 1
+    out = capsys.readouterr().out
+    assert "no matching ledger result" in out
+    assert "ledger empty or unreadable" in out

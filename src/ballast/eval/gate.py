@@ -26,7 +26,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
-from typing import TypeGuard
+from typing import TypeGuard, cast
 
 from ballast.core.config import load_thresholds
 from ballast.eval.fingerprint import behavior_fingerprint
@@ -62,6 +62,12 @@ _PROVIDER_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]*")
 
 def _is_num(value: object) -> TypeGuard[int | float]:
     return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _is_valid_interval(value: object) -> bool:
+    return (
+        isinstance(value, list | tuple) and len(value) == 2 and all(_is_num(part) for part in value)
+    )
 
 
 def _numeric_metrics(metrics: Mapping[str, object]) -> dict[str, float]:
@@ -135,13 +141,24 @@ def _metadata_failures(entry: Mapping[str, object]) -> list[str]:
         schema_version = entry["schema_version"]
         if not isinstance(schema_version, int) or isinstance(schema_version, bool):
             failures.append("schema_version metadata must be an integer")
+    if is_v2_entry(entry):
+        recorded_fp = entry.get("behavior_fingerprint")
+        if not isinstance(recorded_fp, str) or not recorded_fp.strip():
+            failures.append("behavior_fingerprint must be a non-empty string on schema v2 entries")
     if "n" in entry and entry["n"] is not None:
         n = entry["n"]
         if not isinstance(n, int) or isinstance(n, bool) or n <= 0:
             failures.append("n must be a positive integer when present")
     if "intervals" in entry and entry["intervals"] is not None:
-        if not isinstance(entry["intervals"], dict):
+        intervals = entry["intervals"]
+        if not isinstance(intervals, dict):
             failures.append("intervals metadata must be an object when present")
+        else:
+            for name, band in intervals.items():
+                if not _is_valid_interval(band):
+                    failures.append(
+                        f"intervals metadata entry for {name} must be two finite numbers"
+                    )
     return failures
 
 
@@ -372,7 +389,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     source = source_or_raw
     print(f"eval gate: requested provider {provider} (source: {source})")
 
-    history = read_history()
+    try:
+        history = read_history()
+    except (ValueError, OSError, TypeError):
+        print(
+            f"EVAL GATE FAILED: no matching ledger result found for requested provider "
+            f"'{provider}' (ledger empty or unreadable)"
+        )
+        return 1
     if not isinstance(history, list) or not history:
         print(
             f"EVAL GATE FAILED: no matching ledger result found for requested provider "
@@ -450,11 +474,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     failures += check_gate(metrics, load_thresholds(), previous=prev)
     if baseline is not None and prev is not None:
-        intervals = latest.get("intervals")
+        raw_intervals = latest.get("intervals")
+        clean_intervals: dict[str, Sequence[float]] = {}
+        if isinstance(raw_intervals, dict):
+            for name, band in raw_intervals.items():
+                if isinstance(name, str) and _is_valid_interval(band):
+                    clean_intervals[name] = cast(Sequence[float], band)
         failures += detect_regressions(
             _numeric_metrics(metrics),
             prev,
-            intervals=intervals if isinstance(intervals, dict) else None,
+            intervals=clean_intervals or None,
         )
     return _finish(failures, stale)
 
