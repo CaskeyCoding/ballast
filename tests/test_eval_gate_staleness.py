@@ -7,6 +7,7 @@ docs-only override env var.
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -28,6 +29,34 @@ def _rev(spec: str) -> str:
         ["git", "rev-parse", "--short", spec], cwd=_ROOT, capture_output=True, text=True, check=True
     )
     return out.stdout.strip()
+
+
+@pytest.fixture
+def history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Commits of a small straight-line repository the gate reads instead of this checkout.
+
+    `history[n]` is n commits behind HEAD. In this checkout that count depends on the branch: when
+    HEAD is a merge commit, its first parent is also behind by every commit the merge brought in.
+    """
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "Tester")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "tester@users.noreply.github.com")
+
+    def git(*args: str) -> str:
+        out = subprocess.run(
+            ["git", *args], cwd=tmp_path, capture_output=True, text=True, check=True
+        )
+        return out.stdout.strip()
+
+    git("init", "-q")
+    for number in range(DEFAULT_MAX_BEHIND + 2):
+        git("commit", "-q", "--allow-empty", "-m", f"commit {number}")
+    monkeypatch.setattr("ballast.eval.gate.REPO_ROOT", tmp_path)
+    return git("rev-list", "HEAD").splitlines()
 
 
 def test_fresh_entry_is_not_stale() -> None:
@@ -52,8 +81,8 @@ def test_commits_behind_head_is_zero() -> None:
     assert commits_behind(_rev("HEAD")) == 0
 
 
-def test_commits_behind_parent_is_one() -> None:
-    assert commits_behind(_rev("HEAD~1")) == 1
+def test_commits_behind_parent_is_one(history: list[str]) -> None:
+    assert commits_behind(history[1]) == 1
 
 
 def test_commits_behind_unknown_sha_is_none() -> None:
@@ -71,10 +100,11 @@ def test_override_env_accepts_stale_entry(monkeypatch: pytest.MonkeyPatch) -> No
     assert _check_staleness("unknown") == 0
 
 
-def test_max_behind_env_widens_window(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_max_behind_env_widens_window(monkeypatch: pytest.MonkeyPatch, history: list[str]) -> None:
     monkeypatch.delenv(STALE_OVERRIDE_ENV, raising=False)
-    behind = commits_behind(_rev(f"HEAD~{DEFAULT_MAX_BEHIND + 1}"))
-    assert behind == DEFAULT_MAX_BEHIND + 1
-    assert _check_staleness(_rev(f"HEAD~{DEFAULT_MAX_BEHIND + 1}")) == 1
+    monkeypatch.delenv("BALLAST_EVAL_GATE_MAX_BEHIND", raising=False)
+    beyond = history[DEFAULT_MAX_BEHIND + 1]
+    assert commits_behind(beyond) == DEFAULT_MAX_BEHIND + 1
+    assert _check_staleness(beyond) == 1
     monkeypatch.setenv("BALLAST_EVAL_GATE_MAX_BEHIND", str(DEFAULT_MAX_BEHIND + 1))
-    assert _check_staleness(_rev(f"HEAD~{DEFAULT_MAX_BEHIND + 1}")) == 0
+    assert _check_staleness(beyond) == 0
