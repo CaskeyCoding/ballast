@@ -922,11 +922,370 @@ def test_cache_enabled_wires_runtime_client_and_embedder_factories(
     assert isinstance(cached_oai, CachingClient)
     assert cached_oai.provider == "openai"
 
-    # Embedder factory wraps in CachedEmbedder when settings.cache_enabled is True.
-    wrapped_emb = get_embedder("hashing", settings=cached_anth_settings)
-    assert isinstance(wrapped_emb, CachedEmbedder)
-    v1 = wrapped_emb.embed("diversification")
-    v2 = wrapped_emb.embed("diversification")
-    assert np.allclose(v1, v2)
-    assert wrapped_emb.misses == 1 and wrapped_emb.hits == 1
+    # Hashing embedder skips CachedEmbedder even when settings.cache_enabled is True,
+    # while non-hashing embedders wrap in CachedEmbedder.
+    assert isinstance(get_embedder("hashing", settings=cached_anth_settings), HashingEmbedder)
+    wrapped_st = get_embedder("sentence-transformers", settings=cached_anth_settings)
+    assert isinstance(wrapped_st, CachedEmbedder)
+
+
+# --- 8. OSError-resilient saves, validation gate, eval bypass, batch writes, disabled load -----
+
+
+@pytest.mark.parametrize("failure_mode", ["file_blocker", "permission_error"])
+def test_cache_save_errors_warn_preserve_memory_and_never_fail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure_mode: str,
+) -> None:
+    import logging
+    import os
+
+    if failure_mode == "file_blocker":
+        blocker = tmp_path / "not_a_dir"
+        blocker.write_text("x", encoding="utf-8")
+        llm_path = blocker / "llm_cache.json"
+        emb_path = blocker / "embed_cache.json"
+    else:
+        llm_path = tmp_path / "llm_cache.json"
+        emb_path = tmp_path / "embed_cache.json"
+        monkeypatch.setattr(
+            os, "replace", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("locked"))
+        )
+
+    now = [100.0]
+    rc = ResponseCache(disk_path=llm_path, ttl_seconds=10.0, clock=lambda: now[0])
+    ec = EmbeddingCache(disk_path=emb_path, ttl_seconds=10.0, clock=lambda: now[0])
+    secret_reply = "sensitive-reply-text-do-not-log"
+    resp = LLMResponse(secret_reply, "claude-sonnet-5-5", 100, 50, "end_turn")
+    vec = np.array([1.0, 2.0], dtype=np.float64)
+
+    with caplog.at_level(logging.WARNING):
+        rc.put("k1", resp)
+        assert rc.get("k1") == resp
+
+        ec.put("e1", vec)
+        got_v = ec.get("e1")
+        assert got_v is not None and np.allclose(got_v, vec)
+
+        ec.put_many([("e2", vec), ("e3", vec)])
+        assert ec.get("e2") is not None and ec.get("e3") is not None
+
+        # Expired-entry get() attempts to persist eviction and must also survive OSError.
+        now[0] = 120.0
+        assert rc.get("k1") is None
+        assert ec.get("e1") is None
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) >= 4
+    for msg in warnings:
+        assert secret_reply not in msg
+
+
+@pytest.mark.parametrize("failure_mode", ["file_blocker", "permission_error"])
+def test_budget_cap_and_gateway_hold_when_cache_save_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure_mode: str,
+) -> None:
+    import logging
+    import os
+
+    from ballast.core.cost import BudgetExceeded
+    from ballast.gateway.gateway import Gateway
+    from ballast.gateway.types import Answer
+
+    if failure_mode == "file_blocker":
+        blocker = tmp_path / "not_a_dir"
+        blocker.write_text("x", encoding="utf-8")
+        cache_path = blocker / "llm_cache.json"
+    else:
+        cache_path = tmp_path / "llm_cache.json"
+        monkeypatch.setattr(
+            os, "replace", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("locked"))
+        )
+
+    # claude-sonnet-5-5: $2/MTok input, $10/MTok output.
+    # 2,500 in ($0.005) + 1,000 out ($0.010) = $0.015/call -> 7 calls = $0.105 > $0.10.
+    class _FixedCostClient:
+        provider = "anthropic"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(
+            self,
+            messages: Any,
+            *,
+            model: str,
+            system: str | None = None,
+            max_tokens: int = 4096,
+            temperature: float = 0.0,
+        ) -> LLMResponse:
+            self.calls += 1
+            return LLMResponse(
+                text=f"Real grounded reply #{self.calls}",
+                model=model,
+                input_tokens=2_500,
+                output_tokens=1_000,
+                stop_reason="end_turn",
+            )
+
+    raw = _FixedCostClient()
+    cache = ResponseCache(disk_path=cache_path, enabled=True)
+    caching = CachingClient(raw, cache, provider="anthropic")
+    meter, trace = CostMeter(cap_usd=0.10), Trace("save-error-budget")
+    metered = MeteredClient(caching, meter, trace)
+
+    def _handler(question: str, _correction: str | None) -> Answer:
+        r = metered.complete([{"role": "user", "content": question}], model="claude-sonnet-5-5")
+        return Answer(text=r.text, citations=[])
+
+    gateway = Gateway(_handler, trace=trace)
+    answers: list[str] = []
+    stopped_by_budget = False
+
+    with caplog.at_level(logging.WARNING):
+        for i in range(12):
+            try:
+                gw_resp = gateway.process(f"Question number {i}?")
+                answers.append(gw_resp.answer.text)
+            except BudgetExceeded:
+                stopped_by_budget = True
+                break
+
+    assert stopped_by_budget is True
+    assert raw.calls == 7
+    assert len(answers) == 7
+    assert all(a.startswith("Real grounded reply #") for a in answers)
+    assert all("do not have enough information" not in a.lower() for a in answers)
+    assert meter.spent_usd == pytest.approx(0.105)
+    assert trace.total_cost_usd == pytest.approx(0.105)
+    assert any(r.levelno >= logging.WARNING for r in caplog.records)
+
+
+def test_invalid_guard_and_grader_replies_are_never_cached_and_recover_after_restart(
+    tmp_path: Path,
+) -> None:
+    from ballast.core.cache import response_validation
+    from ballast.core.config import ModelRegistry
+    from ballast.core.store import Chunk, Retrieved
+    from ballast.core.structured import StructuredError
+    from ballast.gateway.input.advice import AdviceSolicitationGuard
+    from ballast.gateway.output.toxicity import ToxicityGuard
+    from ballast.gateway.types import Answer, Request
+    from ballast.rag.nodes import grade_documents_node
+
+    disk_path = tmp_path / "llm_cache.json"
+    registry = ModelRegistry()
+
+    # 1. AdviceSolicitationGuard: call 1 (+ repair) returns invalid JSON -> StructuredError,
+    #    0 entries written to memory or disk; call 2 returns valid JSON -> succeeds & caches;
+    #    fresh cache reopened from disk serves call 3 with 0 provider calls.
+    bad_then_good = FakeLLMClient(
+        [
+            "not valid json at all",
+            "still not valid json",
+            '{"solicitation": false, "reason": "general educational question"}',
+        ]
+    )
+    c1 = ResponseCache(disk_path=disk_path, enabled=True)
+    client1 = CachingClient(bad_then_good, c1, provider="anthropic")
+    guard1 = AdviceSolicitationGuard(client1, registry)
+    req = Request(question="Should I understand how diversification works in my portfolio?")
+
+    with pytest.raises(StructuredError):
+        guard1.check(req)
+    assert len(c1) == 0
+    assert not disk_path.exists()
+
+    ok = guard1.check(req)
+    assert ok.action == "allow"
+    assert len(c1) == 1
+    assert disk_path.is_file()
+
+    # Simulated restart from disk: empty FakeLLMClient proves cached valid verdict is served.
+    c2 = ResponseCache(disk_path=disk_path, enabled=True)
+    client2 = CachingClient(FakeLLMClient([]), c2, provider="anthropic")
+    guard2 = AdviceSolicitationGuard(client2, registry)
+    assert guard2.check(req).action == "allow"
+    assert client2.hits == 1
+
+    # 2. grade_documents_node and ToxicityGuard also skip caching on invalid JSON.
+    disk2 = tmp_path / "llm_cache_other.json"
+    c_other = ResponseCache(disk_path=disk2, enabled=True)
+    bad_client = CachingClient(
+        FakeLLMClient(["{broken", "{broken", "{broken", "{broken"]),
+        c_other,
+        provider="anthropic",
+    )
+    doc = Retrieved(
+        chunk=Chunk(
+            chunk_id="c1",
+            title="T",
+            source="S",
+            url="https://example.com",
+            heading_path="H",
+            text="Diversification spreads risk.",
+        ),
+        score=0.9,
+    )
+    out = grade_documents_node(
+        {"question": "What is diversification?", "documents": [doc]},
+        client=bad_client,
+        registry=registry,
+        trace=Trace("bad-grade"),
+    )
+    assert out.get("failed") is True
+    assert len(c_other) == 0
+
+    tox = ToxicityGuard(bad_client, registry)
+    with pytest.raises(StructuredError):
+        tox.check(Request(question="q"), Answer(text="A substantive answer.", citations=[]))
+    assert len(c_other) == 0
+
+    # 3. Stacked response_validation + None reset restore cleanly in finally and work on stream().
+    c_stack = ResponseCache(enabled=True)
+    stream_base = _StopReasonClient(provider="anthropic", stop_reason="end_turn", text="hello")
+    stream_client = CachingClient(stream_base, c_stack, provider="anthropic")
+    msgs = [{"role": "user", "content": "stack test"}]
+
+    with response_validation(lambda r: "hello" in r.text):
+        with response_validation(lambda _r: False):
+            _drain_stream(stream_client.stream(msgs, model="claude-sonnet-5-5"))
+            assert len(c_stack) == 0
+        # Inner validator restored; outer validator allows caching when None overrides or passes.
+        with response_validation(None):
+            _drain_stream(stream_client.stream(msgs, model="claude-sonnet-5-5"))
+            assert len(c_stack) == 1
+
+
+def test_eval_runners_ignore_cache_enabled_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from ballast.core import providers
+    from ballast.eval import calibration, matrix, run_cli
+
+    monkeypatch.setenv("CACHE_ENABLED", "true")
+    monkeypatch.setenv("CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("EMBEDDER", "hashing")
+    monkeypatch.setenv("VECTOR_STORE", "memory")
+    monkeypatch.setenv("EVAL_CACHE", "false")
+    monkeypatch.setenv("PRE_HOOKS", "[]")
+    monkeypatch.setenv("POST_HOOKS", "[]")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-anthropic-key")
+
+    seen_client_settings: list[bool] = []
+    seen_embed_settings: list[bool] = []
+    fake_llm = FakeLLMClient(default='{"supported": true, "relevant": true, "reason": "ok"}')
+
+    orig_create_client = providers.create_client
+
+    def _spy_create_client(s: Settings) -> Any:
+        seen_client_settings.append(s.cache_enabled)
+        monkeypatch.setattr(providers, "ClaudeClient", lambda _k, **_kw: fake_llm)
+        return orig_create_client(s)
+
+    def _spy_get_embedder(
+        name: str = "sentence-transformers", *, model_name: str = "all-MiniLM-L6-v2", **kwargs: Any
+    ) -> Any:
+        s = kwargs.get("settings")
+        seen_embed_settings.append(False if s is None else s.cache_enabled)
+        return HashingEmbedder()
+
+    monkeypatch.setattr(providers, "create_client", _spy_create_client)
+    monkeypatch.setattr(run_cli, "create_client", _spy_create_client)
+    monkeypatch.setattr(matrix, "create_client", _spy_create_client)
+    monkeypatch.setattr(run_cli, "get_embedder", _spy_get_embedder)
+    monkeypatch.setattr(matrix, "get_embedder", _spy_get_embedder)
+
+    # 1. run_cli
+    monkeypatch.setattr(sys, "argv", ["eval", "--limit", "1"])
+    monkeypatch.setattr(run_cli, "case_log_path", lambda _sha: tmp_path / "eval.cases.jsonl")
+    monkeypatch.setattr(
+        run_cli,
+        "run_evaluation",
+        lambda *_a, **_kw: SimpleNamespace(metrics={}, per_category={}, cases=[], n=1),
+    )
+    monkeypatch.setattr(run_cli, "write_results", lambda *_: "offline")
+    monkeypatch.setattr(run_cli, "save_trace", lambda *_: None)
+    run_cli.main()
+
+    # 2. matrix
+    monkeypatch.setattr(sys, "argv", ["matrix", "--matrix", "haiku", "--limit", "1"])
+    monkeypatch.setattr(matrix, "case_log_path", lambda _sha: tmp_path / "matrix.cases.jsonl")
+    monkeypatch.setattr(
+        matrix,
+        "run_evaluation",
+        lambda *_a, **_kw: SimpleNamespace(metrics={}, per_category={}, cases=[]),
+    )
+    matrix.main()
+
+    # 3. calibration
+    monkeypatch.setattr(
+        calibration,
+        "load_labels",
+        lambda: [calibration.LabeledExample(question="q", answer="a", source="s", faithful=True)],
+    )
+    calibration.main()
+
+    assert seen_client_settings == [False, False, False]
+    assert seen_embed_settings == [False, False]
+    assert not (tmp_path / "llm_cache.json").exists()
+    assert not (tmp_path / "embed_cache.json").exists()
+
+
+def test_hashing_skipped_and_cold_150_text_batch_writes_disk_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import time
+
+    settings = Settings(_env_file=None, embedder="hashing", cache_enabled=True, cache_dir=tmp_path)  # type: ignore[call-arg]
+    assert isinstance(get_embedder("hashing", settings=settings), HashingEmbedder)
+
+    replace_calls = 0
+    orig_replace = os.replace
+
+    def _counting_replace(src: Any, dst: Any) -> None:
+        nonlocal replace_calls
+        replace_calls += 1
+        orig_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _counting_replace)
+
+    base = _CountingEmbedder(dim=32, cache_id="fake-st:32")
+    emb_cache = EmbeddingCache(cache_dir=tmp_path, enabled=True)
+    cached = CachedEmbedder(base, emb_cache)
+    texts = [f"unique financial education text {i}" for i in range(150)]
+
+    start = time.perf_counter()
+    mat = cached.embed_batch(texts)
+    elapsed = time.perf_counter() - start
+
+    assert mat.shape == (150, 32)
+    assert base.calls == 150
+    assert replace_calls == 1
+    assert elapsed < 0.5
     assert (tmp_path / "embed_cache.json").is_file()
+
+
+def test_disabled_load_never_reads_disk_for_response_or_embedding_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    llm_file = tmp_path / "llm_cache.json"
+    emb_file = tmp_path / "embed_cache.json"
+    llm_file.write_text('{"version": 2, "entries": []}', encoding="utf-8")
+    emb_file.write_text('{"version": 1, "entries": []}', encoding="utf-8")
+
+    def _forbid_read(*_args: Any, **_kwargs: Any) -> str:
+        raise AssertionError("disabled cache.load() must not read disk")
+
+    monkeypatch.setattr(Path, "read_text", _forbid_read)
+    rc = ResponseCache.load(llm_file, enabled=False)
+    ec = EmbeddingCache.load(emb_file, enabled=False)
+    assert len(rc) == 0 and len(ec) == 0

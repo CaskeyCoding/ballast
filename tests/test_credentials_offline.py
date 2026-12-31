@@ -212,19 +212,19 @@ def test_isolated_paid_runner_ignores_ambient_keys_and_fetches_only_intended_aws
     monkeypatch.setenv("RUN_BUDGET_USD", "99.0")
     monkeypatch.setenv("OPENAI_REGION", "eu-west-1")
 
-    # Helper 1 (OpenAI with explicit region): strips all ambient keys/flags and pins region.
+    # Helper 1 (OpenAI with explicit region): overrides ambient keys/flags and pins region.
     child_env = isolated_runner_env(
         provider="openai",
         secret_id="paid-eval/openai-key",
         aws_region="us-west-2",
     )
     for key_var in ALL_PROVIDER_KEY_ENV_VARS:
-        assert key_var not in child_env
-    assert "ANTHROPIC_SECRET_ID" not in child_env
+        assert not child_env.get(key_var)
+    assert not child_env.get("ANTHROPIC_SECRET_ID")
     assert "GEMINI_SECRET_ID" not in child_env
-    assert "OFFLINE_MODE" not in child_env
-    assert "OPENAI_MODEL" not in child_env
-    assert "RUN_BUDGET_USD" not in child_env
+    assert child_env["OFFLINE_MODE"] == "false"
+    assert child_env["OPENAI_MODEL"] == ""
+    assert child_env["RUN_BUDGET_USD"] == "1.0"
     assert child_env["LLM_PROVIDER"] == "openai"
     assert child_env["CREDENTIAL_SOURCE"] == "aws_only"
     assert child_env["OPENAI_SECRET_ID"] == "paid-eval/openai-key"
@@ -241,20 +241,22 @@ def test_isolated_paid_runner_ignores_ambient_keys_and_fetches_only_intended_aws
         secret_id="paid-eval/openai-key",
     )
     assert child_oai_default["OPENAI_REGION"] == "us-east-1"
+    assert child_oai_default["AWS_REGION"] == ""
     assert child_oai_default["PROMPT_CACHING"] == "false"
     assert child_oai_default["CACHE_ENABLED"] == "false"
     assert child_oai_default["EVAL_CACHE"] == "false"
     assert child_oai_default["OFFLINE"] == "false"
 
-    # Helper 1 (Anthropic): strips ambient OPENAI_REGION too.
+    # Helper 1 (Anthropic): overrides ambient OPENAI_REGION too so .env cannot inject eu-west-1.
     child_anth = isolated_runner_env(
         provider="anthropic",
         secret_id="paid-eval/anthropic-key",
         aws_region="us-west-2",
     )
-    assert "OPENAI_REGION" not in child_anth
+    assert child_anth["OPENAI_REGION"] == "us-west-2"
     assert child_anth["AWS_REGION"] == "us-west-2"
     assert child_anth["ANTHROPIC_SECRET_ID"] == "paid-eval/anthropic-key"
+    assert not child_anth.get("OPENAI_SECRET_ID")
     assert child_anth["PROMPT_CACHING"] == "false"
     assert child_anth["CACHE_ENABLED"] == "false"
     assert child_anth["EVAL_CACHE"] == "false"
@@ -311,6 +313,74 @@ def test_isolated_paid_runner_ignores_ambient_keys_and_fetches_only_intended_aws
     )  # type: ignore[call-arg]
     with pytest.raises(RuntimeError, match="OPENAI_SECRET_ID"):
         aws_only_missing.resolve_api_key(fetch=_fetch)
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai"])
+@pytest.mark.parametrize("aws_region", ["us-west-2", None])
+def test_isolated_runner_env_overrides_hostile_dotenv_in_cwd(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: Any,
+    aws_region: str | None,
+) -> None:
+    import os
+
+    hostile_dotenv = tmp_path / ".env"
+    hostile_dotenv.write_text(
+        "\n".join(
+            [
+                "LLM_PROVIDER=openai",
+                "CREDENTIAL_SOURCE=env_only",
+                "ANTHROPIC_API_KEY=hostile-anth-key",
+                "OPENAI_API_KEY=hostile-oai-key",
+                "ANTHROPIC_SECRET_ID=hostile/anth",
+                "OPENAI_SECRET_ID=hostile/oai",
+                "AWS_REGION=ap-southeast-1",
+                "OPENAI_REGION=eu-west-1",
+                "OPENAI_MODEL=gpt-5.4-mini",
+                "RUN_BUDGET_USD=99.0",
+                "CACHE_ENABLED=true",
+                "PROMPT_CACHING=true",
+                "EVAL_CACHE=true",
+                "OFFLINE=true",
+                "OFFLINE_MODE=true",
+                "EMBEDDER=hashing",
+                "EMBED_MODEL=other-model",
+                'PRE_HOOKS=["size"]',
+                'POST_HOOKS=["schema"]',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(tmp_path)
+    secret_id = f"paid-eval/{provider}-key"
+    child_env = isolated_runner_env(
+        env=dict(os.environ),
+        provider=provider,
+        secret_id=secret_id,
+        aws_region=aws_region,
+    )
+    monkeypatch.setattr(os, "environ", child_env)
+
+    from_env = Settings()
+    from_helper = Settings.for_isolated_paid_runner(
+        provider=provider,
+        secret_id=secret_id,
+        aws_region=aws_region,
+    )
+    assert from_env == from_helper
+    assert from_env.anthropic_api_key is None
+    assert from_env.openai_api_key is None
+    assert from_env.openai_model is None
+    assert from_env.run_budget_usd == 1.0
+    assert from_env.cache_enabled is False
+    assert from_env.prompt_caching is False
+    assert from_env.eval_cache is False
+    assert from_env.offline_mode is False
+    assert from_env.embedder == "sentence-transformers"
+    assert from_env.openai_region == (aws_region if aws_region is not None else "us-east-1")
 
 
 # --- 4. Zero credentials in repr, str, model_dump, vars, logs, or exceptions --------------------
