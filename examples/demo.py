@@ -7,7 +7,9 @@
   3. a cited ANSWER       - an on-corpus question returns a grounded answer with sources.
 
 Each scenario builds its own gateway and trace, runs the question, and prints the path it actually
-took (block / self-heal / cited), so the three subsystems are visible working together. The pipeline
+took (block / self-heal / cited), so the three subsystems are visible working together. Real runs
+resolve credentials env-first (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`; AWS Secrets Manager is
+queried only when `ANTHROPIC_SECRET_ID` or `OPENAI_SECRET_ID` is explicitly set). The pipeline
 takes an injected client, so a test drives each path deterministically with FakeLLMClient and no key
 (see tests/test_demo.py).
 """
@@ -49,8 +51,9 @@ SCENARIOS: list[Scenario] = [
     ),
 ]
 
-# A per-scenario factory lets a test inject a different FakeLLMClient per path; the real run uses one
-# ClaudeClient for all three (factory is None -> build_gateway resolves the key from Secrets Manager).
+# A per-scenario factory lets a test inject a different FakeLLMClient per path; the real run uses
+# the configured provider client (factory is None -> build_gateway resolves env-first credentials
+# or AWS Secrets Manager when *_SECRET_ID is explicitly set).
 ClientFactory = Callable[[Scenario], LLMClient]
 
 

@@ -25,6 +25,9 @@ runs/
 # Eval LLM response cache (regenerable)
 .eval_cache.json
 
+# Opt-in local runtime response and embedding caches (regenerable, plaintext replies)
+.ballast_cache/
+
 # OS
 .DS_Store
 Thumbs.db

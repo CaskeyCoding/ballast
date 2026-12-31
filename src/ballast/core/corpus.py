@@ -99,7 +99,8 @@ def _relative_posix(path: Path, corpus_dir: Path | None) -> str:
 
 def is_bundled_corpus(corpus_dir: Path | str) -> bool:
     """Return True when `corpus_dir` resolves to the repository's bundled `corpus/` directory."""
-    return Path(corpus_dir).resolve() == BUNDLED_CORPUS_DIR.resolve()
+    # Compared as text, because Windows paths compare equal when only the letter case differs.
+    return str(Path(corpus_dir).resolve()) == str(BUNDLED_CORPUS_DIR.resolve())
 
 
 def resolve_strict_frontmatter(corpus_dir: Path | str, strict_frontmatter: bool | None) -> bool:

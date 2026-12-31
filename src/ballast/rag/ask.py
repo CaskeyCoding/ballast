@@ -1,8 +1,9 @@
 """`make ask` / `python -m ballast.rag.ask "question"`: the full stack, gateway + RAG.
 
-Wires the selected provider through MeteredClient with credentials from Secrets Manager,
-an in-process corpus index, the self-healing RAG graph, and the guardrails gateway.
-Prints the guardrail audit, the cited answer, and cost.
+Wires the selected provider through MeteredClient with env-first credentials (`ANTHROPIC_API_KEY`
+or `OPENAI_API_KEY`; AWS Secrets Manager is queried only when `ANTHROPIC_SECRET_ID` or
+`OPENAI_SECRET_ID` is explicitly set), an in-process corpus index, the self-healing RAG graph,
+and the guardrails gateway. Prints the guardrail audit, the cited answer, and cost.
 `--show-trace` dumps the RAG run trace.
 """
 
@@ -11,14 +12,16 @@ from __future__ import annotations
 import argparse
 import json
 import uuid
+from pathlib import Path
 
 from ballast.core.config import Settings
 from ballast.core.cost import BudgetExceeded, CostMeter
 from ballast.core.embed import get_embedder
+from ballast.core.index import CorpusIndex
 from ballast.core.ingest import CORPUS_DIR, build_index, chunk_corpus
 from ballast.core.llm import LLMClient, LLMError
 from ballast.core.providers import create_client, create_registry
-from ballast.core.store import get_store
+from ballast.core.store import ChromaStore, get_corpus_store
 from ballast.core.trace import MeteredClient, Trace
 from ballast.gateway.compose import HookContext, compose_post, compose_pre
 from ballast.gateway.fallback import INSUFFICIENT
@@ -33,24 +36,45 @@ def build_gateway(
     *,
     base_client: LLMClient | None = None,
     settings: Settings | None = None,
+    corpus_dir: Path = CORPUS_DIR,
+    corpus_index: CorpusIndex | None = None,
+    policy_path: Path | str | None = None,
+    strict_frontmatter: bool | None = None,
 ) -> Gateway:
     settings = settings or Settings()
     registry = create_registry(settings)
     base = base_client if base_client is not None else create_client(settings)
     client = MeteredClient(base, CostMeter(settings.run_budget_usd), trace)
-    embedder = get_embedder(settings.embedder, model_name=settings.embed_model)
-    store = get_store(settings.vector_store, chroma_dir=settings.chroma_dir)
-    build_index(CORPUS_DIR, embedder, store=store)
-    pairs = [(c.chunk_id, c.text) for c in chunk_corpus(CORPUS_DIR)]
-    graph = build_pipeline(
-        settings, client, registry, trace, store=store, embedder=embedder, chunks=pairs
-    )
+    if corpus_index is not None:
+        graph = build_pipeline(settings, client, registry, trace, index=corpus_index)
+    else:
+        embedder = get_embedder(
+            settings.embedder, model_name=settings.embed_model, settings=settings
+        )
+        store = get_corpus_store(
+            settings.vector_store,
+            chroma_dir=settings.chroma_dir,
+            corpus_dir=corpus_dir,
+            embedder=embedder,
+            # Compared as text, because Windows paths compare equal when only the letter case differs.
+            bundled=str(corpus_dir.resolve()) == str(CORPUS_DIR.resolve()),
+        )
+        build_index(corpus_dir, embedder, store=store, strict_frontmatter=strict_frontmatter)
+        pairs = [
+            (c.chunk_id, c.text)
+            for c in chunk_corpus(corpus_dir, strict_frontmatter=strict_frontmatter)
+        ]
+        if isinstance(store, ChromaStore):  # a saved database may hold edited or deleted documents
+            store.keep_only([chunk_id for chunk_id, _ in pairs])
+        graph = build_pipeline(
+            settings, client, registry, trace, store=store, embedder=embedder, chunks=pairs
+        )
 
     def handler(question: str, correction: str | None) -> Answer:
         result = graph.invoke({"question": question, "correction": correction or "", "retries": 0})
         return Answer(text=result["answer"], citations=result.get("citations", []))
 
-    ctx = HookContext(client, registry, settings)
+    ctx = HookContext(client, registry, settings, policy_path=policy_path)
     return Gateway(
         handler,
         pre_hooks=compose_pre(settings.pre_hooks, ctx),

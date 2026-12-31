@@ -9,13 +9,15 @@ import pytest
 
 from ballast.core.chunk import Chunk
 from ballast.core.config import ModelRegistry, Settings
+from ballast.core.rerank import LLMReranker
+from ballast.core.retrieve import RerankingRetriever
 from ballast.core.store import Retrieved
 from ballast.core.testing import FakeLLMClient
 from ballast.core.tokens import estimate_tokens
 from ballast.core.trace import Trace
 from ballast.rag.graph import build_baseline_graph, build_rag_graph
 from ballast.rag.nodes import generate_node
-from ballast.rag.truncate import format_context, truncate_context
+from ballast.rag.truncate import format_context, truncate_context, truncate_sources
 
 
 def _documents(count: int, *, words: int = 200) -> list[Retrieved]:
@@ -201,3 +203,147 @@ def test_generation_failure_still_returns_kept_documents() -> None:
     assert [node.name for node in trace.nodes] == ["truncate", "generate"]
     assert trace.decisions[0].kind == "node_error"
     assert trace.decisions[0].outcome == "generate"
+
+
+def test_post_rerank_truncation_keeps_rerank_top1_over_higher_raw_vector_score() -> None:
+    low_vec_rerank_1 = Retrieved(
+        chunk=Chunk(
+            text="Reranker #1 evidence: " + "relevant " * 80,
+            source="test",
+            url="https://example.test/rerank-1",
+            title="Reranked Top",
+            heading_path="Primary",
+            chunk_id="rerank-1#0",
+        ),
+        score=0.12,
+    )
+    high_vec_rerank_2 = Retrieved(
+        chunk=Chunk(
+            text="Raw vector #1 evidence: " + "lexical " * 80,
+            source="test",
+            url="https://example.test/vec-1",
+            title="Vector Top",
+            heading_path="Secondary",
+            chunk_id="vec-1#0",
+        ),
+        score=0.98,
+    )
+    reranked_docs = [low_vec_rerank_1, high_vec_rerank_2]
+    one_chunk_budget = estimate_tokens(format_context([low_vec_rerank_1])) + 5
+
+    # Without rerank awareness, raw score wins.
+    raw_res = truncate_sources(reranked_docs, budget_tokens=one_chunk_budget)
+    assert raw_res.kept == [high_vec_rerank_2]
+
+    # With post-rerank order priority, rerank #1 survives despite lower raw vector score.
+    order_res = truncate_sources(reranked_docs, budget_tokens=one_chunk_budget, prefer_order=True)
+    assert order_res.kept == [low_vec_rerank_1]
+    assert order_res.dropped == 1
+
+    # Explicit rerank_order also beats stale raw vector scores.
+    explicit_order_res = truncate_sources(
+        [high_vec_rerank_2, low_vec_rerank_1],
+        budget_tokens=one_chunk_budget,
+        rerank_order=["rerank-1#0", "vec-1#0"],
+    )
+    assert explicit_order_res.kept == [low_vec_rerank_1]
+
+    # Even when budget is smaller than a single chunk, the #1 reranked chunk is retained.
+    tiny_res = truncate_sources(reranked_docs, budget_tokens=1, prefer_order=True)
+    assert tiny_res.kept == [low_vec_rerank_1]
+    assert tiny_res.dropped == 1
+
+
+def test_rag_graph_with_reranking_retriever_truncates_by_post_rerank_priority() -> None:
+    high_vec = Retrieved(
+        chunk=Chunk(
+            text="High vector score but less relevant: " + "noise " * 80,
+            source="test",
+            url="https://example.test/high-vec",
+            title="High Vector",
+            heading_path="Noise",
+            chunk_id="high-vec#0",
+        ),
+        score=0.99,
+    )
+    mid_vec = Retrieved(
+        chunk=Chunk(
+            text="Supporting context ranked second: " + "support " * 80,
+            source="test",
+            url="https://example.test/mid-vec",
+            title="Second Best",
+            heading_path="Support",
+            chunk_id="mid-vec#0",
+        ),
+        score=0.50,
+    )
+    low_vec_best = Retrieved(
+        chunk=Chunk(
+            text="Lower vector score but exact answer: " + "answer " * 80,
+            source="test",
+            url="https://example.test/low-vec-best",
+            title="Exact Match",
+            heading_path="Answer",
+            chunk_id="low-vec-best#0",
+        ),
+        score=0.15,
+    )
+    two_chunk_budget = estimate_tokens(format_context([low_vec_best, mid_vec])) + 5
+    assert two_chunk_budget < 6_000
+
+    # Reranker orders candidates as [low_vec_best (2), mid_vec (1), high_vec (0)].
+    client = FakeLLMClient(
+        [
+            '{"order": [2, 1, 0]}',
+            '{"relevant_indices": [0, 1, 2]}',
+            "Exact answer supported [1][2].",
+            '{"grounded": true, "relevant": true, "reason": "supported"}',
+        ]
+    )
+    registry = ModelRegistry()
+    reranking_retriever = RerankingRetriever(
+        base=_Retriever([high_vec, mid_vec, low_vec_best]),
+        reranker=LLMReranker(client, registry),
+        pool=4,
+    )
+    trace = Trace(run_id="rerank-truncate")
+    graph = build_rag_graph(
+        reranking_retriever,
+        client,
+        registry,
+        trace,
+        k=3,
+        settings=Settings(rerank=True, context_budget_tokens=two_chunk_budget),
+    )
+
+    result = graph.invoke({"question": "What is the exact answer?", "retries": 0})
+
+    assert [d.chunk.chunk_id for d in result["documents"]] == ["low-vec-best#0", "mid-vec#0"]
+    assert [c["chunk_id"] for c in result["citations"]] == ["low-vec-best#0", "mid-vec#0"]
+    assert any(n.name == "truncate" for n in trace.nodes)
+
+    # Under a sub-chunk budget, at least the #1 reranked chunk still survives.
+    tiny_client = FakeLLMClient(
+        [
+            '{"order": [2, 1, 0]}',
+            '{"relevant_indices": [0, 1, 2]}',
+            "Exact answer supported [1].",
+            '{"grounded": true, "relevant": true, "reason": "supported"}',
+        ]
+    )
+    tiny_retriever = RerankingRetriever(
+        base=_Retriever([high_vec, mid_vec, low_vec_best]),
+        reranker=LLMReranker(tiny_client, registry),
+        pool=4,
+    )
+    tiny_graph = build_rag_graph(
+        tiny_retriever,
+        tiny_client,
+        registry,
+        Trace(run_id="rerank-truncate-tiny"),
+        k=3,
+        settings=Settings(rerank=True, context_budget_tokens=1),
+    )
+    tiny_result = tiny_graph.invoke({"question": "What is the exact answer?", "retries": 0})
+    assert [d.chunk.chunk_id for d in tiny_result["documents"]] == ["low-vec-best#0"]
+    assert [c["chunk_id"] for c in tiny_result["citations"]] == ["low-vec-best#0"]

@@ -10,12 +10,13 @@ import pytest
 
 from ballast.core import index as index_mod
 from ballast.core.config import ModelRegistry, Settings
-from ballast.core.embed import HashingEmbedder, Vector
+from ballast.core.embed import CachedEmbedder, EmbeddingCache, HashingEmbedder, Vector
 from ballast.core.index import CorpusIndex, build_index
 from ballast.core.retrieve import HybridRetriever, RerankingRetriever, Retriever
 from ballast.core.store import InMemoryVectorStore
 from ballast.core.testing import FakeLLMClient
 from ballast.core.trace import Trace
+from ballast.rag.ask import build_gateway
 from ballast.rag.pipeline import assemble_retriever, build_pipeline
 from ballast.rag.transform import HyDERetriever, MultiQueryRetriever
 
@@ -251,3 +252,70 @@ def test_pipeline_accepts_warm_corpus_index(tmp_path: Path) -> None:
     assert "Tuesday through Thursday" in result["answer"]
     assert any(c["url"].startswith("local:") for c in result["citations"])
     assert embedder.batch_calls == 1
+
+
+def test_build_gateway_reuses_warm_corpus_index_and_custom_policy(tmp_path: Path) -> None:
+    corpus_dir = _seed_user_corpus(tmp_path / "docs")
+    base_emb = BatchCountingEmbedder()
+    cache = EmbeddingCache(enabled=True)
+    cached_emb = CachedEmbedder(base_emb, cache)
+    cfg = _settings(pre_hooks=[], post_hooks=["schema", "policy"], max_retries=0)
+
+    warm = build_index(corpus_dir, settings=cfg, embedder=cached_emb)
+    assert base_emb.batch_calls == 1
+
+    custom_policy = tmp_path / "custom_policy.yaml"
+    custom_policy.write_text(
+        "rules:\n"
+        "  - name: must-cite\n"
+        "    type: require_citation\n"
+        "    message: citations required\n"
+        "  - name: no-forbidden-code\n"
+        "    type: forbid_patterns\n"
+        "    message: forbidden code phrase\n"
+        "    patterns:\n"
+        "      - 'cobalt launch'\n",
+        encoding="utf-8",
+    )
+
+    client_ok = FakeLLMClient(
+        [
+            '{"relevant_indices": [0]}',
+            "Production releases run Tuesday through Thursday mornings [1].",
+            '{"grounded": true, "relevant": true, "reason": "ok"}',
+        ]
+    )
+    gw_ok = build_gateway(
+        Trace("warm-ok"),
+        base_client=client_ok,
+        settings=cfg,
+        corpus_index=warm,
+        policy_path=custom_policy,
+    )
+    resp_ok = gw_ok.process("when do production releases run")
+    assert not resp_ok.blocked
+    assert any(c["url"] == "local:deploy.md" for c in resp_ok.answer.citations)
+
+    client_block = FakeLLMClient(
+        [
+            '{"relevant_indices": [0]}',
+            "The cobalt launch happens tomorrow [1].",
+            '{"grounded": true, "relevant": true, "reason": "ok"}',
+            '{"relevant_indices": [0]}',
+            "Still mentioning cobalt launch [1].",
+            '{"grounded": true, "relevant": true, "reason": "ok"}',
+        ]
+    )
+    gw_block = build_gateway(
+        Trace("warm-block"),
+        base_client=client_block,
+        settings=cfg,
+        corpus_index=warm,
+        policy_path=custom_policy,
+    )
+    resp_block = gw_block.process("tell me about releases")
+    assert resp_block.blocked
+    assert any(e.rule == "policy:no-forbidden-code" for e in resp_block.audit)
+
+    # Documents were embedded in one batch during build_index and never re-embedded across gateways.
+    assert base_emb.batch_calls == 1

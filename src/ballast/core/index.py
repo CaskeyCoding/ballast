@@ -136,7 +136,9 @@ def build_index(
         raise ValueError(f"no corpus documents found under {root}")
 
     emb = (
-        embedder if embedder is not None else get_embedder(cfg.embedder, model_name=cfg.embed_model)
+        embedder
+        if embedder is not None
+        else get_embedder(cfg.embedder, model_name=cfg.embed_model, settings=cfg)
     )
     emb_id = embedder_identifier(emb)
     fingerprint = compute_corpus_fingerprint(

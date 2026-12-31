@@ -75,7 +75,8 @@ The self-healing RAG graph (`rag/graph.py`):
 
 ```mermaid
 flowchart TD
-    START --> retrieve
+    START --> start_turn
+    start_turn --> retrieve
     retrieve --> grade_documents
     grade_documents -->|relevant docs| generate
     grade_documents -->|none relevant| rewrite_query
@@ -90,6 +91,8 @@ flowchart TD
     fallback --> END
 ```
 
+`start_turn` only matters for saved conversations: it clears what the previous turn left behind.
+
 The full request path: `input guardrails -> RAG graph -> output + policy guardrails`, with an audit
 trail, cost metering, and a per-run trace on every call.
 
@@ -98,8 +101,9 @@ trail, cost metering, and a per-run trace on every call.
 Python 3.11 - LangGraph - Claude API (Anthropic SDK) or OpenAI Responses API behind a swappable
 `core.llm.LLMClient` -
 sentence-transformers embeddings (hashing fallback) - Chroma or in-memory vector store - Pydantic.
-The selected provider's key is read from AWS Secrets Manager at runtime (env var override for local
-dev).
+Credentials are resolved env-first (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`); AWS Secrets Manager
+is queried only when `ANTHROPIC_SECRET_ID` or `OPENAI_SECRET_ID` is explicitly set (or run keyless
+offline with `OFFLINE=true` / `Settings.offline()`).
 
 ## Offline no-key quickstart
 
@@ -145,10 +149,12 @@ and cost notes.
 The public corpus is limited to the finance-education documents and author
 methodology notes documented in `corpus/README.md`; per-file provenance and
 licenses apply. Live runs use Anthropic by default, or OpenAI if you select it (see
-"Opt in to OpenAI"), through `core.llm.LLMClient`. They resolve credentials from
-AWS Secrets Manager or the documented local override. The
+"Opt in to OpenAI"), through `core.llm.LLMClient`. They resolve credentials
+env-first (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`), and query AWS Secrets Manager
+only when `ANTHROPIC_SECRET_ID` or `OPENAI_SECRET_ID` is explicitly set. The
 default LLM-backed input classifiers also need a live provider; the offline path
-above replaces them with scripted fakes.
+above (or `OFFLINE=true` / `Settings.offline()`) uses hashing embeddings and
+pattern-only pre-hooks without API keys.
 
 ## Support and contribution
 
@@ -164,9 +170,10 @@ support SLA is offered.
 python -m pip install -e ".[dev,embeddings]"
 #    or install ".[dev]" only and set EMBEDDER=hashing in .env (weaker retrieval, no download)
 
-# 2. provide a key: either AWS creds so Secrets Manager resolves ai-blog/anthropic-api-key,
-#    or set a local override
-cp .env.example .env        # then optionally set ANTHROPIC_API_KEY for local dev
+# 2. provide a key: copy .env.example to .env and set ANTHROPIC_API_KEY
+#    (AWS Secrets Manager is NOT queried unless you explicitly opt in with
+#    ANTHROPIC_SECRET_ID=ai-blog/anthropic-api-key and AWS credentials)
+cp .env.example .env        # set ANTHROPIC_API_KEY, or set ANTHROPIC_SECRET_ID for AWS opt-in
 
 # 3. ask a question through the full gateway + RAG stack (it indexes the corpus in-process)
 make ask Q="Why does diversification reduce risk?"
@@ -197,13 +204,26 @@ instead in the current PowerShell session:
 
 ```powershell
 $env:LLM_PROVIDER = "openai"
-$env:OPENAI_REGION = "us-east-1"  # optional, this is the default
-$env:EMBEDDER = "hashing"       # optional, avoids downloading an embedding model
+$env:OPENAI_API_KEY = "sk-..."   # env-first key (or omit and opt into AWS below)
+$env:EMBEDDER = "hashing"        # optional, avoids downloading an embedding model
 python -m ballast.rag.ask "Why does diversification reduce risk?"
 ```
 
-With AWS credentials configured, Ballast reads the raw `ai-blog/openai-api-key` secret from
-Secrets Manager. An explicitly supplied `OPENAI_API_KEY` takes precedence.
+To read the OpenAI key from AWS Secrets Manager instead of an environment key, opt in explicitly
+with AWS credentials configured (AWS Secrets Manager is never queried unless `OPENAI_SECRET_ID` is
+set):
+
+```powershell
+$env:LLM_PROVIDER = "openai"
+$env:CREDENTIAL_SOURCE = "aws_only"              # ignores any ambient OPENAI_API_KEY
+$env:OPENAI_SECRET_ID = "ai-blog/openai-api-key"
+$env:OPENAI_REGION = "us-east-1"                 # optional, this is the default
+python -m ballast.rag.ask "Why does diversification reduce risk?"
+```
+
+Under the default `CREDENTIAL_SOURCE=env_first`, an explicitly supplied `OPENAI_API_KEY` takes
+precedence over `OPENAI_SECRET_ID`. Blank `OPENAI_API_KEY=` or `ANTHROPIC_API_KEY=` lines in
+`.env` are treated as unset.
 
 `gpt-6.2-sol` writes the answers, and `gpt-6-luna` does the critic, grader, judge and classifier
 work. This is the same larger and smaller split as the Claude defaults. To change it:
@@ -239,15 +259,15 @@ Ballast is a package, not just a CLI. "Guard your own function" above shows the 
 a complete example. `process` returns the answer, its citations, whether a guardrail blocked it, and
 the full audit trail.
 
-The full RAG stack below needs a clone and an editable install, because it reads the bundled
-`corpus/` directory. It does not take a different corpus as an argument yet.
+The full RAG stack below needs a clone and an editable install, because by default it reads the
+bundled `corpus/` directory.
 
 ```python
 from ballast.core.trace import Trace
 from ballast.rag.ask import build_gateway
 
 trace = Trace(run_id="my-app")
-gateway = build_gateway(trace)                 # real client for the selected provider
+gateway = build_gateway(trace)                 # requires ANTHROPIC_API_KEY (or *_SECRET_ID)
 resp = gateway.process("How does compounding work?")
 
 print(resp.answer.text)                        # the grounded answer
@@ -255,13 +275,46 @@ print(resp.answer.citations)                   # [{title, source, url, chunk_id}
 print(resp.blocked, [e.rule for e in resp.audit if e.action == "block"])
 ```
 
-To drive it in tests or offline with no API key, inject a fake client:
+To answer from your own documents, pass their folder:
+
+```python
+from pathlib import Path
+
+from ballast.core.trace import Trace
+from ballast.rag.ask import build_gateway
+
+gateway = build_gateway(Trace(run_id="my-docs"), corpus_dir=Path("my_docs"))
+print(gateway.process("How long do refunds take?").answer.text)
+```
+
+It loads `.md` and `.txt` files inside that folder (including subfolders that resolve inside it)
+and skips other file types, `README.md`, `README.txt`, and names that start with `_` or `.`.
+Optional YAML frontmatter supplies explicit provenance (`title`, `source`, `url`, `published`);
+user-supplied folders fall back to local relative metadata (`local:<relpath>`) when fields are
+omitted, while the bundled `corpus/` (or `strict_frontmatter=True`) requires all four fields and
+raises a `ValueError` naming any file that omits them:
+
+```markdown
+---
+title: Refund policy
+source: Example Shop
+url: https://example.org/refunds
+published: 2025-01-01
+---
+
+Refunds take five working days.
+```
+
+An empty or missing folder raises `ValueError: no corpus documents found under my_docs`. With
+`VECTOR_STORE=chroma`, several folders can share one `CHROMA_DIR`: each keeps its own documents.
+
+To drive it in tests or offline with no API key, use `Settings.offline()` and inject a fake client:
 
 ```python
 from ballast.core.config import Settings
 from ballast.core.testing import FakeLLMClient
 
-settings = Settings(embedder="hashing")
+settings = Settings.offline()
 client = FakeLLMClient(default="a scripted answer")
 gateway = build_gateway(trace, base_client=client, settings=settings)
 ```
@@ -272,8 +325,13 @@ cited answer.
 
 ## Configuration
 
-Strategy and guardrail options are config-driven (`core.config.Settings`, via env or `.env`), so the
-eval matrix can vary them without code edits: `retrieval`
+Strategy, credential, caching, and guardrail options are config-driven (`core.config.Settings`, via
+env or `.env`), so the eval matrix can vary them without code edits: `llm_provider`
+(`anthropic | openai`), `credential_source` (`env_first | env_only | aws_only`), explicit AWS
+opt-in (`anthropic_secret_id` / `openai_secret_id`, unset by default), `offline_mode` (`OFFLINE=true`
+or `Settings.offline()`), opt-in `prompt_caching` (Anthropic ephemeral prompt caching, default
+`false`), opt-in `cache_enabled` (local runtime response and embedding caches under `cache_dir`,
+default `false`), `retrieval`
 (`vector | hybrid | submodular | submodular_vector`), `retrieval_budget_tokens`, `retrieval_pool`,
 `context_budget_tokens` (estimated tokens of sources sent to generation; the lowest-scoring sources
 are dropped above it), `rerank`, `query_transform` (none | multi_query | hyde), `vector_store`

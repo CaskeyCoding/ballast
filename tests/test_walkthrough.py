@@ -48,3 +48,38 @@ def test_walkthrough_runs_end_to_end(capsys) -> None:  # type: ignore[no-untyped
     node_names = {n["name"] for n in trace.to_dict()["nodes"]}
     assert "retrieve" in node_names and "generate" in node_names
     assert trace.total_tokens > 0
+
+
+def test_walkthrough_routes_openai_through_create_client_never_claude(
+    monkeypatch,  # type: ignore[no-untyped-def]
+) -> None:
+    import examples.walkthrough as walkthrough_mod
+
+    from ballast.core import llm as llm_mod
+    from ballast.core import providers
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-openai-walkthrough-key")
+
+    def _forbid_claude(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("ClaudeClient must never be constructed for LLM_PROVIDER=openai")
+
+    created: list[str] = []
+    fake_client = _walkthrough_client()
+
+    def _fake_openai(key: str) -> FakeLLMClient:
+        created.append(key)
+        return fake_client
+
+    monkeypatch.setattr(llm_mod, "ClaudeClient", _forbid_claude)
+    monkeypatch.setattr(providers, "ClaudeClient", _forbid_claude)
+    monkeypatch.setattr(providers, "OpenAIClient", _fake_openai)
+
+    settings = Settings(_env_file=None, embedder="hashing")  # type: ignore[call-arg]
+    trace = walkthrough_mod.run_walkthrough("What is diversification?", settings=settings)
+
+    assert created == ["test-openai-walkthrough-key"]
+    assert fake_client.calls
+    assert all(call["model"].startswith("gpt-") for call in fake_client.calls)
+    assert trace.total_tokens > 0

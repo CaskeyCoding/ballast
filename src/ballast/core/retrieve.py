@@ -8,7 +8,8 @@ the `RetrieverLike` protocol so the graph does not care which is wired in.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import inspect
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
@@ -96,6 +97,28 @@ class RerankingRetriever:
 
     def retrieve(self, query: str, k: int = 4) -> list[Retrieved]:
         candidates = self.base.retrieve(query, k=self.pool)
+        return self.reranker.rerank(query, candidates, k)
+
+    def retrieve_with_prefix(
+        self,
+        query: str,
+        k: int = 4,
+        *,
+        prior_prefix_ids: Sequence[str] | None = None,
+    ) -> list[Retrieved]:
+        base_retrieve_with_prefix: Callable[..., list[Retrieved]] | None = getattr(
+            self.base, "retrieve_with_prefix", None
+        )
+        if callable(base_retrieve_with_prefix):
+            candidates = base_retrieve_with_prefix(
+                query, k=self.pool, prior_prefix_ids=prior_prefix_ids
+            )
+        else:
+            base_retrieve: Callable[..., list[Retrieved]] = self.base.retrieve
+            if "prior_prefix_ids" in inspect.signature(base_retrieve).parameters:
+                candidates = base_retrieve(query, k=self.pool, prior_prefix_ids=prior_prefix_ids)
+            else:
+                candidates = self.base.retrieve(query, k=self.pool)
         return self.reranker.rerank(query, candidates, k)
 
 

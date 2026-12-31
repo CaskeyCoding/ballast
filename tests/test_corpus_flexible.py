@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -21,7 +23,11 @@ from ballast.core.corpus import (
 from ballast.core.embed import HashingEmbedder
 from ballast.core.index import build_index as build_corpus_index
 from ballast.core.ingest import build_index, chunk_corpus
+from ballast.core.llm import LLMResponse, Message
 from ballast.core.retrieve import Retriever
+from ballast.core.testing import FakeLLMClient
+from ballast.core.trace import Trace
+from ballast.rag.ask import build_gateway
 
 
 def test_bundled_corpus_defaults_to_strict_and_rejects_missing_frontmatter(
@@ -350,3 +356,136 @@ def test_same_folder_md_and_txt_stems_do_not_collide(tmp_path: Path) -> None:
     assert retriever.retrieve("amethyst facts", k=1)[0].chunk.chunk_id == "foo.md.txt#0"
     assert retriever.retrieve("jasper facts", k=1)[0].chunk.chunk_id == "nested/foo.md#0"
     assert retriever.retrieve("onyx facts", k=1)[0].chunk.chunk_id == "nested/foo.txt#0"
+
+
+class _TopOneGatewayClient(FakeLLMClient):
+    """Keeps the top-1 retrieved chunk so citations verify exact top-ranked retrieval."""
+
+    def complete(self, messages: Sequence[Message], **kwargs: Any) -> LLMResponse:
+        system = str(kwargs.get("system") or "")
+        if "relevant_indices" in system:
+            reply = '{"relevant_indices": [0]}'
+        elif "grounded" in system:
+            reply = '{"grounded": true, "relevant": true, "reason": "ok"}'
+        else:
+            reply = "Grounded reply [1]."
+        self._scripted = [reply]
+        return super().complete(messages, **kwargs)
+
+
+def _gateway_client() -> FakeLLMClient:
+    return _TopOneGatewayClient()
+
+
+def test_chroma_subfolder_duplicate_filenames_through_build_gateway(tmp_path: Path) -> None:
+    pytest.importorskip("chromadb")
+    folder = tmp_path / "policies"
+    (folder / "hr").mkdir(parents=True)
+    (folder / "sales").mkdir(parents=True)
+    (folder / "hr" / "policy.md").write_text(
+        "# HR Policy\n\nBereavement leave provides ten paid sabbatical days for employees.",
+        encoding="utf-8",
+    )
+    (folder / "sales" / "policy.md").write_text(
+        "# Sales Policy\n\nEnterprise discount tiers above thirty percent require VP signoff.",
+        encoding="utf-8",
+    )
+
+    chroma_dir = tmp_path / "chroma"
+    cfg = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        embedder="hashing",
+        vector_store="chroma",
+        chroma_dir=chroma_dir,
+        retrieval="hybrid",
+        pre_hooks=[],
+        post_hooks=[],
+    )
+    gateway = build_gateway(
+        Trace("chroma-subfolders"),
+        corpus_dir=folder,
+        base_client=_gateway_client(),
+        settings=cfg,
+    )
+
+    hr_citations = gateway.process("bereavement leave sabbatical days").answer.citations
+    sales_citations = gateway.process("enterprise discount tiers VP signoff").answer.citations
+    assert any(
+        c["chunk_id"] == "hr/policy#0" and c["url"] == "local:hr/policy.md" for c in hr_citations
+    )
+    assert any(
+        c["chunk_id"] == "sales/policy#0" and c["url"] == "local:sales/policy.md"
+        for c in sales_citations
+    )
+
+
+def test_chroma_same_folder_md_and_txt_and_later_addition_through_build_gateway(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("chromadb")
+    folder = tmp_path / "mixed_docs"
+    folder.mkdir()
+    (folder / "mix.md").write_text(
+        "# Sapphire Protocol\n\nSapphire cold backup verification runs every Monday.",
+        encoding="utf-8",
+    )
+
+    chroma_dir = tmp_path / "chroma"
+    cfg = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        embedder="hashing",
+        vector_store="chroma",
+        chroma_dir=chroma_dir,
+        retrieval="hybrid",
+        pre_hooks=[],
+        post_hooks=[],
+    )
+
+    # First open: only mix.md exists -> indexed as mix#0.
+    first = build_gateway(
+        Trace("chroma-mix-1"),
+        corpus_dir=folder,
+        base_client=_gateway_client(),
+        settings=cfg,
+    )
+    first_cits = first.process("sapphire cold backup verification").answer.citations
+    assert any(c["chunk_id"] == "mix#0" and c["url"] == "local:mix.md" for c in first_cits)
+
+    # Second open on the SAME CHROMA_DIR after adding mix.txt: no DuplicateIDError, old mix#0
+    # pruned by keep_only, and both mix.md#0 and mix.txt#0 distinct and retrievable.
+    (folder / "mix.txt").write_text(
+        "Emerald hot rollback verification runs before every traffic cutover.",
+        encoding="utf-8",
+    )
+    second = build_gateway(
+        Trace("chroma-mix-2"),
+        corpus_dir=folder,
+        base_client=_gateway_client(),
+        settings=cfg,
+    )
+    md_cits = second.process("sapphire cold backup verification").answer.citations
+    txt_cits = second.process("emerald hot rollback cutover").answer.citations
+    assert any(c["chunk_id"] == "mix.md#0" and c["url"] == "local:mix.md" for c in md_cits)
+    assert any(c["chunk_id"] == "mix.txt#0" and c["url"] == "local:mix.txt" for c in txt_cits)
+    assert all(c["chunk_id"] != "mix#0" for c in md_cits + txt_cits)
+
+    # Fresh CHROMA_DIR with both files already present produces the exact same chunk IDs.
+    fresh_cfg = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        embedder="hashing",
+        vector_store="chroma",
+        chroma_dir=tmp_path / "chroma_fresh",
+        retrieval="hybrid",
+        pre_hooks=[],
+        post_hooks=[],
+    )
+    fresh = build_gateway(
+        Trace("chroma-mix-fresh"),
+        corpus_dir=folder,
+        base_client=_gateway_client(),
+        settings=fresh_cfg,
+    )
+    fresh_md = fresh.process("sapphire cold backup verification").answer.citations
+    fresh_txt = fresh.process("emerald hot rollback cutover").answer.citations
+    assert any(c["chunk_id"] == "mix.md#0" for c in fresh_md)
+    assert any(c["chunk_id"] == "mix.txt#0" for c in fresh_txt)

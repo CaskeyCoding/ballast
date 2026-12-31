@@ -49,13 +49,18 @@ def build_index(
         overlap_tokens=overlap_tokens,
         strict_frontmatter=strict_frontmatter,
     )
-    store.upsert([(c, embedder.embed(c.text)) for c in chunks])
+    batch_fn = getattr(embedder, "embed_batch", None)
+    if chunks and callable(batch_fn):
+        vectors = batch_fn([c.text for c in chunks])
+        store.upsert([(c, vectors[i]) for i, c in enumerate(chunks)])
+    else:
+        store.upsert([(c, embedder.embed(c.text)) for c in chunks])
     return store
 
 
 def main() -> None:
     settings = Settings()
-    embedder = get_embedder(settings.embedder, model_name=settings.embed_model)
+    embedder = get_embedder(settings.embedder, model_name=settings.embed_model, settings=settings)
     store = get_store(settings.vector_store, chroma_dir=settings.chroma_dir)
     build_index(CORPUS_DIR, embedder, store=store)
     print(
