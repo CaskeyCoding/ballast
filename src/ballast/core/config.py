@@ -8,10 +8,11 @@ built and unit-tested against the FakeLLMClient with no key at all.
 
 from __future__ import annotations
 
+import inspect
 import json
 from collections.abc import Callable
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field
@@ -75,6 +76,17 @@ OPENAI_MODELS = frozenset(
     {"gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.4-mini", "gpt-5.4-mini-2026-03-17"}
 )
 
+GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_MODELS = frozenset(
+    {
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash",
+        "gemini-2.0-flash-lite",
+    }
+)
+
 DEFAULT_THRESHOLDS: dict[str, float] = {
     # Eval gate (EVAL-13). A run breaching any of these fails the local CI gate.
     "hallucination_rate_max": 0.05,
@@ -113,11 +125,14 @@ class Settings(BaseSettings):
     anthropic_api_key: str | None = None
     anthropic_secret_id: str = "ai-blog/anthropic-api-key"
     aws_region: str | None = None
-    llm_provider: Literal["anthropic", "openai"] = "anthropic"
+    llm_provider: Literal["anthropic", "openai", "gemini"] = "anthropic"
     openai_api_key: str | None = Field(default=None, repr=False, exclude=True)
     openai_secret_id: str = "ai-blog/openai-api-key"
     openai_region: str = "us-east-1"
     openai_model: str | None = None  # one model for every role, instead of the defaults
+    gemini_api_key: str | None = Field(default=None, repr=False, exclude=True)
+    gemini_secret_id: str | None = None
+    gemini_model: str = GEMINI_MODEL
     chroma_dir: Path = Path(".chroma")
     run_budget_usd: float = 1.0  # per-run hard cost cap (CORE-6 enforces it)
     embedder: str = "sentence-transformers"  # or "hashing" (no torch); CLI default is semantic
@@ -184,6 +199,96 @@ class Settings(BaseSettings):
         if not key:
             raise RuntimeError("OpenAI API key resolved to an empty value.")
         return key
+
+    def resolve_gemini_api_key(self, *, fetch: SecretFetcher | None = None) -> str:
+        """Resolve GEMINI_API_KEY or optional GEMINI_SECRET_ID with zero cross-provider fallback.
+
+        Delegates to `resolve_api_key("gemini", fetch=fetch)` when a multi-provider
+        `resolve_api_key(provider, ...)` implementation is present; otherwise honors
+        `credential_source` (`"env_first"`, `"env_only"`, `"aws_only"`). Never falls back to
+        Anthropic/OpenAI credentials and never touches AWS offline when unconfigured.
+        """
+        resolve_api_key = getattr(self, "resolve_api_key", None)
+        if callable(resolve_api_key):
+            params = list(inspect.signature(resolve_api_key).parameters.values())
+            has_provider_arg = any(
+                p.kind
+                in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.VAR_POSITIONAL,
+                )
+                for p in params
+            )
+            if has_provider_arg:
+                return str(resolve_api_key("gemini", fetch=fetch))
+
+        credential_source = getattr(self, "credential_source", "env_first")
+        if credential_source not in ("env_first", "env_only", "aws_only"):
+            raise RuntimeError(f"unsupported credential_source: {credential_source!r}")
+
+        if credential_source != "aws_only":
+            if self.gemini_api_key is not None:
+                key = self.gemini_api_key.strip()
+                if not key:
+                    raise RuntimeError("Gemini API key resolved to an empty value.")
+                return key
+            if credential_source == "env_only":
+                raise RuntimeError(
+                    "Gemini API key is not configured. Set GEMINI_API_KEY "
+                    "(credential_source='env_only')."
+                )
+
+        secret_id = self.gemini_secret_id.strip() if self.gemini_secret_id else ""
+        if not secret_id:
+            if credential_source == "aws_only":
+                raise RuntimeError(
+                    "credential_source='aws_only' for Gemini requires an explicit GEMINI_SECRET_ID."
+                )
+            raise RuntimeError(
+                "Gemini API key is not configured. Set GEMINI_API_KEY or GEMINI_SECRET_ID."
+            )
+
+        fetcher = fetch or fetch_raw_secret
+        raw: str | None = None
+        try:
+            raw = fetcher(secret_id, self.aws_region)
+        except Exception:  # noqa: BLE001 - discard potentially sensitive exception details
+            raw = None
+        if raw is None:
+            raise RuntimeError(
+                "could not read the Gemini key from Secrets Manager. "
+                "Check AWS credentials or set GEMINI_API_KEY for local development."
+            )
+
+        value = _extract_gemini_secret(raw)
+        if not value:
+            raise RuntimeError("Gemini API key resolved to an empty value.")
+        return value
+
+
+def _extract_gemini_secret(raw: str) -> str:
+    """Extract a Gemini key from a raw secret string or JSON blob without cross-provider keys."""
+    stripped = raw.strip()
+    if not stripped:
+        return ""
+    if stripped.startswith("{"):
+        data: Any = None
+        try:
+            data = json.loads(stripped)
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            raise RuntimeError("Gemini secret payload must be a valid JSON object.")
+        candidate = data.get("GEMINI_API_KEY") or data.get("api_key")
+        if candidate is None and len(data) == 1:
+            only_key, only_val = next(iter(data.items()))
+            if only_key not in {"ANTHROPIC_API_KEY", "OPENAI_API_KEY"}:
+                candidate = only_val
+        if not isinstance(candidate, str):
+            raise RuntimeError("Gemini secret payload did not contain a Gemini API key.")
+        return candidate.strip()
+    return stripped
 
 
 def load_thresholds(path: Path | None = None) -> dict[str, float]:

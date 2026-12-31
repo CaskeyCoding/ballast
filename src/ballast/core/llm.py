@@ -14,7 +14,10 @@ import re
 import time
 from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from ballast.core.config import ModelRegistry, SecretFetcher, Settings
 
 # A chat message. Kept deliberately minimal (role + text); tool use is out of scope for the seam.
 Message = dict[str, str]
@@ -268,3 +271,17 @@ def _parse_response(raw: Any, model: str) -> LLMResponse:
         stop_reason=getattr(raw, "stop_reason", None),
         raw=raw,
     )
+
+
+def create_client(settings: Settings, *, fetch: SecretFetcher | None = None) -> LLMClient:
+    """Build the configured provider client without cross-provider credential fallback."""
+    from ballast.core.providers import create_client as _create_client
+
+    return _create_client(settings, fetch=fetch)
+
+
+def create_registry(settings: Settings) -> ModelRegistry:
+    """Build the role-to-model registry for the configured LLM provider."""
+    from ballast.core.providers import create_registry as _create_registry
+
+    return _create_registry(settings)
