@@ -21,7 +21,7 @@ from ballast.core.corpus import (
     resolve_strict_frontmatter,
 )
 from ballast.core.embed import HashingEmbedder
-from ballast.core.index import build_index as build_corpus_index
+from ballast.core.index import build_corpus_index
 from ballast.core.ingest import build_index, chunk_corpus
 from ballast.core.llm import LLMResponse, Message
 from ballast.core.retrieve import Retriever
@@ -30,13 +30,14 @@ from ballast.core.trace import Trace
 from ballast.rag.ask import build_gateway
 
 
-def test_bundled_corpus_defaults_to_strict_and_rejects_missing_frontmatter(
+def test_strict_frontmatter_opt_in_rejects_missing_frontmatter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert resolve_strict_frontmatter(BUNDLED_CORPUS_DIR, None) is True
+    assert resolve_strict_frontmatter(BUNDLED_CORPUS_DIR, None) is False
     assert resolve_strict_frontmatter(tmp_path, None) is False
+    assert resolve_strict_frontmatter(BUNDLED_CORPUS_DIR, True) is True
 
-    # Simulate the bundled corpus directory containing a doc without required frontmatter.
+    # Bundled corpus directory still validates strictly when strict_frontmatter=True.
     fake_bundled = tmp_path / "bundled_corpus"
     fake_bundled.mkdir()
     (fake_bundled / "missing.md").write_text(
@@ -44,8 +45,9 @@ def test_bundled_corpus_defaults_to_strict_and_rejects_missing_frontmatter(
     )
     monkeypatch.setattr(corpus_mod, "BUNDLED_CORPUS_DIR", fake_bundled)
 
-    with pytest.raises(ValueError, match="missing required frontmatter"):
-        load_corpus(fake_bundled)
+    docs = load_corpus(fake_bundled)
+    assert len(docs) == 1
+    assert docs[0].url == "local:missing.md"
     with pytest.raises(ValueError, match="missing required frontmatter"):
         load_corpus(fake_bundled, strict_frontmatter=True)
 
@@ -583,3 +585,132 @@ def test_leading_dash_non_yaml_divider_handled_gracefully(tmp_path: Path) -> Non
 
     with pytest.raises(ValueError, match="incident.txt"):
         load_document(log_file, strict_frontmatter=True, corpus_dir=tmp_path)
+
+
+def test_uniform_default_strict_frontmatter_is_false(tmp_path: Path) -> None:
+    bare = tmp_path / "bare_note.md"
+    bare.write_text("# Bare Note\n\nNo frontmatter here.", encoding="utf-8")
+    doc = load_document(bare)
+    assert doc.title == "Bare Note"
+    assert doc.source == "local"
+    assert doc.url == "local:bare_note.md"
+    with pytest.raises(ValueError, match="missing required frontmatter"):
+        load_document(bare, strict_frontmatter=True)
+
+
+def test_load_corpus_200_files_is_linear_and_calls_resolve_doc_ids_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    for i in range(200):
+        (tmp_path / f"doc_{i:03d}.txt").write_text(
+            f"Linear corpus note number {i} with token_{i:03d}.", encoding="utf-8"
+        )
+
+    calls = 0
+    real_resolve = corpus_mod._resolve_doc_ids
+
+    def counting_resolve(rel_paths: Sequence[str]) -> dict[str, str]:
+        nonlocal calls
+        calls += 1
+        return real_resolve(rel_paths)
+
+    monkeypatch.setattr(corpus_mod, "_resolve_doc_ids", counting_resolve)
+    start = time.perf_counter()
+    docs = load_corpus(tmp_path)
+    elapsed = time.perf_counter() - start
+
+    assert len(docs) == 200
+    assert calls <= 1
+    assert elapsed < 2.0
+    for sample in (docs[0], docs[100], docs[-1]):
+        assert load_document(sample.path, corpus_dir=tmp_path).doc_id == sample.doc_id
+
+
+def test_txt_hash_lines_are_kept_as_plain_text_not_headings(tmp_path: Path) -> None:
+    folder = tmp_path / "txt_rules"
+    folder.mkdir()
+    (folder / "rules.txt").write_text(
+        "# Refunds take five days\n# No returns after June\n",
+        encoding="utf-8",
+    )
+
+    chunks = chunk_corpus(folder)
+    assert len(chunks) == 1
+    assert "Refunds take five days" in chunks[0].text
+    assert "No returns after June" in chunks[0].text
+
+    cfg = Settings(_env_file=None, embedder="hashing", pre_hooks=[], post_hooks=[])  # type: ignore[call-arg]
+    gw = build_gateway(
+        Trace("txt-hash-lines"),
+        corpus_dir=folder,
+        base_client=_gateway_client(),
+        settings=cfg,
+    )
+    resp = gw.process("How long do refunds take?")
+    assert any(c["url"] == "local:rules.txt" for c in resp.answer.citations)
+
+
+def test_heading_only_md_warns_while_empty_files_stay_quiet(tmp_path: Path) -> None:
+    import warnings
+
+    heading_only = tmp_path / "headings.md"
+    heading_only.write_text("# Heading Only\n## Subheading\n", encoding="utf-8")
+    empty_file = tmp_path / "empty.md"
+    empty_file.write_text("   \n\t\n", encoding="utf-8")
+
+    with pytest.warns(UserWarning, match="headings.md"):
+        chunks = chunk_corpus(tmp_path)
+    assert chunks == []
+
+    # Truly empty file alone emits no warning.
+    empty_dir = tmp_path / "only_empty"
+    empty_dir.mkdir()
+    (empty_dir / "blank.txt").write_text("   \n", encoding="utf-8")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert chunk_corpus(empty_dir) == []
+    assert not caught
+
+
+def test_unfielded_frontmatter_block_warns_and_preserves_body(tmp_path: Path) -> None:
+    import warnings
+
+    warning_file = tmp_path / "safety.txt"
+    warning_file.write_text(
+        "---\nWarning: never mix bleach and ammonia\n---\nStore bottles separately.",
+        encoding="utf-8",
+    )
+    with pytest.warns(UserWarning, match="safety.txt"):
+        doc = load_document(warning_file, strict_frontmatter=False, corpus_dir=tmp_path)
+    assert "never mix bleach and ammonia" in doc.body
+    assert "Store bottles separately." in doc.body
+    assert doc.source == "local"
+    assert doc.url == "local:safety.txt"
+
+    # Recognized key (tags alone) strips frontmatter cleanly without warning.
+    tags_only = tmp_path / "tagged.md"
+    tags_only.write_text("---\ntags:\n  - ops\n---\nClean body only.", encoding="utf-8")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        doc_tags = load_document(tags_only, strict_frontmatter=False, corpus_dir=tmp_path)
+    assert not caught
+    assert doc_tags.body == "Clean body only."
+    assert "tags" not in doc_tags.body
+
+    # Recognized key + unknown key strips unknown key cleanly so it never enters body.
+    mixed_meta = tmp_path / "mixed.md"
+    mixed_meta.write_text(
+        "---\ntitle: Ops Guide\ninternal_note: do not leak\n---\nPublic guidance.",
+        encoding="utf-8",
+    )
+    doc_mixed = load_document(mixed_meta, strict_frontmatter=False, corpus_dir=tmp_path)
+    assert doc_mixed.title == "Ops Guide"
+    assert doc_mixed.body == "Public guidance."
+    assert "internal_note" not in doc_mixed.body
+    assert "do not leak" not in doc_mixed.body
+
+    # Strict mode still rejects missing required provenance fields.
+    with pytest.raises(ValueError, match="missing required frontmatter"):
+        load_document(warning_file, strict_frontmatter=True, corpus_dir=tmp_path)

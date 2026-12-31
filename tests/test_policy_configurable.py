@@ -111,6 +111,32 @@ def test_malformed_policy_yaml_raises_clear_validation_error(
         load_rules(bad)
 
 
+@pytest.mark.parametrize(
+    "yaml_text",
+    [
+        "",
+        "# comment only\n",
+        "rules:\n",
+        "rule:\n  - name: x\n    type: require_citation\n",
+        "Rules:\n  - name: x\n    type: require_citation\n",
+        "policies:\n  - name: x\n    type: require_citation\n",
+    ],
+)
+def test_missing_or_empty_rules_key_raises_value_error(tmp_path: Path, yaml_text: str) -> None:
+    bad = tmp_path / "invalid_policy.yaml"
+    bad.write_text(yaml_text, encoding="utf-8")
+    with pytest.raises(ValueError, match="'rules' must be a list"):
+        load_rules(bad)
+
+
+def test_explicit_empty_rules_list_is_valid(tmp_path: Path) -> None:
+    empty = tmp_path / "empty_rules.yaml"
+    empty.write_text("rules: []\n", encoding="utf-8")
+    guard = PolicyGuard.from_yaml(empty)
+    assert guard.rules == ()
+    assert guard.check(_REQ, Answer("Uncited answer.", [])).action == "allow"
+
+
 def test_importlib_resources_fallback_loads_default_policy_when_direct_path_absent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

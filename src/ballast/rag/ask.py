@@ -16,9 +16,9 @@ from pathlib import Path
 
 from ballast.core.config import Settings
 from ballast.core.cost import BudgetExceeded, CostMeter
-from ballast.core.embed import get_embedder
-from ballast.core.index import CorpusIndex
-from ballast.core.ingest import CORPUS_DIR, build_index, chunk_corpus
+from ballast.core.embed import Embedder, get_embedder
+from ballast.core.index import CorpusIndex, validate_corpus_index_match
+from ballast.core.ingest import CORPUS_DIR, chunk_corpus, upsert_chunks
 from ballast.core.llm import LLMClient, LLMError
 from ballast.core.providers import create_client, create_registry
 from ballast.core.store import ChromaStore, get_corpus_store
@@ -36,38 +36,74 @@ def build_gateway(
     *,
     base_client: LLMClient | None = None,
     settings: Settings | None = None,
-    corpus_dir: Path = CORPUS_DIR,
+    corpus_dir: Path | None = None,
     corpus_index: CorpusIndex | None = None,
+    embedder: Embedder | None = None,
     policy_path: Path | str | None = None,
     strict_frontmatter: bool | None = None,
 ) -> Gateway:
+    explicit_settings = settings
     settings = settings or Settings()
     registry = create_registry(settings)
     base = base_client if base_client is not None else create_client(settings)
     client = MeteredClient(base, CostMeter(settings.run_budget_usd), trace)
     if corpus_index is not None:
-        graph = build_pipeline(settings, client, registry, trace, index=corpus_index)
+        validate_corpus_index_match(
+            corpus_index,
+            corpus_dir=corpus_dir,
+            strict_frontmatter=strict_frontmatter,
+            embedder=embedder,
+            explicit_settings=explicit_settings,
+            ambient_settings=settings,
+        )
+        pipeline_embedder = (
+            embedder
+            if embedder is not None
+            else (
+                corpus_index.embedder
+                if explicit_settings is None and not corpus_index.built_from_settings
+                else None
+            )
+        )
+        graph = build_pipeline(
+            settings,
+            client,
+            registry,
+            trace,
+            embedder=pipeline_embedder,
+            corpus_index=corpus_index,
+            corpus_dir=corpus_dir,
+            strict_frontmatter=strict_frontmatter,
+        )
     else:
-        embedder = get_embedder(
-            settings.embedder, model_name=settings.embed_model, settings=settings
+        effective_dir = CORPUS_DIR if corpus_dir is None else corpus_dir
+        effective_strict = False if strict_frontmatter is None else strict_frontmatter
+        resolved_embedder = (
+            embedder
+            if embedder is not None
+            else get_embedder(settings.embedder, model_name=settings.embed_model, settings=settings)
         )
         store = get_corpus_store(
             settings.vector_store,
             chroma_dir=settings.chroma_dir,
-            corpus_dir=corpus_dir,
-            embedder=embedder,
+            corpus_dir=effective_dir,
+            embedder=resolved_embedder,
             # Compared as text because Windows paths compare equal when only letter case differs.
-            bundled=str(corpus_dir.resolve()) == str(CORPUS_DIR.resolve()),
+            bundled=str(effective_dir.resolve()) == str(CORPUS_DIR.resolve()),
         )
-        build_index(corpus_dir, embedder, store=store, strict_frontmatter=strict_frontmatter)
-        pairs = [
-            (c.chunk_id, c.text)
-            for c in chunk_corpus(corpus_dir, strict_frontmatter=strict_frontmatter)
-        ]
+        chunks = chunk_corpus(effective_dir, strict_frontmatter=effective_strict)
+        upsert_chunks(chunks, resolved_embedder, store)
+        pairs = [(c.chunk_id, c.text) for c in chunks]
         if isinstance(store, ChromaStore):  # a saved database may hold edited or deleted documents
             store.keep_only([chunk_id for chunk_id, _ in pairs])
         graph = build_pipeline(
-            settings, client, registry, trace, store=store, embedder=embedder, chunks=pairs
+            settings,
+            client,
+            registry,
+            trace,
+            store=store,
+            embedder=resolved_embedder,
+            chunks=pairs,
         )
 
     def handler(question: str, correction: str | None) -> Answer:

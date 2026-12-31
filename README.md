@@ -290,9 +290,9 @@ print(gateway.process("How long do refunds take?").answer.text)
 It loads `.md` and `.txt` files inside that folder (including subfolders that resolve inside it)
 and skips other file types, `README.md`, `README.txt`, and names that start with `_` or `.`.
 Optional YAML frontmatter supplies explicit provenance (`title`, `source`, `url`, `published`);
-user-supplied folders fall back to local relative metadata (`local:<relpath>`) when fields are
-omitted, while the bundled `corpus/` (or `strict_frontmatter=True`) requires all four fields and
-raises a `ValueError` naming any file that omits them:
+by default (`strict_frontmatter=False`), omitted fields fall back to local relative metadata
+(`local:<relpath>`), while passing `strict_frontmatter=True` requires all four fields and raises
+a `ValueError` naming any file that omits them:
 
 ```markdown
 ---
@@ -307,6 +307,9 @@ Refunds take five working days.
 
 An empty or missing folder raises `ValueError: no corpus documents found under my_docs`. With
 `VECTOR_STORE=chroma`, several folders can share one `CHROMA_DIR`: each keeps its own documents.
+To reuse one warm index across many queries without re-reading or re-embedding, build it once with
+`ballast.core.index.build_corpus_index(Path("my_docs"))` and pass `corpus_index=...` (and
+optionally `policy_path=...` for custom YAML rules) to `build_gateway`.
 
 To drive it in tests or offline with no API key, use `Settings.offline()` and inject a fake client:
 

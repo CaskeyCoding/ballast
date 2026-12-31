@@ -1,15 +1,17 @@
 """Corpus loader: read markdown and plain-text documents with provenance metadata.
 
-Bundled corpus files carry `--- source / url / published / title ---` frontmatter so retrieved
-chunks can be cited back to where they came from; strict validation stays enabled by default for
-the repository's bundled `corpus/` directory. For user-supplied directories, `strict_frontmatter`
-defaults to `False` so plain `.txt` files and frontmatter-less `.md` files can be indexed with
-safe, deterministic local provenance (`local:<posix_relpath>`), never leaking absolute host paths.
+Documents may carry `--- source / url / published / title ---` YAML frontmatter so retrieved
+chunks can be cited back to where they came from. By default (`strict_frontmatter=False`),
+plain `.txt` files and frontmatter-less `.md` files load with safe, deterministic local
+provenance (`local:<posix_relpath>`), never leaking absolute host paths. Pass
+`strict_frontmatter=True` to require all four provenance fields and reject missing metadata.
 """
 
 from __future__ import annotations
 
+import logging
 import re
+import warnings
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -17,7 +19,24 @@ from pathlib import Path
 
 import yaml
 
+logger = logging.getLogger(__name__)
+
 REQUIRED_FIELDS = ("source", "url", "published", "title")
+KNOWN_FRONTMATTER_KEYS: frozenset[str] = frozenset(
+    {
+        "title",
+        "source",
+        "url",
+        "published",
+        "license",
+        "attribution_string",
+        "trust_tier",
+        "last_reviewed",
+        "source_type",
+        "owner",
+        "tags",
+    }
+)
 SUPPORTED_EXTENSIONS: frozenset[str] = frozenset({".md", ".txt"})
 BUNDLED_CORPUS_DIR = Path(__file__).resolve().parents[3] / "corpus"
 
@@ -40,12 +59,13 @@ class Document:
     body: str
     path: Path
     doc_id: str = ""
+    is_markdown: bool = True
 
 
 def _split_frontmatter(
     text: str,
     *,
-    strict_frontmatter: bool = True,
+    strict_frontmatter: bool = False,
     filename: str = "<document>",
 ) -> tuple[dict[str, str], str]:
     match = _FRONTMATTER_RE.match(text)
@@ -59,6 +79,16 @@ def _split_frontmatter(
         return {}, text.strip()
     if not isinstance(raw_meta, dict):
         return {}, text.strip()
+    if not strict_frontmatter and raw_meta:
+        lower_keys = {str(k).strip().lower() for k in raw_meta}
+        if not (lower_keys & KNOWN_FRONTMATTER_KEYS):
+            msg = (
+                f"{filename} starts with a '---' block containing no recognized frontmatter "
+                "fields; keeping the full text as document body"
+            )
+            logger.warning(msg)
+            warnings.warn(msg, UserWarning, stacklevel=3)
+            return {}, text.strip()
     meta = {str(k): str(v) for k, v in raw_meta.items() if v is not None}
     return meta, text[match.end() :].strip()
 
@@ -114,10 +144,9 @@ def is_bundled_corpus(corpus_dir: Path | str) -> bool:
 
 
 def resolve_strict_frontmatter(corpus_dir: Path | str, strict_frontmatter: bool | None) -> bool:
-    """Default to strict frontmatter only for the bundled corpus; flexible for user dirs."""
-    if strict_frontmatter is not None:
-        return strict_frontmatter
-    return is_bundled_corpus(corpus_dir)
+    """Resolve optional `strict_frontmatter` using the uniform `False` default."""
+    del corpus_dir
+    return False if strict_frontmatter is None else strict_frontmatter
 
 
 def _resolve_doc_ids(rel_paths: Sequence[str]) -> dict[str, str]:
@@ -177,17 +206,14 @@ def _disambiguate_doc_ids(docs: list[Document], root: Path) -> list[Document]:
     ]
 
 
-def load_document(
-    path: Path | str,
+def _load_document_with_id(
+    doc_path: Path,
     *,
-    strict_frontmatter: bool = True,
-    corpus_dir: Path | None = None,
+    strict_frontmatter: bool,
+    rel_posix: str | None,
+    doc_id: str,
 ) -> Document:
-    doc_path = Path(path)
-    rel_posix: str | None = None
-    if corpus_dir is not None:
-        rel_posix = _relative_posix(doc_path, corpus_dir)
-    doc_id = _derive_doc_id(doc_path, corpus_dir, rel_posix)
+    is_markdown = doc_path.suffix.lower() != ".txt"
     meta, body = _split_frontmatter(
         doc_path.read_text(encoding="utf-8-sig"),
         strict_frontmatter=strict_frontmatter,
@@ -207,23 +233,43 @@ def load_document(
             body=body,
             path=doc_path,
             doc_id=doc_id,
+            is_markdown=is_markdown,
         )
 
-    if rel_posix is None:
-        rel_posix = doc_path.name
+    effective_rel = doc_path.name if rel_posix is None else rel_posix
     title = meta.get("title")
     if not title:
-        if doc_path.suffix.lower() == ".md":
+        if is_markdown:
             title = _first_markdown_heading(body) or _humanize_stem(doc_path.stem)
         else:
             title = _humanize_stem(doc_path.stem)
     return Document(
         title=title,
         source=meta.get("source") or "local",
-        url=meta.get("url") or f"local:{rel_posix}",
+        url=meta.get("url") or f"local:{effective_rel}",
         published=meta.get("published") or "undated",
         body=body,
         path=doc_path,
+        doc_id=doc_id,
+        is_markdown=is_markdown,
+    )
+
+
+def load_document(
+    path: Path | str,
+    *,
+    strict_frontmatter: bool = False,
+    corpus_dir: Path | None = None,
+) -> Document:
+    doc_path = Path(path)
+    rel_posix: str | None = None
+    if corpus_dir is not None:
+        rel_posix = _relative_posix(doc_path, corpus_dir)
+    doc_id = _derive_doc_id(doc_path, corpus_dir, rel_posix)
+    return _load_document_with_id(
+        doc_path,
+        strict_frontmatter=strict_frontmatter,
+        rel_posix=rel_posix,
         doc_id=doc_id,
     )
 
@@ -310,19 +356,29 @@ def load_documents_for_paths(
     corpus_dir: Path | str,
     paths: Sequence[Path],
     *,
-    strict_frontmatter: bool | None = None,
+    strict_frontmatter: bool = False,
 ) -> list[Document]:
-    """Load `paths` under `corpus_dir` with collision-free `doc_id` assignment."""
+    """Load `paths` under `corpus_dir` in O(N) with a single fixed-point `doc_id` pass."""
     root = Path(corpus_dir)
-    strict = resolve_strict_frontmatter(root, strict_frontmatter)
-    docs = [load_document(p, strict_frontmatter=strict, corpus_dir=root) for p in paths]
-    return _disambiguate_doc_ids(docs, root)
+    if not paths:
+        return []
+    rels = [_relative_posix(p, root) for p in paths]
+    doc_id_map = _resolve_doc_ids(rels)
+    return [
+        _load_document_with_id(
+            path,
+            strict_frontmatter=strict_frontmatter,
+            rel_posix=rel,
+            doc_id=doc_id_map[rel],
+        )
+        for path, rel in zip(paths, rels, strict=True)
+    ]
 
 
 def load_corpus(
     corpus_dir: Path | str,
     *,
-    strict_frontmatter: bool | None = None,
+    strict_frontmatter: bool = False,
 ) -> list[Document]:
     """Load every knowledge `.md`/`.txt` under `corpus_dir` in deterministic sorted order."""
     root = Path(corpus_dir)

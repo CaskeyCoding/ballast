@@ -17,7 +17,7 @@ from ballast.core.embed import (
     Vector,
     get_embedder,
 )
-from ballast.core.index import CorpusIndex, build_index, embedder_identifier
+from ballast.core.index import CorpusIndex, build_corpus_index, embedder_identifier
 from ballast.core.ingest import CORPUS_DIR
 from ballast.core.retrieve import HybridRetriever, RerankingRetriever, Retriever
 from ballast.core.store import InMemoryVectorStore
@@ -47,6 +47,10 @@ class BatchCountingEmbedder:
     def dim(self) -> int:
         return self._inner.dim
 
+    @property
+    def cache_id(self) -> str:
+        return self._inner.cache_id
+
     def embed(self, text: str) -> Vector:
         self.single_calls += 1
         self.single_texts.append(text)
@@ -67,6 +71,10 @@ class SingleOnlyCountingEmbedder:
     @property
     def dim(self) -> int:
         return self._inner.dim
+
+    @property
+    def cache_id(self) -> str:
+        return self._inner.cache_id
 
     def embed(self, text: str) -> Vector:
         self.embedded_texts.append(text)
@@ -90,7 +98,7 @@ def test_corpus_index_embeds_documents_once_across_five_queries(tmp_path: Path) 
     corpus_dir = _seed_user_corpus(tmp_path / "docs")
     embedder = BatchCountingEmbedder()
 
-    idx = build_index(corpus_dir, settings=_settings(), embedder=embedder)
+    idx = build_corpus_index(corpus_dir, settings=_settings(), embedder=embedder)
     assert isinstance(idx, CorpusIndex)
     assert idx.doc_count == 2
     assert idx.chunk_count >= 2
@@ -111,7 +119,7 @@ def test_corpus_index_embeds_documents_once_across_five_queries(tmp_path: Path) 
         hits = retriever.retrieve(query, k=2)
         assert hits
 
-    # Documents were embedded once in build_index; queries never re-embedded documents.
+    # Documents were embedded once in build_corpus_index; queries never re-embedded documents.
     assert embedder.batch_calls == 1
     assert embedder.single_calls == len(queries)
     assert embedder.single_texts == queries
@@ -127,7 +135,7 @@ def test_corpus_index_single_embedder_embeds_docs_once_across_five_queries(tmp_p
     corpus_dir = _seed_user_corpus(tmp_path / "docs")
     embedder = SingleOnlyCountingEmbedder()
 
-    idx = build_index(corpus_dir, settings=_settings(), embedder=embedder)
+    idx = build_corpus_index(corpus_dir, settings=_settings(), embedder=embedder)
     doc_embed_count = len(embedder.embedded_texts)
     assert doc_embed_count == idx.chunk_count
 
@@ -145,25 +153,25 @@ def test_fingerprints_are_deterministic_and_isolate_distinct_corpora(tmp_path: P
     (corpus_b / "billing.txt").write_text("Invoices settle net 30 days.", encoding="utf-8")
 
     emb_a = HashingEmbedder(dim=4096)
-    idx_a1 = build_index(corpus_a, settings=_settings(), embedder=emb_a)
-    idx_a2 = build_index(corpus_a, settings=_settings(), embedder=emb_a)
-    idx_b = build_index(corpus_b, settings=_settings(), embedder=emb_a)
+    idx_a1 = build_corpus_index(corpus_a, settings=_settings(), embedder=emb_a)
+    idx_a2 = build_corpus_index(corpus_a, settings=_settings(), embedder=emb_a)
+    idx_b = build_corpus_index(corpus_b, settings=_settings(), embedder=emb_a)
 
     assert idx_a1.fingerprint == idx_a2.fingerprint
-    assert idx_a1.collection_name == idx_a2.collection_name
     assert idx_a1.fingerprint != idx_b.fingerprint
-    assert idx_a1.collection_name != idx_b.collection_name
 
     # Different chunk settings or embedder id produce distinct fingerprints.
-    idx_small_chunk = build_index(
+    idx_small_chunk = build_corpus_index(
         corpus_a, settings=_settings(), embedder=emb_a, max_tokens=128, overlap_tokens=16
     )
-    idx_other_emb = build_index(corpus_a, settings=_settings(), embedder=HashingEmbedder(dim=1024))
+    idx_other_emb = build_corpus_index(
+        corpus_a, settings=_settings(), embedder=HashingEmbedder(dim=1024)
+    )
     assert idx_small_chunk.fingerprint != idx_a1.fingerprint
     assert idx_other_emb.fingerprint != idx_a1.fingerprint
 
 
-def test_chroma_store_receives_fingerprint_isolated_collection_names(
+def test_chroma_store_receives_fingerprint_isolated_subfolders(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     corpus_a = _seed_user_corpus(tmp_path / "a")
@@ -187,14 +195,13 @@ def test_chroma_store_receives_fingerprint_isolated_collection_names(
     cfg = _settings(vector_store="chroma", chroma_dir=chroma_dir)
 
     emb_a = BatchCountingEmbedder()
-    idx_a = build_index(corpus_a, settings=cfg, embedder=emb_a)
+    idx_a = build_corpus_index(corpus_a, settings=cfg, embedder=emb_a)
     emb_b = BatchCountingEmbedder()
-    idx_b = build_index(corpus_b, settings=cfg, embedder=emb_b)
+    idx_b = build_corpus_index(corpus_b, settings=cfg, embedder=emb_b)
 
     assert len(calls) == 2
     assert calls[0] == (chroma_dir / f"index_{idx_a.fingerprint[:32]}", "corpus")
     assert calls[1] == (chroma_dir / f"index_{idx_b.fingerprint[:32]}", "corpus")
-    assert idx_a.collection_name != idx_b.collection_name
     assert calls[0][0] != calls[1][0]
     # Two corpora share the same persist_dir without bleeding into each other
     hits_a = idx_a.as_retriever().retrieve("domain content", k=5)
@@ -204,7 +211,7 @@ def test_chroma_store_receives_fingerprint_isolated_collection_names(
 
     # Re-opening the same corpus fingerprint reuses persisted embeddings without re-embedding
     emb_a_reopen = BatchCountingEmbedder()
-    idx_a_reopen = build_index(corpus_a, settings=cfg, embedder=emb_a_reopen)
+    idx_a_reopen = build_corpus_index(corpus_a, settings=cfg, embedder=emb_a_reopen)
     assert idx_a_reopen.fingerprint == idx_a.fingerprint
     assert emb_a_reopen.batch_calls == 0
 
@@ -212,30 +219,32 @@ def test_chroma_store_receives_fingerprint_isolated_collection_names(
 def test_pipeline_accepts_warm_corpus_index(tmp_path: Path) -> None:
     corpus_dir = _seed_user_corpus(tmp_path / "docs")
     embedder = BatchCountingEmbedder()
-    idx = build_index(corpus_dir, settings=_settings(), embedder=embedder)
+    idx = build_corpus_index(corpus_dir, settings=_settings(), embedder=embedder)
 
     reg = ModelRegistry()
     fake = FakeLLMClient([])
     assert isinstance(
-        assemble_retriever(_settings(), None, None, fake, reg, index=idx),
+        assemble_retriever(_settings(), None, None, fake, reg, corpus_index=idx),
         Retriever,
     )
     assert isinstance(
-        assemble_retriever(_settings(retrieval="hybrid"), None, None, fake, reg, index=idx),
+        assemble_retriever(_settings(retrieval="hybrid"), None, None, fake, reg, corpus_index=idx),
         HybridRetriever,
     )
     assert isinstance(
         assemble_retriever(
-            _settings(query_transform="multi_query"), None, None, fake, reg, index=idx
+            _settings(query_transform="multi_query"), None, None, fake, reg, corpus_index=idx
         ),
         MultiQueryRetriever,
     )
     assert isinstance(
-        assemble_retriever(_settings(query_transform="hyde"), None, None, fake, reg, index=idx),
+        assemble_retriever(
+            _settings(query_transform="hyde"), None, None, fake, reg, corpus_index=idx
+        ),
         HyDERetriever,
     )
     assert isinstance(
-        assemble_retriever(_settings(rerank=True), None, None, fake, reg, index=idx),
+        assemble_retriever(_settings(rerank=True), None, None, fake, reg, corpus_index=idx),
         RerankingRetriever,
     )
 
@@ -254,7 +263,7 @@ def test_pipeline_accepts_warm_corpus_index(tmp_path: Path) -> None:
         client,
         reg,
         Trace("warm-index-test"),
-        index=idx,
+        corpus_index=idx,
     )
     result = graph.invoke({"question": "when do production releases run", "retries": 0})
     assert "Tuesday through Thursday" in result["answer"]
@@ -269,7 +278,7 @@ def test_build_gateway_reuses_warm_corpus_index_and_custom_policy(tmp_path: Path
     cached_emb = CachedEmbedder(base_emb, cache)
     cfg = _settings(pre_hooks=[], post_hooks=["schema", "policy"], max_retries=0)
 
-    warm = build_index(corpus_dir, settings=cfg, embedder=cached_emb)
+    warm = build_corpus_index(corpus_dir, settings=cfg, embedder=cached_emb)
     assert base_emb.batch_calls == 1
 
     custom_policy = tmp_path / "custom_policy.yaml"
@@ -367,7 +376,7 @@ def test_real_chroma_many_corpus_indices_coexist_with_bundled_gateway(tmp_path: 
             encoding="utf-8",
         )
         folders.append(folder)
-        built = build_index(folder, settings=idx_cfg, embedder=HashingEmbedder())
+        built = build_corpus_index(folder, settings=idx_cfg, embedder=HashingEmbedder())
         hits_i = built.as_retriever().retrieve(f"token_{i:02d}_cobalt", k=1)
         assert hits_i and f"token_{i:02d}_cobalt" in hits_i[0].chunk.text
         indices.append(built)
@@ -398,7 +407,7 @@ def test_real_chroma_many_corpus_indices_coexist_with_bundled_gateway(tmp_path: 
             return super().embed_batch(texts)
 
     reopen_emb = _CountingHash()
-    reopened = build_index(folders[0], settings=idx_cfg, embedder=reopen_emb)
+    reopened = build_corpus_index(folders[0], settings=idx_cfg, embedder=reopen_emb)
     assert reopened.fingerprint == indices[0].fingerprint
     assert reopen_emb.batch_calls == 0
     reopened_hits = reopened.as_retriever().retrieve("token_00_cobalt", k=1)
@@ -417,8 +426,8 @@ def test_embedder_identifier_and_fingerprint_invariant_across_cache_toggle(tmp_p
     cached_hash = CachedEmbedder(HashingEmbedder(), EmbeddingCache(enabled=True))
     assert embedder_identifier(raw_hash) == embedder_identifier(cached_hash)
 
-    idx_raw = build_index(corpus_dir, settings=_settings(), embedder=raw_hash)
-    idx_cached = build_index(corpus_dir, settings=_settings(), embedder=cached_hash)
+    idx_raw = build_corpus_index(corpus_dir, settings=_settings(), embedder=raw_hash)
+    idx_cached = build_corpus_index(corpus_dir, settings=_settings(), embedder=cached_hash)
     assert idx_raw.fingerprint == idx_cached.fingerprint
 
     # SentenceTransformerEmbedder identifier stays identical when CACHE_ENABLED toggles
@@ -438,3 +447,169 @@ def test_embedder_identifier_and_fingerprint_invariant_across_cache_toggle(tmp_p
         == embedder_identifier(st_on)
         == ("sentence-transformers:all-MiniLM-L6-v2")
     )
+
+
+def test_settled_public_api_names(tmp_path: Path) -> None:
+    assert not hasattr(index_mod, "build_index")
+    assert hasattr(index_mod, "build_corpus_index")
+
+    corpus_dir = _seed_user_corpus(tmp_path / "docs")
+    idx = index_mod.build_corpus_index(corpus_dir, settings=_settings(), embedder=HashingEmbedder())
+    assert not hasattr(idx, "collection_name")
+
+    reg = ModelRegistry()
+    fake = FakeLLMClient([])
+    with pytest.raises(TypeError):
+        assemble_retriever(_settings(), None, None, fake, reg, index=idx)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        build_pipeline(_settings(), fake, reg, Trace("t"), index=idx)  # type: ignore[call-arg]
+
+
+def test_corpus_index_mismatch_validation_and_custom_embedder_chroma_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder_a = _seed_user_corpus(tmp_path / "folder_a")
+    folder_b = tmp_path / "folder_b"
+    folder_b.mkdir()
+    (folder_b / "other.txt").write_text("Other folder text.", encoding="utf-8")
+
+    hashing_cfg = _settings(embedder="hashing", pre_hooks=[], post_hooks=[], max_retries=0)
+    idx_a = index_mod.build_corpus_index(folder_a, settings=hashing_cfg)
+
+    # Mismatched corpus_dir rejected.
+    with pytest.raises(ValueError, match="corpus_dir"):
+        build_gateway(
+            Trace("mismatch-dir"),
+            base_client=FakeLLMClient([]),
+            settings=hashing_cfg,
+            corpus_dir=folder_b,
+            corpus_index=idx_a,
+        )
+
+    # Mismatched strict_frontmatter rejected.
+    with pytest.raises(ValueError, match="strict_frontmatter"):
+        build_gateway(
+            Trace("mismatch-strict"),
+            base_client=FakeLLMClient([]),
+            settings=hashing_cfg,
+            strict_frontmatter=True,
+            corpus_index=idx_a,
+        )
+
+    # Mismatched explicit settings embedder rejected WITHOUT loading sentence-transformers.
+    st_cfg = _settings(
+        embedder="sentence-transformers",
+        embed_model="all-MiniLM-L6-v2",
+        pre_hooks=[],
+        post_hooks=[],
+    )
+    with pytest.raises(ValueError, match="embedder"):
+        build_gateway(
+            Trace("mismatch-settings"),
+            base_client=FakeLLMClient([]),
+            settings=st_cfg,
+            corpus_index=idx_a,
+        )
+
+    # Mismatched explicit embedder rejected on build_gateway and build_pipeline.
+    other_emb = HashingEmbedder(dim=1024)
+    with pytest.raises(ValueError, match="embedder"):
+        build_gateway(
+            Trace("mismatch-embedder"),
+            base_client=FakeLLMClient([]),
+            settings=hashing_cfg,
+            embedder=other_emb,
+            corpus_index=idx_a,
+        )
+    with pytest.raises(ValueError, match="embedder"):
+        build_pipeline(
+            hashing_cfg,
+            FakeLLMClient([]),
+            ModelRegistry(),
+            Trace("mismatch-pipeline"),
+            embedder=other_emb,
+            corpus_index=idx_a,
+        )
+
+    # Ambient Settings embedder drift rejected when corpus_index was built from Settings.
+    monkeypatch.setenv("EMBEDDER", "sentence-transformers")
+    monkeypatch.setenv("OFFLINE", "false")
+    with pytest.raises(ValueError, match="embedder"):
+        build_gateway(
+            Trace("mismatch-ambient"),
+            base_client=FakeLLMClient([]),
+            corpus_index=idx_a,
+        )
+
+    # Custom identifiable embedder works cleanly via build_gateway(corpus_index=idx)
+    # even when ambient EMBEDDER=hashing is set in the shell.
+    class CustomIdentifiableEmbedder:
+        embedder_id = "custom-acme-embedder-v1"
+        dim = 64
+
+        def embed(self, text: str) -> Vector:
+            return HashingEmbedder(dim=64).embed(text)
+
+    monkeypatch.setenv("EMBEDDER", "hashing")
+    monkeypatch.setenv("OFFLINE", "true")
+    custom_idx = index_mod.build_corpus_index(folder_a, embedder=CustomIdentifiableEmbedder())
+    client_ok = FakeLLMClient(
+        [
+            '{"relevant_indices": [0]}',
+            "Releases run Tuesday through Thursday [1].",
+            '{"grounded": true, "relevant": true, "reason": "ok"}',
+        ]
+    )
+    gw = build_gateway(Trace("custom-ok"), base_client=client_ok, corpus_index=custom_idx)
+    resp = gw.process("when do production releases run")
+    assert not resp.blocked
+
+    # Unidentifiable custom embedder: allowed in memory, refused for Chroma (even wrapped in cache).
+    class UnidentifiableEmbedder:
+        dim = 64
+
+        def embed(self, text: str) -> Vector:
+            return HashingEmbedder(dim=64).embed(text)
+
+    mem_idx = index_mod.build_corpus_index(
+        folder_a,
+        settings=_settings(vector_store="memory"),
+        embedder=UnidentifiableEmbedder(),
+    )
+    assert mem_idx.chunk_count >= 2
+
+    chroma_cfg = _settings(vector_store="chroma", chroma_dir=tmp_path / "chroma_guard")
+    with pytest.raises(ValueError, match="embedder_id"):
+        index_mod.build_corpus_index(
+            folder_a, settings=chroma_cfg, embedder=UnidentifiableEmbedder()
+        )
+    spoofed_cached = CachedEmbedder(UnidentifiableEmbedder(), EmbeddingCache(enabled=True))
+    with pytest.raises(ValueError, match="embedder_id"):
+        index_mod.build_corpus_index(folder_a, settings=chroma_cfg, embedder=spoofed_cached)
+
+
+def test_build_gateway_loads_corpus_only_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ballast.core import corpus as corpus_mod
+    from ballast.core import ingest as ingest_mod
+
+    folder = _seed_user_corpus(tmp_path / "once_docs")
+    load_calls = 0
+    real_load = corpus_mod.load_corpus
+
+    def counting_load(corpus_dir: Path | str, *, strict_frontmatter: bool = False) -> Any:
+        nonlocal load_calls
+        load_calls += 1
+        return real_load(corpus_dir, strict_frontmatter=strict_frontmatter)
+
+    monkeypatch.setattr(corpus_mod, "load_corpus", counting_load)
+    monkeypatch.setattr(ingest_mod, "load_corpus", counting_load)
+
+    build_gateway(
+        Trace("load-once"),
+        corpus_dir=folder,
+        base_client=FakeLLMClient([]),
+        settings=_settings(embedder="hashing", pre_hooks=[], post_hooks=[]),
+    )
+    assert load_calls == 1

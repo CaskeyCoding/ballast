@@ -29,4 +29,4 @@ def test_missing_frontmatter_raises(tmp_path: Path) -> None:
     bad = tmp_path / "bad.md"
     bad.write_text("---\ntitle: No Source\n---\nbody", encoding="utf-8")
     with pytest.raises(ValueError, match="missing required frontmatter"):
-        load_document(bad)
+        load_document(bad, strict_frontmatter=True)

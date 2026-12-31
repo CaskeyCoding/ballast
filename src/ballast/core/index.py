@@ -1,11 +1,12 @@
 """Reusable warm corpus index: ingest, chunk, and embed once; query many times.
 
-`build_index` loads a corpus directory, computes a deterministic SHA-256 fingerprint over
+`build_corpus_index` loads a corpus directory, computes a deterministic SHA-256 fingerprint over
 `(sorted relative posix paths, raw file bytes, chunk settings, embedder identifier)`, chunks and
 embeds every document once, and returns an immutable `CorpusIndex`. Callers reuse
-`index.as_retriever(...)` (or pass `index=` into `rag.pipeline`) across many queries without
-re-reading files or re-embedding documents. When backed by a persistent Chroma store, collections
-are isolated by the corpus fingerprint so distinct corpora never bleed into each other.
+`corpus_index.as_retriever(...)` (or pass `corpus_index=` into `rag.pipeline` / `rag.ask`) across
+many queries without re-reading files or re-embedding documents. When backed by a persistent Chroma
+store, each fingerprint uses its own subfolder database so distinct corpora never bleed into each
+other.
 """
 
 from __future__ import annotations
@@ -14,33 +15,58 @@ import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
 from ballast.core.chunk import Chunk, chunk_document
 from ballast.core.config import Settings
-from ballast.core.corpus import (
-    iter_corpus_paths,
-    load_documents_for_paths,
-)
-from ballast.core.embed import Embedder, Vector, get_embedder
+from ballast.core.corpus import iter_corpus_paths, load_documents_for_paths
+from ballast.core.embed import CachedEmbedder, Embedder, Vector, get_embedder
 from ballast.core.ingest import CORPUS_DIR
 from ballast.core.retrieve import RetrieverLike, build_retriever
 from ballast.core.store import ChromaStore, InMemoryVectorStore, VectorStore, get_store
 
 
-def embedder_identifier(embedder: Embedder) -> str:
-    """Return a stable identifier for an embedder without forcing lazy model downloads."""
+def _unwrap_embedder(embedder: Embedder) -> Any:
+    target: Any = embedder
+    while isinstance(target, CachedEmbedder):
+        target = target._base
+    return target
+
+
+def _explicit_embedder_id(embedder: Embedder) -> str | None:
+    """Return an explicit non-empty identifier on `embedder`, unwrapping `CachedEmbedder`."""
+    target = _unwrap_embedder(embedder)
     for attr in ("embedder_id", "cache_id"):
-        explicit = getattr(embedder, attr, None)
+        explicit = getattr(target, attr, None)
         if isinstance(explicit, str) and explicit.strip():
             return explicit.strip()
-    cls = type(embedder)
-    qualname = f"{cls.__module__}.{cls.__qualname__}"
-    model_name = getattr(embedder, "model_name", None)
+    model_name = getattr(target, "model_name", None)
     if isinstance(model_name, str) and model_name.strip():
-        return f"{qualname}:model={model_name.strip()}"
-    return f"{qualname}:dim={embedder.dim}"
+        cls = type(target)
+        return f"{cls.__module__}.{cls.__qualname__}:model={model_name.strip()}"
+    return None
+
+
+def embedder_identifier(embedder: Embedder) -> str:
+    """Return a stable identifier for an embedder without forcing lazy model downloads."""
+    explicit = _explicit_embedder_id(embedder)
+    if explicit is not None:
+        return explicit
+    target = _unwrap_embedder(embedder)
+    cls = type(target)
+    return f"{cls.__module__}.{cls.__qualname__}:dim={target.dim}"
+
+
+def configured_embedder_id(settings: Settings) -> str:
+    """Return the embedder identifier configured by `settings` without loading any model."""
+    name = settings.embedder
+    if name == "hashing":
+        return "hashing:4096"
+    if name in ("sentence-transformers", "st"):
+        return f"sentence-transformers:{settings.embed_model}"
+    raise ValueError(f"unknown embedder {name!r}; use 'sentence-transformers' or 'hashing'")
 
 
 def compute_corpus_fingerprint(
@@ -63,11 +89,6 @@ def compute_corpus_fingerprint(
         hasher.update(raw)
         hasher.update(b"\n")
     return hasher.hexdigest()
-
-
-def collection_name_for_fingerprint(fingerprint: str) -> str:
-    """Return a Chroma-safe collection name isolated to a corpus fingerprint."""
-    return f"corpus_{fingerprint[:24]}"
 
 
 def chroma_dir_for_fingerprint(chroma_dir: Path, fingerprint: str) -> Path:
@@ -96,7 +117,6 @@ class CorpusIndex:
 
     corpus_dir: Path
     fingerprint: str
-    collection_name: str
     embedder_id: str
     doc_count: int
     chunk_count: int
@@ -105,6 +125,9 @@ class CorpusIndex:
     chunks: tuple[Chunk, ...]
     bm25_chunks: tuple[tuple[str, str], ...]
     settings: Settings
+    strict_frontmatter: bool = False
+    built_from_settings: bool = True
+    configured_embedder: str = ""
     max_tokens: int = 256
     overlap_tokens: int = 40
 
@@ -129,7 +152,52 @@ class CorpusIndex:
         )
 
 
-def build_index(
+def validate_corpus_index_match(
+    corpus_index: CorpusIndex,
+    *,
+    corpus_dir: Path | str | None = None,
+    strict_frontmatter: bool | None = None,
+    embedder: Embedder | None = None,
+    explicit_settings: Settings | None = None,
+    ambient_settings: Settings | None = None,
+) -> None:
+    """Validate that caller options do not silently conflict with a reused `CorpusIndex`."""
+    if corpus_dir is not None:
+        if str(Path(corpus_dir).resolve()) != str(Path(corpus_index.corpus_dir).resolve()):
+            raise ValueError(
+                "corpus_dir does not match the provided corpus_index; omit corpus_dir or pass "
+                "the same directory used to build corpus_index"
+            )
+    if strict_frontmatter is not None:
+        if bool(strict_frontmatter) != bool(corpus_index.strict_frontmatter):
+            raise ValueError(
+                f"strict_frontmatter={strict_frontmatter!r} does not match "
+                f"corpus_index.strict_frontmatter={corpus_index.strict_frontmatter!r}"
+            )
+    if embedder is not None:
+        actual_id = embedder_identifier(embedder)
+        if actual_id != corpus_index.embedder_id:
+            raise ValueError(
+                f"embedder {actual_id!r} does not match "
+                f"corpus_index.embedder_id={corpus_index.embedder_id!r}"
+            )
+    if explicit_settings is not None:
+        expected_id = configured_embedder_id(explicit_settings)
+        if expected_id != corpus_index.embedder_id:
+            raise ValueError(
+                f"settings embedder {expected_id!r} does not match "
+                f"corpus_index.embedder_id={corpus_index.embedder_id!r}"
+            )
+    elif embedder is None and corpus_index.built_from_settings and ambient_settings is not None:
+        ambient_id = configured_embedder_id(ambient_settings)
+        if ambient_id != corpus_index.embedder_id:
+            raise ValueError(
+                f"ambient settings embedder {ambient_id!r} does not match "
+                f"corpus_index.embedder_id={corpus_index.embedder_id!r}"
+            )
+
+
+def build_corpus_index(
     corpus_dir: Path | str | None = None,
     *,
     settings: Settings | None = None,
@@ -137,7 +205,7 @@ def build_index(
     store: VectorStore | None = None,
     max_tokens: int = 256,
     overlap_tokens: int = 40,
-    strict_frontmatter: bool | None = None,
+    strict_frontmatter: bool = False,
 ) -> CorpusIndex:
     """Ingest, chunk, and embed a corpus directory once into a reusable `CorpusIndex`."""
     cfg = settings or Settings()
@@ -146,11 +214,22 @@ def build_index(
     if not paths:
         raise ValueError(f"no corpus documents found under {root}")
 
+    built_from_settings = embedder is None
     emb = (
         embedder
         if embedder is not None
         else get_embedder(cfg.embedder, model_name=cfg.embed_model, settings=cfg)
     )
+    persisting_chroma = (store is None and cfg.vector_store == "chroma") or isinstance(
+        store, ChromaStore
+    )
+    if persisting_chroma and _explicit_embedder_id(emb) is None:
+        raise ValueError(
+            "persisting a CorpusIndex to Chroma requires an explicit non-empty string "
+            "'embedder_id', 'cache_id', or 'model_name' on the embedder so distinct models "
+            "never share one saved database"
+        )
+
     emb_id = embedder_identifier(emb)
     fingerprint = compute_corpus_fingerprint(
         root,
@@ -159,7 +238,6 @@ def build_index(
         overlap_tokens=overlap_tokens,
         embedder_id=emb_id,
     )
-    collection_name = collection_name_for_fingerprint(fingerprint)
 
     docs = load_documents_for_paths(root, paths, strict_frontmatter=strict_frontmatter)
     chunks: list[Chunk] = []
@@ -196,7 +274,6 @@ def build_index(
     return CorpusIndex(
         corpus_dir=root,
         fingerprint=fingerprint,
-        collection_name=collection_name,
         embedder_id=emb_id,
         doc_count=len(docs),
         chunk_count=len(chunk_tuple),
@@ -205,6 +282,9 @@ def build_index(
         chunks=chunk_tuple,
         bm25_chunks=bm25_pairs,
         settings=cfg,
+        strict_frontmatter=strict_frontmatter,
+        built_from_settings=built_from_settings,
+        configured_embedder=configured_embedder_id(cfg),
         max_tokens=max_tokens,
         overlap_tokens=overlap_tokens,
     )

@@ -132,14 +132,10 @@ def load_rules(path: Path | str | None = None) -> list[PolicyRule]:
     except yaml.YAMLError as exc:
         raise ValueError(f"invalid policy YAML ({label}): {exc}") from exc
 
-    if data is None:
-        return []
     if not isinstance(data, Mapping):
-        raise ValueError(f"policy YAML ({label}) must be a mapping with a 'rules' list")
+        raise ValueError(f"policy YAML ({label}) must be a mapping where 'rules' must be a list")
 
-    raw_rules = data.get("rules", [])
-    if raw_rules is None:
-        return []
+    raw_rules = data.get("rules")
     if not isinstance(raw_rules, list):
         raise ValueError(f"policy YAML ({label}) 'rules' must be a list")
     return parse_rules(raw_rules, source=label)

@@ -8,11 +8,12 @@ through here, so there is a single place that wires the pipeline.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 from ballast.core.config import ModelRegistry, Settings
 from ballast.core.embed import Embedder
-from ballast.core.index import CorpusIndex
+from ballast.core.index import CorpusIndex, validate_corpus_index_match
 from ballast.core.llm import LLMClient
 from ballast.core.rerank import LLMReranker
 from ballast.core.retrieve import RerankingRetriever, RetrieverLike, build_retriever
@@ -31,16 +32,16 @@ def assemble_retriever(
     registry: ModelRegistry,
     *,
     chunks: Sequence[tuple[str, str]] = (),
-    index: CorpusIndex | None = None,
+    corpus_index: CorpusIndex | None = None,
 ) -> RetrieverLike:
     """Build the retriever stack from config: base -> query transform -> rerank."""
-    if index is not None:
-        resolved_store = index.store
-        resolved_embedder = index.embedder
-        retriever: RetrieverLike = index.as_retriever(settings)
+    if corpus_index is not None:
+        resolved_store = corpus_index.store
+        resolved_embedder = corpus_index.embedder
+        retriever: RetrieverLike = corpus_index.as_retriever(settings)
     else:
         if store is None or embedder is None:
-            raise ValueError("store and embedder are required when index is not provided")
+            raise ValueError("store and embedder are required when corpus_index is not provided")
         resolved_store = store
         resolved_embedder = embedder
         retriever = build_retriever(
@@ -69,12 +70,22 @@ def build_pipeline(
     store: VectorStore | None = None,
     embedder: Embedder | None = None,
     chunks: Sequence[tuple[str, str]] = (),
-    index: CorpusIndex | None = None,
+    corpus_index: CorpusIndex | None = None,
+    corpus_dir: Path | str | None = None,
+    strict_frontmatter: bool | None = None,
     checkpointer: Any = None,
 ) -> Any:
     """Assemble the configured retriever and compile the self-healing graph around it."""
+    if corpus_index is not None:
+        validate_corpus_index_match(
+            corpus_index,
+            corpus_dir=corpus_dir,
+            strict_frontmatter=strict_frontmatter,
+            embedder=embedder,
+            explicit_settings=settings if embedder is None else None,
+        )
     retriever = assemble_retriever(
-        settings, store, embedder, client, registry, chunks=chunks, index=index
+        settings, store, embedder, client, registry, chunks=chunks, corpus_index=corpus_index
     )
     return build_rag_graph(
         retriever,
