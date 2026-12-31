@@ -489,3 +489,97 @@ def test_chroma_same_folder_md_and_txt_and_later_addition_through_build_gateway(
     fresh_txt = fresh.process("emerald hot rollback cutover").answer.citations
     assert any(c["chunk_id"] == "mix.md#0" for c in fresh_md)
     assert any(c["chunk_id"] == "mix.txt#0" for c in fresh_txt)
+
+
+def test_standalone_load_document_matches_load_corpus_on_multidot_chain(tmp_path: Path) -> None:
+    (tmp_path / "foo.md").write_text("# Foo MD\n\nMarkdown obsidian facts.", encoding="utf-8")
+    (tmp_path / "foo.txt").write_text("Plaintext quartz facts.", encoding="utf-8")
+    (tmp_path / "foo.md.txt").write_text("Double extension amethyst facts.", encoding="utf-8")
+
+    corpus_docs = load_corpus(tmp_path)
+    by_name = {d.path.name: d.doc_id for d in corpus_docs}
+    assert by_name == {
+        "foo.md": "foo.md",
+        "foo.txt": "foo.txt",
+        "foo.md.txt": "foo.md.txt",
+    }
+    for name, expected_id in by_name.items():
+        standalone = load_document(tmp_path / name, strict_frontmatter=False, corpus_dir=tmp_path)
+        assert standalone.doc_id == expected_id
+
+
+def test_five_file_multidot_chain_survives_memory_and_real_chroma(tmp_path: Path) -> None:
+    folder = tmp_path / "chain"
+    folder.mkdir()
+    files = {
+        "a.md": "# Doc 1\n\nUnique chain token alpha_one_garnet.",
+        "a.txt": "Unique chain token beta_two_topaz.",
+        "a.md.txt": "Unique chain token gamma_three_peridot.",
+        "a.md.txt.md": "# Doc 4\n\nUnique chain token delta_four_zircon.",
+        "a.md.txt.md.txt": "Unique chain token epsilon_five_spinel.",
+    }
+    for name, content in files.items():
+        (folder / name).write_text(content, encoding="utf-8")
+
+    expected_ids = {f"{name}#0" for name in files}
+    chunks = chunk_corpus(folder)
+    assert len(chunks) == 5
+    assert {c.chunk_id for c in chunks} == expected_ids
+
+    # Standalone load_document matches load_corpus for all 5 files.
+    for name in files:
+        doc = load_document(folder / name, strict_frontmatter=False, corpus_dir=folder)
+        assert doc.doc_id == name
+
+    # In-memory store retains all 5 chunks.
+    mem_store = build_index(folder, HashingEmbedder())
+    assert mem_store.count() == 5
+
+    # Real ChromaDB 1.5.9 through build_gateway retains all 5 chunks with zero DuplicateIDError.
+    pytest.importorskip("chromadb")
+    chroma_cfg = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        embedder="hashing",
+        vector_store="chroma",
+        chroma_dir=tmp_path / "chroma",
+        retrieval="hybrid",
+        pre_hooks=[],
+        post_hooks=[],
+    )
+    gw = build_gateway(
+        Trace("chroma-5file-chain"),
+        corpus_dir=folder,
+        base_client=_gateway_client(),
+        settings=chroma_cfg,
+    )
+    for name, query in (
+        ("a.md", "alpha_one_garnet"),
+        ("a.txt", "beta_two_topaz"),
+        ("a.md.txt", "gamma_three_peridot"),
+        ("a.md.txt.md", "delta_four_zircon"),
+        ("a.md.txt.md.txt", "epsilon_five_spinel"),
+    ):
+        cits = gw.process(query).answer.citations
+        assert any(c["chunk_id"] == f"{name}#0" for c in cits)
+
+
+def test_leading_dash_non_yaml_divider_handled_gracefully(tmp_path: Path) -> None:
+    log_file = tmp_path / "incident.txt"
+    log_file.write_text(
+        "---\n* [10:00:00] alert: queue: full\n---\nActual log body.",
+        encoding="utf-8",
+    )
+
+    doc = load_document(log_file, strict_frontmatter=False, corpus_dir=tmp_path)
+    assert doc.title == "Incident"
+    assert doc.source == "local"
+    assert doc.url == "local:incident.txt"
+    assert doc.published == "undated"
+    assert "Actual log body." in doc.body
+
+    corpus_docs = load_corpus(tmp_path)
+    assert len(corpus_docs) == 1
+    assert corpus_docs[0].url == "local:incident.txt"
+
+    with pytest.raises(ValueError, match="incident.txt"):
+        load_document(log_file, strict_frontmatter=True, corpus_dir=tmp_path)

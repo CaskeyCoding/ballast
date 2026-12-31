@@ -31,9 +31,10 @@ from ballast.core.store import ChromaStore, InMemoryVectorStore, VectorStore, ge
 
 def embedder_identifier(embedder: Embedder) -> str:
     """Return a stable identifier for an embedder without forcing lazy model downloads."""
-    custom_id = getattr(embedder, "embedder_id", None)
-    if isinstance(custom_id, str) and custom_id.strip():
-        return custom_id.strip()
+    for attr in ("embedder_id", "cache_id"):
+        explicit = getattr(embedder, attr, None)
+        if isinstance(explicit, str) and explicit.strip():
+            return explicit.strip()
     cls = type(embedder)
     qualname = f"{cls.__module__}.{cls.__qualname__}"
     model_name = getattr(embedder, "model_name", None)
@@ -67,6 +68,16 @@ def compute_corpus_fingerprint(
 def collection_name_for_fingerprint(fingerprint: str) -> str:
     """Return a Chroma-safe collection name isolated to a corpus fingerprint."""
     return f"corpus_{fingerprint[:24]}"
+
+
+def chroma_dir_for_fingerprint(chroma_dir: Path, fingerprint: str) -> Path:
+    """Return a dedicated per-fingerprint Chroma database directory.
+
+    Each fingerprint gets its own persistent Chroma database subfolder (rather than sharing
+    one database across many collections), avoiding ChromaDB 1.5.9 HNSW segment cache
+    eviction errors when many indices coexist alongside the bundled corpus database.
+    """
+    return chroma_dir / f"index_{fingerprint[:32]}"
 
 
 def _embed_texts(embedder: Embedder, texts: Sequence[str]) -> list[Vector]:
@@ -160,7 +171,7 @@ def build_index(
     elif cfg.vector_store == "memory":
         vec_store = InMemoryVectorStore()
     elif cfg.vector_store == "chroma":
-        vec_store = ChromaStore(cfg.chroma_dir, collection=collection_name)
+        vec_store = ChromaStore(chroma_dir_for_fingerprint(cfg.chroma_dir, fingerprint))
     else:
         vec_store = get_store(cfg.vector_store, chroma_dir=cfg.chroma_dir)
 

@@ -10,8 +10,15 @@ import pytest
 
 from ballast.core import index as index_mod
 from ballast.core.config import ModelRegistry, Settings
-from ballast.core.embed import CachedEmbedder, EmbeddingCache, HashingEmbedder, Vector
-from ballast.core.index import CorpusIndex, build_index
+from ballast.core.embed import (
+    CachedEmbedder,
+    EmbeddingCache,
+    HashingEmbedder,
+    Vector,
+    get_embedder,
+)
+from ballast.core.index import CorpusIndex, build_index, embedder_identifier
+from ballast.core.ingest import CORPUS_DIR
 from ballast.core.retrieve import HybridRetriever, RerankingRetriever, Retriever
 from ballast.core.store import InMemoryVectorStore
 from ballast.core.testing import FakeLLMClient
@@ -171,8 +178,8 @@ def test_chroma_store_receives_fingerprint_isolated_collection_names(
         def __init__(self, persist_dir: Path, collection: str = "corpus") -> None:
             super().__init__()
             calls.append((persist_dir, collection))
-            # Share backing items across instances opening the same collection name
-            backing = created.setdefault(collection, InMemoryVectorStore())
+            # Share backing items across instances opening the same database directory + collection
+            backing = created.setdefault(f"{persist_dir}::{collection}", InMemoryVectorStore())
             self._items = backing._items
 
     monkeypatch.setattr(index_mod, "ChromaStore", FakeChromaStore)
@@ -185,9 +192,10 @@ def test_chroma_store_receives_fingerprint_isolated_collection_names(
     idx_b = build_index(corpus_b, settings=cfg, embedder=emb_b)
 
     assert len(calls) == 2
-    assert calls[0] == (chroma_dir, idx_a.collection_name)
-    assert calls[1] == (chroma_dir, idx_b.collection_name)
+    assert calls[0] == (chroma_dir / f"index_{idx_a.fingerprint[:32]}", "corpus")
+    assert calls[1] == (chroma_dir / f"index_{idx_b.fingerprint[:32]}", "corpus")
     assert idx_a.collection_name != idx_b.collection_name
+    assert calls[0][0] != calls[1][0]
     # Two corpora share the same persist_dir without bleeding into each other
     hits_a = idx_a.as_retriever().retrieve("domain content", k=5)
     hits_b = idx_b.as_retriever().retrieve("pager escalation", k=5)
@@ -319,3 +327,114 @@ def test_build_gateway_reuses_warm_corpus_index_and_custom_policy(tmp_path: Path
 
     # Documents were embedded in one batch during build_index and never re-embedded across gateways.
     assert base_emb.batch_calls == 1
+
+
+def test_real_chroma_many_corpus_indices_coexist_with_bundled_gateway(tmp_path: Path) -> None:
+    pytest.importorskip("chromadb")
+    chroma_dir = tmp_path / "shared_chroma"
+
+    # Open bundled corpus gateway on shared CHROMA_DIR first.
+    bundled_cfg = _settings(
+        vector_store="chroma",
+        chroma_dir=chroma_dir,
+        pre_hooks=[],
+        post_hooks=[],
+        max_retries=0,
+    )
+    bundled_client = FakeLLMClient(
+        [
+            '{"relevant_indices": [0]}',
+            "Diversification spreads risk [1].",
+            '{"grounded": true, "relevant": true, "reason": "ok"}',
+        ]
+    )
+    bundled_gw = build_gateway(
+        Trace("bundled-chroma"),
+        corpus_dir=CORPUS_DIR,
+        base_client=bundled_client,
+        settings=bundled_cfg,
+    )
+
+    # Build 16 distinct CorpusIndex folders against the exact same CHROMA_DIR and query each.
+    idx_cfg = _settings(vector_store="chroma", chroma_dir=chroma_dir)
+    folders: list[Path] = []
+    indices: list[CorpusIndex] = []
+    for i in range(16):
+        folder = tmp_path / f"folder_{i:02d}"
+        folder.mkdir()
+        (folder / "note.txt").write_text(
+            f"Folder {i:02d} unique marker token_{i:02d}_cobalt governs deployment step {i}.",
+            encoding="utf-8",
+        )
+        folders.append(folder)
+        built = build_index(folder, settings=idx_cfg, embedder=HashingEmbedder())
+        hits_i = built.as_retriever().retrieve(f"token_{i:02d}_cobalt", k=1)
+        assert hits_i and f"token_{i:02d}_cobalt" in hits_i[0].chunk.text
+        indices.append(built)
+
+    # Each fingerprint lives in its own subfolder DB; root CHROMA_DIR keeps only bundled "corpus".
+    import chromadb
+
+    assert len(list(chroma_dir.glob("index_*"))) == 16
+    root_collections = [
+        c.name for c in chromadb.PersistentClient(path=str(chroma_dir)).list_collections()
+    ]
+    assert root_collections == ["corpus"]
+
+    # Earliest index, a cold reopen of the earliest folder, and bundled gateway all stay healthy.
+    earliest_hits = indices[0].as_retriever().retrieve("token_00_cobalt deployment", k=2)
+    assert earliest_hits
+    assert earliest_hits[0].chunk.url == "local:note.txt"
+    assert "token_00_cobalt" in earliest_hits[0].chunk.text
+    assert all("token_15_cobalt" not in h.chunk.text for h in earliest_hits)
+
+    class _CountingHash(HashingEmbedder):
+        def __init__(self) -> None:
+            super().__init__()
+            self.batch_calls = 0
+
+        def embed_batch(self, texts: Sequence[str]) -> Vector:
+            self.batch_calls += 1
+            return super().embed_batch(texts)
+
+    reopen_emb = _CountingHash()
+    reopened = build_index(folders[0], settings=idx_cfg, embedder=reopen_emb)
+    assert reopened.fingerprint == indices[0].fingerprint
+    assert reopen_emb.batch_calls == 0
+    reopened_hits = reopened.as_retriever().retrieve("token_00_cobalt", k=1)
+    assert reopened_hits and "token_00_cobalt" in reopened_hits[0].chunk.text
+
+    bundled_resp = bundled_gw.process("Why does diversification reduce risk?")
+    assert not bundled_resp.blocked
+    assert bundled_resp.answer.citations
+    assert all("token_" not in c["url"] for c in bundled_resp.answer.citations)
+
+
+def test_embedder_identifier_and_fingerprint_invariant_across_cache_toggle(tmp_path: Path) -> None:
+    corpus_dir = _seed_user_corpus(tmp_path / "docs")
+
+    raw_hash = HashingEmbedder()
+    cached_hash = CachedEmbedder(HashingEmbedder(), EmbeddingCache(enabled=True))
+    assert embedder_identifier(raw_hash) == embedder_identifier(cached_hash)
+
+    idx_raw = build_index(corpus_dir, settings=_settings(), embedder=raw_hash)
+    idx_cached = build_index(corpus_dir, settings=_settings(), embedder=cached_hash)
+    assert idx_raw.fingerprint == idx_cached.fingerprint
+
+    # SentenceTransformerEmbedder identifier stays identical when CACHE_ENABLED toggles
+    # without forcing lazy model download.
+    st_off = get_embedder(
+        "sentence-transformers",
+        model_name="all-MiniLM-L6-v2",
+        settings=_settings(cache_enabled=False),
+    )
+    st_on = get_embedder(
+        "sentence-transformers",
+        model_name="all-MiniLM-L6-v2",
+        settings=_settings(cache_enabled=True, cache_dir=tmp_path / "cache"),
+    )
+    assert (
+        embedder_identifier(st_off)
+        == embedder_identifier(st_on)
+        == ("sentence-transformers:all-MiniLM-L6-v2")
+    )

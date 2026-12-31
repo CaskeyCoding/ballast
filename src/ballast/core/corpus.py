@@ -42,11 +42,21 @@ class Document:
     doc_id: str = ""
 
 
-def _split_frontmatter(text: str) -> tuple[dict[str, str], str]:
+def _split_frontmatter(
+    text: str,
+    *,
+    strict_frontmatter: bool = True,
+    filename: str = "<document>",
+) -> tuple[dict[str, str], str]:
     match = _FRONTMATTER_RE.match(text)
     if not match:
         return {}, text.strip()
-    raw_meta = yaml.safe_load(match.group(1))
+    try:
+        raw_meta = yaml.safe_load(match.group(1))
+    except yaml.YAMLError as exc:
+        if strict_frontmatter:
+            raise ValueError(f"{filename} has invalid frontmatter YAML: {exc}") from exc
+        return {}, text.strip()
     if not isinstance(raw_meta, dict):
         return {}, text.strip()
     meta = {str(k): str(v) for k, v in raw_meta.items() if v is not None}
@@ -110,57 +120,60 @@ def resolve_strict_frontmatter(corpus_dir: Path | str, strict_frontmatter: bool 
     return is_bundled_corpus(corpus_dir)
 
 
-def _has_sibling_stem_collision(path: Path, resolved_root: Path) -> bool:
-    """Return True if another supported corpus file in the same directory shares `path.stem`."""
-    try:
-        target_stem = path.stem.casefold()
-        target_name = path.name.casefold()
-        for sibling in path.parent.iterdir():
-            if sibling.name.casefold() == target_name:
-                continue
-            if sibling.suffix.lower() not in SUPPORTED_EXTENSIONS:
-                continue
-            if sibling.stem.casefold() != target_stem:
-                continue
-            if _is_content(sibling, resolved_root):
-                return True
-    except OSError:
-        return False
-    return False
+def _resolve_doc_ids(rel_paths: Sequence[str]) -> dict[str, str]:
+    """Map normalized POSIX relative paths to unique, deterministic `doc_id`s at fixed point.
+
+    Non-colliding files keep their extensionless relative POSIX path (so top-level
+    `diversification.md` stays `diversification` and `hr/policy.md` gets `hr/policy`).
+    Any colliding group is promoted to its full relative POSIX path (including extension)
+    and re-checked until no collisions remain.
+    """
+    unique_rels = list(dict.fromkeys(rel_paths))
+    ids: dict[str, str] = {rel: Path(rel).with_suffix("").as_posix() for rel in unique_rels}
+    while True:
+        counts = Counter(ids.values())
+        colliding = {doc_id for doc_id, count in counts.items() if count > 1}
+        if not colliding:
+            break
+        changed = False
+        for rel, current_id in list(ids.items()):
+            if current_id in colliding and current_id != rel:
+                ids[rel] = rel
+                changed = True
+        if not changed:
+            break
+    return ids
 
 
 def _derive_doc_id(path: Path, corpus_dir: Path | None, rel_posix: str | None) -> str:
     """Derive a collision-free POSIX document id relative to `corpus_dir`."""
     if corpus_dir is None or rel_posix is None:
         return path.stem
-    rel_path = Path(rel_posix)
-    base_id = rel_path.with_suffix("").as_posix()
+    sibling_rels: list[str] = [rel_posix]
     try:
-        resolved_root = corpus_dir.resolve()
+        for sibling in path.parent.iterdir():
+            if not _is_content(sibling, corpus_dir):
+                continue
+            try:
+                sib_rel = _relative_posix(sibling, corpus_dir)
+            except ValueError:
+                continue
+            if sib_rel != rel_posix:
+                sibling_rels.append(sib_rel)
     except OSError:
-        return base_id
-    if _has_sibling_stem_collision(path, resolved_root):
-        return f"{base_id}{path.suffix.lower()}"
-    return base_id
+        return Path(rel_posix).with_suffix("").as_posix()
+    return _resolve_doc_ids(sibling_rels)[rel_posix]
 
 
 def _disambiguate_doc_ids(docs: list[Document], root: Path) -> list[Document]:
-    """Ensure every document in a corpus has a unique `doc_id`."""
-    counts = Counter(doc.doc_id for doc in docs)
-    if all(count == 1 for count in counts.values()):
+    """Ensure every document in a corpus has a unique `doc_id` via fixed-point resolution."""
+    if not docs:
         return docs
-    resolved = [
-        replace(doc, doc_id=_relative_posix(doc.path, root)) if counts[doc.doc_id] > 1 else doc
-        for doc in docs
-    ]
-    counts_after = Counter(doc.doc_id for doc in resolved)
-    if all(count == 1 for count in counts_after.values()):
-        return resolved
+    rels = [_relative_posix(doc.path, root) for doc in docs]
+    resolved_map = _resolve_doc_ids(rels)
     return [
-        replace(doc, doc_id=_relative_posix(doc.path, root))
-        if counts_after[doc.doc_id] > 1
-        else doc
-        for doc in resolved
+        doc if doc.doc_id == resolved_map[rel] else replace(doc, doc_id=resolved_map[rel])
+        for doc, rel in zip(docs, rels, strict=True)
     ]
 
 
@@ -175,7 +188,11 @@ def load_document(
     if corpus_dir is not None:
         rel_posix = _relative_posix(doc_path, corpus_dir)
     doc_id = _derive_doc_id(doc_path, corpus_dir, rel_posix)
-    meta, body = _split_frontmatter(doc_path.read_text(encoding="utf-8-sig"))
+    meta, body = _split_frontmatter(
+        doc_path.read_text(encoding="utf-8-sig"),
+        strict_frontmatter=strict_frontmatter,
+        filename=doc_path.name,
+    )
     if strict_frontmatter:
         missing = [f for f in REQUIRED_FIELDS if not meta.get(f)]
         if missing:
