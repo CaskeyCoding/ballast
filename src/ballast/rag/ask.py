@@ -12,13 +12,9 @@ from __future__ import annotations
 import argparse
 import json
 import uuid
-<<<<<<< HEAD
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
-=======
-from pathlib import Path
->>>>>>> origin/main
 
 from ballast.core.config import Settings
 from ballast.core.cost import BudgetExceeded, CostMeter
