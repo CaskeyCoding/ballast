@@ -98,7 +98,8 @@ trail, cost metering, and a per-run trace on every call.
 Python 3.11 - LangGraph - Claude API (Anthropic SDK) or OpenAI Responses API behind a swappable
 `core.llm.LLMClient` -
 sentence-transformers embeddings (hashing fallback) - Chroma or in-memory vector store - Pydantic.
-The Anthropic key is read from AWS Secrets Manager at runtime (env var override for local dev).
+The selected provider's key is read from AWS Secrets Manager at runtime (env var override for local
+dev).
 
 ## Offline no-key quickstart
 
@@ -143,8 +144,9 @@ and cost notes.
 
 The public corpus is limited to the finance-education documents and author
 methodology notes documented in `corpus/README.md`; per-file provenance and
-licenses apply. Live runs use Anthropic through `core.llm.LLMClient` and resolve
-credentials from AWS Secrets Manager or the documented local override. The
+licenses apply. Live runs use Anthropic by default, or OpenAI if you select it (see
+"Opt in to OpenAI"), through `core.llm.LLMClient`. They resolve credentials from
+AWS Secrets Manager or the documented local override. The
 default LLM-backed input classifiers also need a live provider; the offline path
 above replaces them with scripted fakes.
 
@@ -245,7 +247,7 @@ from ballast.core.trace import Trace
 from ballast.rag.ask import build_gateway
 
 trace = Trace(run_id="my-app")
-gateway = build_gateway(trace)                 # real Claude client, key from Secrets Manager
+gateway = build_gateway(trace)                 # real client for the selected provider
 resp = gateway.process("How does compounding work?")
 
 print(resp.answer.text)                        # the grounded answer
@@ -283,8 +285,8 @@ opt-in per deployment via `post_hooks`.
 ## A note on CI
 
 GitHub Actions is not used. The merge gate runs locally via `make local-ci` (the eval gate fails the
-build when the hallucination rate or injection block rate breaches its threshold, p95 latency
-regresses, or the newest ledger entry is stale relative to HEAD), with a committed metrics ledger
+build when a question failed to run, a gated metric breaches its threshold or regresses, or the
+newest ledger entry is stale relative to HEAD), with a committed metrics ledger
 (`eval/history.jsonl`) carrying the trend across sessions. `CONTRIBUTING.md` says when a live
 evaluation is needed.
 
