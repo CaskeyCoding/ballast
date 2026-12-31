@@ -259,8 +259,8 @@ Ballast is a package, not just a CLI. "Guard your own function" above shows the 
 a complete example. `process` returns the answer, its citations, whether a guardrail blocked it, and
 the full audit trail.
 
-The full RAG stack below needs a clone and an editable install, because it reads the bundled
-`corpus/` directory. It does not take a different corpus as an argument yet.
+The full RAG stack below needs a clone and an editable install, because by default it reads the
+bundled `corpus/` directory.
 
 ```python
 from ballast.core.trace import Trace
@@ -274,6 +274,36 @@ print(resp.answer.text)                        # the grounded answer
 print(resp.answer.citations)                   # [{title, source, url, chunk_id}, ...]
 print(resp.blocked, [e.rule for e in resp.audit if e.action == "block"])
 ```
+
+To answer from your own documents, pass their folder:
+
+```python
+from pathlib import Path
+
+from ballast.core.trace import Trace
+from ballast.rag.ask import build_gateway
+
+gateway = build_gateway(Trace(run_id="my-docs"), corpus_dir=Path("my_docs"))
+print(gateway.process("How long do refunds take?").answer.text)
+```
+
+It loads the `.md` files directly in that folder. It skips other file types, subfolders, `README.md`
+and names that start with `_`. Each file must start with its source details, or `build_gateway`
+raises a `ValueError` that names the file:
+
+```markdown
+---
+title: Refund policy
+source: Example Shop
+url: https://example.org/refunds
+published: 2025-01-01
+---
+
+Refunds take five working days.
+```
+
+An empty or missing folder raises `ValueError: no corpus documents found under my_docs`. With
+`VECTOR_STORE=chroma`, several folders can share one `CHROMA_DIR`: each keeps its own documents.
 
 To drive it in tests or offline with no API key, use `Settings.offline()` and inject a fake client:
 
