@@ -47,7 +47,8 @@ def build_gateway(
         chroma_dir=settings.chroma_dir,
         corpus_dir=corpus_dir,
         embedder=embedder,
-        bundled=corpus_dir.resolve() == CORPUS_DIR.resolve(),
+        # Compared as text, because Windows paths compare equal when only the letter case differs.
+        bundled=str(corpus_dir.resolve()) == str(CORPUS_DIR.resolve()),
     )
     build_index(corpus_dir, embedder, store=store)
     pairs = [(c.chunk_id, c.text) for c in chunk_corpus(corpus_dir)]

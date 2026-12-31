@@ -9,7 +9,6 @@ needs to change to swap it in.
 from __future__ import annotations
 
 import hashlib
-import os
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -171,6 +170,7 @@ def get_corpus_store(
         original = ChromaStore(chroma_dir)
         if original.saved_dimension in (None, _STANDARD_SIZES[embedder_id]):
             return original
-    folder = os.path.normcase(corpus_dir.resolve())
+    # Letter case counts: a file system can hold both "docs" and "Docs".
+    folder = str(corpus_dir.resolve())
     digest = hashlib.sha256(f"{folder}\n{embedder_id}".encode()).hexdigest()
     return ChromaStore(chroma_dir / f"folder_{digest[:32]}")

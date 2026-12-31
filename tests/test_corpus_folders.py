@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -157,6 +159,60 @@ def test_two_folders_never_mix(tmp_path: Path, chroma: dict[str, Any]) -> None:
     ):
         assert _cited(gateway_a, "How is zorbium stored?") == ["a/notes"]
         assert sorted(_cited(gateway_b, "How is zorbium stored?")) == ["b/notes", "b/other"]
+
+
+@pytest.mark.parametrize("bundled", [False, True])
+def test_folders_that_differ_only_in_letter_case_never_mix(
+    tmp_path: Path, chroma: dict[str, Any], monkeypatch: pytest.MonkeyPatch, bundled: bool
+) -> None:
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    if os.name == "nt":  # Windows can tell "docs" from "Docs", but only where this is turned on
+        command = ["fsutil", "file", "setCaseSensitiveInfo", str(parent), "enable"]
+        subprocess.run(command, capture_output=True, check=False)
+    lower, upper = parent / "docs", parent / "Docs"
+    lower.mkdir()
+    if upper.exists():
+        pytest.skip(
+            "'docs' and 'Docs' are the same folder here (on Windows, the temporary folder must "
+            "allow `fsutil file setCaseSensitiveInfo`)"
+        )
+    _write(lower, "notes", "Zorbium is stored in a cobalt vault.")
+    _write(upper, "notes", "Quell licences are renewed every year.")
+    if bundled:
+        monkeypatch.setattr(ask, "CORPUS_DIR", lower)
+
+    first, second = _gateway(lower, **chroma), _gateway(upper, **chroma)
+
+    assert _cited(first, "How is zorbium stored?") == ["docs/notes"]
+    assert _cited(second, "How is zorbium stored?") == ["Docs/notes"]
+
+
+@pytest.mark.parametrize("real_spelling_known", [True, False])
+def test_one_folder_in_two_spellings_gives_the_same_answers(
+    tmp_path: Path,
+    chroma: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    real_spelling_known: bool,
+) -> None:
+    lower, upper = tmp_path / "docs", tmp_path / "DOCS"
+    _write(lower, "notes", "Old zorbium rule.")
+    _write(lower, "gone", "Zorbium was banned.")
+    if not upper.exists():
+        pytest.skip("this file system treats 'docs' and 'DOCS' as two folders")
+    if not real_spelling_known:  # as on macOS, where resolve() keeps the spelling it was given
+        monkeypatch.setattr(Path, "resolve", lambda self, strict=False: self.absolute())
+    assert len(_cited(_gateway(lower, **chroma), "zorbium rule")) == 2
+    assert len(_cited(_gateway(upper, **chroma), "zorbium rule")) == 2
+
+    _write(lower, "notes", "New zorbium rule.")
+    (lower / "gone.md").unlink()
+
+    for folder in (upper, lower):
+        assert _cited(_gateway(folder, **chroma), "zorbium rule") == ["docs/notes"]
+    if os.name == "nt":
+        databases = list(chroma["chroma_dir"].glob("folder_*"))
+        assert len(databases) == (1 if real_spelling_known else 2)
 
 
 def test_edited_and_deleted_documents_are_replaced(tmp_path: Path, chroma: dict[str, Any]) -> None:
