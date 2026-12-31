@@ -20,6 +20,8 @@ import pytest
 from packaging.requirements import Requirement
 from packaging.version import Version
 
+from ballast.gateway.policy import DEFAULT_POLICY
+
 _ROOT = Path(__file__).resolve().parent.parent
 _LOCK = _ROOT / "requirements.lock"
 _PYVERSION = _ROOT / ".python-version"
@@ -64,6 +66,13 @@ def test_python_version_pin_satisfies_requires_python() -> None:
     requires = _pyproject()["project"]["requires-python"]
     floor = Version(re.search(r"\d+\.\d+", requires).group())  # type: ignore[union-attr]
     assert Version(pin) >= floor, f"pin {pin} does not satisfy requires-python {requires}"
+
+
+def test_default_policy_is_packaged() -> None:
+    assert DEFAULT_POLICY.is_file()
+    # Editable installs can see the source file even when a wheel would omit it.
+    package_data = _pyproject()["tool"]["setuptools"]["package-data"]
+    assert DEFAULT_POLICY.name in package_data.get("ballast.gateway", [])
 
 
 def test_lock_is_fully_pinned() -> None:
