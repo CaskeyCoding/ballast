@@ -19,7 +19,6 @@ from ballast.core.store import Retrieved
 from ballast.core.structured import complete_structured
 from ballast.core.submodular import SubmodularRetriever
 from ballast.core.trace import Trace
-from ballast.rag.content_defense import scan_retrieved_chunks
 from ballast.rag.prompts import GENERATION_PROMPTS
 from ballast.rag.state import Citation, RAGState, Turn
 from ballast.rag.truncate import format_context as format_context
@@ -77,6 +76,19 @@ def _uses_reranker(retriever: RetrieverLike) -> bool:
     return False
 
 
+def _tracks_prefix(retriever: RetrieverLike) -> bool:
+    """Return True if the retriever (or a reranker's wrapped base) tracks KV prefix IDs."""
+    cur: object | None = retriever
+    visited: set[int] = set()
+    while cur is not None and id(cur) not in visited:
+        visited.add(id(cur))
+        if isinstance(cur, RerankingRetriever):
+            cur = cur.base
+            continue
+        return isinstance(cur, (PrefixAwareRetriever, SubmodularRetriever))
+    return False
+
+
 def _reconcile_prefix_chunk_ids(
     state: RAGState, surviving_documents: Sequence[Retrieved]
 ) -> list[str] | None:
@@ -88,109 +100,28 @@ def _reconcile_prefix_chunk_ids(
 
 def retrieve_node(state: RAGState, *, retriever: RetrieverLike, k: int, trace: Trace) -> RAGState:
     prior_prefix = state.get("prefix_chunk_ids")
-    if isinstance(retriever, RerankingRetriever):
-        try:
-            base = retriever.base
-            if isinstance(base, PrefixAwareRetriever):
-                candidates = base.retrieve_with_prefix(
-                    state["question"], k=retriever.pool, prior_prefix_ids=prior_prefix
-                )
-                prefix_tracked = True
-            elif isinstance(base, SubmodularRetriever):
-                candidates = base.retrieve(
-                    state["question"], k=retriever.pool, prior_prefix_ids=prior_prefix
-                )
-                prefix_tracked = True
-            else:
-                candidates = base.retrieve(state["question"], k=retriever.pool)
-                prefix_tracked = False
-        except Exception as exc:  # noqa: BLE001 - any retrieval failure degrades to fallback
-            return _node_failure(trace, "retrieve", exc)
-
-        defense = scan_retrieved_chunks(candidates, trace=trace)
-        if candidates and not defense.clean_chunks:
-            trace.record_decision(
-                "retrieved_content_defense",
-                "abstain",
-                "all retrieved chunks quarantined",
-                hook="retrieved_content_defense",
-            )
-            trace.record_node("retrieve", "0 chunks")
-            rerank_quarantined: RAGState = {
-                "documents": [],
-                "failed": True,
-                "content_quarantined_all": True,
-                "reranked": True,
-                "rerank_order": [],
-            }
-            if prefix_tracked or prior_prefix is not None:
-                rerank_quarantined["prefix_chunk_ids"] = []
-            return rerank_quarantined
-
-        try:
-            clean_docs = retriever.reranker.rerank(state["question"], defense.clean_chunks, k)
-        except Exception as exc:  # noqa: BLE001 - any reranker failure degrades to fallback
-            return _node_failure(trace, "retrieve", exc)
-
-        trace.record_node("retrieve", f"{len(clean_docs)} chunks")
-        rerank_update: RAGState = {
-            "documents": clean_docs,
-            "failed": False,
-            "content_quarantined_all": False,
-            "reranked": True,
-            "rerank_order": [d.chunk.chunk_id for d in clean_docs],
-        }
-        if prefix_tracked:
-            rerank_update["prefix_chunk_ids"] = [d.chunk.chunk_id for d in clean_docs]
-        return rerank_update
-
+    prefix_tracked = _tracks_prefix(retriever)
     try:
         if isinstance(retriever, PrefixAwareRetriever):
             docs = retriever.retrieve_with_prefix(
                 state["question"], k=k, prior_prefix_ids=prior_prefix
             )
-            prefix_tracked = True
         elif isinstance(retriever, SubmodularRetriever):
             docs = retriever.retrieve(state["question"], k=k, prior_prefix_ids=prior_prefix)
-            prefix_tracked = True
         else:
             docs = retriever.retrieve(state["question"], k=k)
-            prefix_tracked = False
     except Exception as exc:  # noqa: BLE001 - any retrieval failure degrades to fallback
         return _node_failure(trace, "retrieve", exc)
 
     reranked = _uses_reranker(retriever)
-    defense = scan_retrieved_chunks(docs, trace=trace)
-    clean_docs = defense.clean_chunks
-    if docs and not clean_docs:
-        trace.record_decision(
-            "retrieved_content_defense",
-            "abstain",
-            "all retrieved chunks quarantined",
-            hook="retrieved_content_defense",
-        )
-        trace.record_node("retrieve", "0 chunks")
-        quarantined_update: RAGState = {
-            "documents": [],
-            "failed": True,
-            "content_quarantined_all": True,
-            "reranked": reranked,
-            "rerank_order": [],
-        }
-        if prefix_tracked or prior_prefix is not None:
-            quarantined_update["prefix_chunk_ids"] = []
-        return quarantined_update
-
-    trace.record_node("retrieve", f"{len(clean_docs)} chunks")
+    trace.record_node("retrieve", f"{len(docs)} chunks")
     update: RAGState = {
-        "documents": clean_docs,
-        "failed": False,
-        "content_quarantined_all": False,
+        "documents": docs,
         "reranked": reranked,
-        "rerank_order": [d.chunk.chunk_id for d in clean_docs] if reranked else [],
+        "rerank_order": [d.chunk.chunk_id for d in docs] if reranked else [],
     }
     if prefix_tracked:
-        update["prefix_chunk_ids"] = [d.chunk.chunk_id for d in clean_docs]
+        update["prefix_chunk_ids"] = [d.chunk.chunk_id for d in docs]
     return update
 
 
@@ -204,38 +135,6 @@ def generate_node(
     settings: Settings | None = None,
 ) -> RAGState:
     documents = state.get("documents", [])
-    if state.get("content_quarantined_all") and not documents:
-        abstain_update: RAGState = {
-            "answer": INSUFFICIENT,
-            "citations": [],
-            "documents": [],
-        }
-        reconciled = _reconcile_prefix_chunk_ids(state, [])
-        if reconciled is not None:
-            abstain_update["prefix_chunk_ids"] = reconciled
-        return abstain_update
-
-    defense = scan_retrieved_chunks(documents, trace=trace)
-    if documents and not defense.clean_chunks:
-        trace.record_decision(
-            "retrieved_content_defense",
-            "abstain",
-            "all retrieved chunks quarantined",
-            hook="retrieved_content_defense",
-        )
-        blocked_update: RAGState = {
-            "answer": INSUFFICIENT,
-            "citations": [],
-            "documents": [],
-            "failed": True,
-            "content_quarantined_all": True,
-        }
-        reconciled = _reconcile_prefix_chunk_ids(state, [])
-        if reconciled is not None:
-            blocked_update["prefix_chunk_ids"] = reconciled
-        return blocked_update
-
-    documents = defense.clean_chunks
     effective_settings = settings or Settings()
     truncated = truncate_sources(
         documents,

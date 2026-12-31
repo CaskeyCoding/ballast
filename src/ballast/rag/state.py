@@ -31,7 +31,6 @@ class RAGState(TypedDict, total=False):
     reranked: bool  # retrieved documents are ordered by a post-retrieval reranker (RAG-16)
     rerank_order: list[str]  # chunk_ids in post-rerank priority order (RAG-16)
     rerank_scores: dict[str, float]  # optional chunk_id -> reranker score mapping (RAG-16)
-    content_quarantined_all: bool  # all retrieved chunks were quarantined by content defense
     answer: str
     citations: list[Citation]
     critique: str
