@@ -89,7 +89,7 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=None, help="run only the first N records")
     args = parser.parse_args()
 
-    settings = Settings()
+    settings = Settings().model_copy(update={"cache_enabled": False})
     aliases = OPENAI_ALIASES if settings.llm_provider == "openai" else MODEL_ALIASES
     names = parse_models(args.matrix)
     if not names:
@@ -106,7 +106,7 @@ def main() -> None:
                 f"matrix model {name!r} is incompatible with LLM_PROVIDER={settings.llm_provider}"
             )
     base_registry = create_registry(settings)
-    embedder = get_embedder(settings.embedder, model_name=settings.embed_model)
+    embedder = get_embedder(settings.embedder, model_name=settings.embed_model, settings=settings)
     store = get_store(settings.vector_store, chroma_dir=settings.chroma_dir)
     build_index(CORPUS_DIR, embedder, store=store)
     pairs = [(c.chunk_id, c.text) for c in chunk_corpus(CORPUS_DIR)]

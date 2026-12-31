@@ -162,7 +162,8 @@ def test_claude_stream_wraps_final_message_failure() -> None:
     assert next(stream) == "partial"
     with pytest.raises(LLMError, match="streaming failed.*final message unavailable") as raised:
         next(stream)
-    assert raised.value.__cause__ is failure
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
 
 
 MODEL = "claude-haiku-4-5-20251001"
@@ -242,7 +243,8 @@ def test_a_stream_that_fails_partway_records_partial_usage_and_keeps_its_error()
     with pytest.raises(LLMError, match="streaming failed.*connection reset") as raised:
         next(stream)
 
-    assert raised.value.__cause__ is failure
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
     (call,) = trace.calls
     assert (call.input_tokens, call.partial) == (1000, True)
     assert meter.spent_usd == call.cost_usd > 0

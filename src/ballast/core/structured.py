@@ -13,7 +13,8 @@ from typing import TypeVar
 
 from pydantic import BaseModel, ValidationError
 
-from ballast.core.llm import DEFAULT_MAX_TOKENS, LLMClient, LLMError, Message
+from ballast.core.cache import response_validation
+from ballast.core.llm import DEFAULT_MAX_TOKENS, LLMClient, LLMError, LLMResponse, Message
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -56,7 +57,12 @@ def complete_structured(
     )
     full_system = f"{system}\n\n{directive}" if system else directive
 
-    resp = client.complete(messages, model=model, system=full_system, max_tokens=max_tokens)
+    def _validate(reply: LLMResponse) -> bool:
+        schema.model_validate_json(_extract_json(reply.text))
+        return True
+
+    with response_validation(_validate):
+        resp = client.complete(messages, model=model, system=full_system, max_tokens=max_tokens)
     try:
         return schema.model_validate_json(_extract_json(resp.text))
     except (ValidationError, json.JSONDecodeError) as first_err:
@@ -71,7 +77,8 @@ def complete_structured(
                 ),
             },
         ]
-        resp2 = client.complete(repair, model=model, system=full_system, max_tokens=max_tokens)
+        with response_validation(_validate):
+            resp2 = client.complete(repair, model=model, system=full_system, max_tokens=max_tokens)
         try:
             return schema.model_validate_json(_extract_json(resp2.text))
         except (ValidationError, json.JSONDecodeError) as second_err:

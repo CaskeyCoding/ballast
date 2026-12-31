@@ -1,5 +1,8 @@
 # ballast task surface. The real logic lives in scripts/ so it is portable to
 # machines without make (run `python scripts/local_ci.py` directly there).
+# Live targets (ask, eval, eval-matrix, calibrate, demo) resolve credentials env-first
+# (ANTHROPIC_API_KEY or OPENAI_API_KEY); AWS Secrets Manager is queried only when
+# ANTHROPIC_SECRET_ID or OPENAI_SECRET_ID is explicitly set.
 # More targets (ingest, ask, eval, dashboard, demo) are added as backlog items land.
 
 .PHONY: help install lint typecheck test local-ci ingest corpus-stats ask eval eval-gate \

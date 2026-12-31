@@ -75,8 +75,19 @@ class _RejectRedirects(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _make_auth_header(api_key: str) -> Callable[[], str]:
+    header = f"Bearer {api_key}"
+
+    def _get() -> str:
+        return header
+
+    return _get
+
+
 class OpenAIClient:
     """Complete a request with a supported GPT model. Inject transport and sleep for tests."""
+
+    provider: str = "openai"
 
     def __init__(
         self,
@@ -88,12 +99,15 @@ class OpenAIClient:
     ) -> None:
         if not 0 <= max_retries <= 3:
             raise ValueError("OpenAI max_retries must be between 0 and 3")
-        self._api_key = api_key
+        self._auth_header = _make_auth_header(api_key)
         self._request = (
             request if request is not None else urllib.request.build_opener(_RejectRedirects()).open
         )
         self._sleep = sleep
         self._max_retries = max_retries
+
+    def __repr__(self) -> str:
+        return f"OpenAIClient(provider={self.provider!r}, max_retries={self._max_retries!r})"
 
     def complete(
         self,
@@ -121,7 +135,7 @@ class OpenAIClient:
             _RESPONSES_URL,
             data=json.dumps(payload).encode("utf-8"),
             headers={
-                "Authorization": f"Bearer {self._api_key}",
+                "Authorization": self._auth_header(),
                 "Content-Type": "application/json",
             },
             method="POST",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
@@ -442,8 +443,8 @@ def test_submodular_composes_with_multi_query_hyde_and_rerank() -> None:
     assert isinstance(hyde, HyDERetriever)
 
 
-def test_context_truncation_keeps_submodular_order_and_the_full_retrieval_prefix() -> None:
-    """Truncation narrows what the model sees; prefix_chunk_ids still records what was retrieved."""
+def test_context_truncation_keeps_submodular_order_and_prunes_prefix_chunk_ids() -> None:
+    """Truncation narrows what the model sees and prunes dropped IDs from prefix_chunk_ids."""
     store, embedder, pairs = _corpus_index()
     trace = Trace("submodular-truncated")
     client = FakeLLMClient(
@@ -474,10 +475,169 @@ def test_context_truncation_keeps_submodular_order_and_the_full_retrieval_prefix
     )
 
     kept = [d.chunk.chunk_id for d in result["documents"]]
-    retrieved = result["prefix_chunk_ids"]
     assert [n.name for n in trace.nodes].count("truncate") == 1
-    assert 0 < len(kept) < len(retrieved)
-    assert kept == [cid for cid in retrieved if cid in set(kept)]
+    assert 0 < len(kept)
+    assert result["prefix_chunk_ids"] == kept
     assert [c["chunk_id"] for c in result["citations"]] == kept
     prompt = str(client.calls[1]["messages"][0]["content"])
     assert _extract_sources_section(prompt) == format_context(result["documents"])
+
+
+def test_prefix_chunk_ids_prunes_dropped_chunks_across_turns() -> None:
+    """Multi-turn submodular retrieval never carries ghost IDs into turn t+1."""
+    from ballast.core.chunk import Chunk
+    from ballast.core.tokens import estimate_tokens as estimate_context_tokens
+
+    graded_out = Retrieved(
+        chunk=Chunk(
+            text="Off-topic chunk that grader drops " + "filler " * 30,
+            source="test",
+            url="https://example.test/graded-out",
+            title="Graded Out",
+            heading_path="Noise",
+            chunk_id="graded-out#0",
+        ),
+        score=0.90,
+    )
+    surviving = Retrieved(
+        chunk=Chunk(
+            text="Emergency funds hold liquid cash reserves " + "cash " * 30,
+            source="test",
+            url="https://example.test/surviving",
+            title="Emergency Fund",
+            heading_path="Cash",
+            chunk_id="surviving#0",
+        ),
+        score=0.85,
+    )
+    truncated_out = Retrieved(
+        chunk=Chunk(
+            text="Secondary chunk dropped by tight context budget " + "extra " * 60,
+            source="test",
+            url="https://example.test/truncated-out",
+            title="Truncated Out",
+            heading_path="Overflow",
+            chunk_id="truncated-out#0",
+        ),
+        score=0.10,
+    )
+
+    recorder = _RecordingPrefixRetriever([graded_out, surviving, truncated_out])
+    budget = estimate_context_tokens(format_context([surviving])) + 5
+    assert budget < 6_000
+    client = FakeLLMClient(
+        [
+            # Turn 1: grader sees [graded_out (0), surviving (1), truncated_out (2)] and drops 0;
+            # context budget then drops truncated_out, leaving only surviving#0.
+            '{"relevant_indices": [1, 2]}',
+            "Turn 1 answer [1].",
+            '{"grounded": true, "relevant": true, "reason": "ok"}',
+            # Turn 2: verify prior_prefix_ids carries only ["surviving#0"].
+            '{"relevant_indices": [1]}',
+            "Turn 2 answer [1].",
+            '{"grounded": true, "relevant": true, "reason": "ok"}',
+        ]
+    )
+    trace = Trace("prefix-reconcile-2turn")
+    graph = build_rag_graph(
+        recorder,
+        client,
+        ModelRegistry(),
+        trace,
+        k=3,
+        checkpointer=InMemorySaver(),
+        settings=Settings(context_budget_tokens=budget),
+    )
+    cfg = {"configurable": {"thread_id": "reconcile-thread"}}
+
+    r1 = graph.invoke({"question": "emergency fund cash reserve", "retries": 0}, cfg)
+    assert [d.chunk.chunk_id for d in r1["documents"]] == ["surviving#0"]
+    assert r1["prefix_chunk_ids"] == ["surviving#0"]
+    assert "graded-out#0" not in r1["prefix_chunk_ids"]
+    assert "truncated-out#0" not in r1["prefix_chunk_ids"]
+
+    r2 = graph.invoke({"question": "emergency fund cash reserve follow-up", "retries": 0}, cfg)
+    assert recorder.received_priors == [None, ["surviving#0"]]
+    assert r2["prefix_chunk_ids"] == ["surviving#0"]
+
+
+class _IdentityReranker:
+    """Deterministic reranker that keeps candidate order up to top_k."""
+
+    def rerank(self, query: str, candidates: Sequence[Retrieved], top_k: int) -> list[Retrieved]:
+        return list(candidates)[:top_k]
+
+
+def test_reranking_retriever_forwards_prior_prefix_ids_to_submodular_and_reconciles() -> None:
+    """RerankingRetriever implements PrefixAwareRetriever and preserves prefix state."""
+    store, embedder, pairs = _corpus_index()
+    sub = build_retriever("submodular", store, embedder, chunks=pairs, budget_tokens=550, pool=24)
+    assert isinstance(sub, SubmodularRetriever)
+
+    received_priors: list[list[str] | None] = []
+    orig_retrieve = sub.retrieve
+
+    def _spy_retrieve(
+        query: str,
+        k: int = 4,
+        *,
+        prior_prefix_ids: list[str] | None = None,
+    ) -> list[Retrieved]:
+        received_priors.append(list(prior_prefix_ids) if prior_prefix_ids is not None else None)
+        return orig_retrieve(query, k=k, prior_prefix_ids=prior_prefix_ids)
+
+    sub.retrieve = _spy_retrieve  # type: ignore[method-assign]
+
+    reranking = RerankingRetriever(base=sub, reranker=_IdentityReranker(), pool=12)
+    assert isinstance(reranking, PrefixAwareRetriever)
+
+    # Direct retrieve_with_prefix forwards prior_prefix_ids to the wrapped SubmodularRetriever.
+    direct_hits = reranking.retrieve_with_prefix(
+        "emergency fund cash reserve",
+        k=3,
+        prior_prefix_ids=["emergency-fund#0"],
+    )
+    assert direct_hits
+    assert received_priors[-1] == ["emergency-fund#0"]
+
+    # End-to-end 2-turn RAG graph: turn 1 drops index 1 during grading, and turn 2 receives
+    # only the surviving reconciled prefix_chunk_ids via the wrapped SubmodularRetriever.
+    received_priors.clear()
+    client = FakeLLMClient(
+        [
+            '{"relevant_indices": [0]}',
+            "Turn 1 grounded answer [1].",
+            '{"grounded": true, "relevant": true, "reason": "ok"}',
+            '{"relevant_indices": [0, 1]}',
+            "Turn 2 grounded answer [1].",
+            '{"grounded": true, "relevant": true, "reason": "ok"}',
+        ]
+    )
+    trace = Trace("rerank-submodular-prefix")
+    graph = build_rag_graph(
+        reranking,
+        client,
+        ModelRegistry(),
+        trace,
+        k=3,
+        checkpointer=InMemorySaver(),
+        settings=Settings(rerank=True),
+    )
+    cfg = {"configurable": {"thread_id": "rerank-prefix-thread"}}
+
+    r1 = graph.invoke(
+        {"question": "emergency fund cash reserve; FDIC deposit insurance coverage", "retries": 0},
+        cfg,
+    )
+    assert len(r1["documents"]) == 1
+    assert r1["prefix_chunk_ids"] == [r1["documents"][0].chunk.chunk_id]
+
+    r2 = graph.invoke(
+        {
+            "question": "emergency fund cash reserve; FDIC deposit insurance coverage; bonds",
+            "retries": 0,
+        },
+        cfg,
+    )
+    assert received_priors == [None, r1["prefix_chunk_ids"]]
+    assert r2["prefix_chunk_ids"] == [d.chunk.chunk_id for d in r2["documents"]]

@@ -14,7 +14,7 @@ from pydantic import BaseModel
 
 from ballast.core.config import ModelRegistry, Settings
 from ballast.core.llm import LLMClient
-from ballast.core.retrieve import RetrieverLike
+from ballast.core.retrieve import RerankingRetriever, RetrieverLike
 from ballast.core.store import Retrieved
 from ballast.core.structured import complete_structured
 from ballast.core.submodular import SubmodularRetriever
@@ -22,7 +22,7 @@ from ballast.core.trace import Trace
 from ballast.rag.prompts import GENERATION_PROMPTS
 from ballast.rag.state import Citation, RAGState, Turn
 from ballast.rag.truncate import format_context as format_context
-from ballast.rag.truncate import truncate_context
+from ballast.rag.truncate import truncate_sources
 
 INSUFFICIENT = "I do not have enough information to answer that from the available material."
 
@@ -64,26 +64,65 @@ def _node_failure(trace: Trace, node: str, exc: Exception) -> RAGState:
     return {"failed": True}
 
 
+def _uses_reranker(retriever: RetrieverLike) -> bool:
+    """Return True if the retriever stack includes a `RerankingRetriever`."""
+    cur: object | None = retriever
+    visited: set[int] = set()
+    while cur is not None and id(cur) not in visited:
+        if isinstance(cur, RerankingRetriever):
+            return True
+        visited.add(id(cur))
+        cur = getattr(cur, "base", None)
+    return False
+
+
+def _tracks_prefix(retriever: RetrieverLike) -> bool:
+    """Return True if the retriever (or a reranker's wrapped base) tracks KV prefix IDs."""
+    cur: object | None = retriever
+    visited: set[int] = set()
+    while cur is not None and id(cur) not in visited:
+        visited.add(id(cur))
+        if isinstance(cur, RerankingRetriever):
+            cur = cur.base
+            continue
+        return isinstance(cur, PrefixAwareRetriever | SubmodularRetriever)
+    return False
+
+
+def _reconcile_prefix_chunk_ids(
+    state: RAGState, surviving_documents: Sequence[Retrieved]
+) -> list[str] | None:
+    """Prune dropped chunk IDs from `prefix_chunk_ids` when prefix tracking is active."""
+    if state.get("prefix_chunk_ids") is None:
+        return None
+    return list(dict.fromkeys(d.chunk.chunk_id for d in surviving_documents))
+
+
 def retrieve_node(state: RAGState, *, retriever: RetrieverLike, k: int, trace: Trace) -> RAGState:
     prior_prefix = state.get("prefix_chunk_ids")
+    prefix_tracked = _tracks_prefix(retriever)
     try:
         if isinstance(retriever, PrefixAwareRetriever):
             docs = retriever.retrieve_with_prefix(
                 state["question"], k=k, prior_prefix_ids=prior_prefix
             )
-            prefix_tracked = True
         elif isinstance(retriever, SubmodularRetriever):
             docs = retriever.retrieve(state["question"], k=k, prior_prefix_ids=prior_prefix)
-            prefix_tracked = True
         else:
             docs = retriever.retrieve(state["question"], k=k)
-            prefix_tracked = False
     except Exception as exc:  # noqa: BLE001 - any retrieval failure degrades to fallback
         return _node_failure(trace, "retrieve", exc)
+
+    reranked = _uses_reranker(retriever)
     trace.record_node("retrieve", f"{len(docs)} chunks")
+    update: RAGState = {
+        "documents": docs,
+        "reranked": reranked,
+        "rerank_order": [d.chunk.chunk_id for d in docs] if reranked else [],
+    }
     if prefix_tracked:
-        return {"documents": docs, "prefix_chunk_ids": [d.chunk.chunk_id for d in docs]}
-    return {"documents": docs}
+        update["prefix_chunk_ids"] = [d.chunk.chunk_id for d in docs]
+    return update
 
 
 def generate_node(
@@ -96,8 +135,12 @@ def generate_node(
     settings: Settings | None = None,
 ) -> RAGState:
     documents = state.get("documents", [])
-    truncated = truncate_context(
-        documents, budget_tokens=(settings or Settings()).context_budget_tokens
+    effective_settings = settings or Settings()
+    truncated = truncate_sources(
+        documents,
+        budget_tokens=effective_settings.context_budget_tokens,
+        prefer_order=bool(state.get("reranked") or effective_settings.rerank),
+        rerank_order=state.get("rerank_order") or None,
     )
     if truncated.dropped:
         trace.record_node(
@@ -107,6 +150,7 @@ def generate_node(
             f"{truncated.estimated_tokens_after} est tokens",
         )
     documents = truncated.kept
+    reconciled_prefix = _reconcile_prefix_chunk_ids(state, documents)
     context = format_context(documents)
     correction = state.get("correction", "")
     extra = f"\n\nIMPORTANT: {correction}" if correction else ""
@@ -122,13 +166,19 @@ def generate_node(
     try:
         resp = client.complete(messages, model=registry.resolve("generation"), system=system_prompt)
     except Exception as exc:  # noqa: BLE001 - degrade to fallback rather than crash the graph
-        return {**_node_failure(trace, "generate", exc), "documents": documents}
+        fail_update: RAGState = {**_node_failure(trace, "generate", exc), "documents": documents}
+        if reconciled_prefix is not None:
+            fail_update["prefix_chunk_ids"] = reconciled_prefix
+        return fail_update
     trace.record_node("generate", f"{resp.output_tokens} out tokens")
-    return {
+    gen_update: RAGState = {
         "answer": resp.text.strip(),
         "citations": citations_from(documents),
         "documents": documents,
     }
+    if reconciled_prefix is not None:
+        gen_update["prefix_chunk_ids"] = reconciled_prefix
+    return gen_update
 
 
 def grade_documents_node(
@@ -137,7 +187,11 @@ def grade_documents_node(
     """CRAG-style: keep only the retrieved chunks relevant to the question."""
     documents = state.get("documents", [])
     if not documents:
-        return {"documents": []}
+        empty_update: RAGState = {"documents": []}
+        reconciled = _reconcile_prefix_chunk_ids(state, [])
+        if reconciled is not None:
+            empty_update["prefix_chunk_ids"] = reconciled
+        return empty_update
     listing = "\n\n".join(f"[{i}] {r.chunk.text}" for i, r in enumerate(documents))
     try:
         grades = complete_structured(
@@ -155,7 +209,11 @@ def grade_documents_node(
     keep = [documents[i] for i in grades.relevant_indices if 0 <= i < len(documents)]
     trace.record_node("grade_documents", f"kept {len(keep)}/{len(documents)}")
     trace.record_decision("grade_documents", "kept" if keep else "none_relevant")
-    return {"documents": keep}
+    grade_update: RAGState = {"documents": keep}
+    reconciled = _reconcile_prefix_chunk_ids(state, keep)
+    if reconciled is not None:
+        grade_update["prefix_chunk_ids"] = reconciled
+    return grade_update
 
 
 def critic_node(
