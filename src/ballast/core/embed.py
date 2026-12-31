@@ -13,8 +13,10 @@ response caching (`core/cache.py`) and provider-side prompt caching (`core/llm.p
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -22,7 +24,7 @@ import time
 import unicodedata
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
@@ -36,6 +38,7 @@ if TYPE_CHECKING:
 Vector = NDArray[np.float64]
 
 _TOKEN = re.compile(r"[a-z0-9]+")
+logger = logging.getLogger(__name__)
 _STOPWORDS = frozenset(
     "the a an of to and or in is are be as at by for it its on that this with you your from "
     "can will not but if then than into over more most can may which who whom whose".split()
@@ -145,8 +148,9 @@ def _atomic_write_text(path: Path, content: str) -> None:
             os.fsync(fh.fileno())
         os.replace(tmp_path, path)
     except BaseException:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
         raise
 
 
@@ -257,7 +261,7 @@ class EmbeddingCache:
             if self._is_expired(entry, self._clock()):
                 del self._store[key]
                 if self._disk_path is not None:
-                    self._save_locked(self._disk_path)
+                    self._try_save_locked(self._disk_path)
                 return None
             self._store.move_to_end(key)
             return entry.vector.copy()
@@ -271,7 +275,24 @@ class EmbeddingCache:
             self._store.move_to_end(key)
             self._evict_if_needed()
             if self._disk_path is not None:
-                self._save_locked(self._disk_path)
+                self._try_save_locked(self._disk_path)
+
+    def put_many(self, items: Mapping[str, Vector] | Sequence[tuple[str, Vector]]) -> None:
+        """Store multiple embedding vectors and persist to disk at most once."""
+        if not self.enabled or self.max_entries <= 0:
+            return
+        pairs = list(items.items()) if isinstance(items, Mapping) else list(items)
+        if not pairs:
+            return
+        with self._lock:
+            now = self._clock()
+            for key, vector in pairs:
+                vec = np.asarray(vector, dtype=np.float64).copy()
+                self._store[key] = _EmbeddingEntry(vector=vec, created_at=now)
+                self._store.move_to_end(key)
+            self._evict_if_needed()
+            if self._disk_path is not None:
+                self._try_save_locked(self._disk_path)
 
     async def aget(self, key: str) -> Vector | None:
         """Async-safe cache lookup."""
@@ -301,6 +322,16 @@ class EmbeddingCache:
         ]
         _atomic_write_text(path, json.dumps({"version": 1, "entries": entries}))
 
+    def _try_save_locked(self, path: Path) -> None:
+        try:
+            self._save_locked(path)
+        except OSError as exc:
+            logger.warning(
+                "could not persist embedding cache to %s (%s); keeping in-memory cache",
+                path,
+                type(exc).__name__,
+            )
+
     def save(self, path: Path) -> None:
         """Atomically persist cached embedding vectors to disk."""
         with self._lock:
@@ -322,7 +353,7 @@ class EmbeddingCache:
             ttl_seconds=ttl_seconds,
             clock=clock,
         )
-        if path.exists():
+        if enabled and path.exists():
             cache._load_into_store(path)
         return cache
 
@@ -401,8 +432,8 @@ class CachedEmbedder:
                 ]
             else:
                 vectors = [self._base.embed(t) for t in miss_texts]
+            self._cache.put_many(list(zip(miss_keys, vectors, strict=True)))
             for key, vec in zip(miss_keys, vectors, strict=True):
-                self._cache.put(key, vec)
                 for idx in pending_by_key[key]:
                     results[idx] = vec.copy()
         return np.vstack([v for v in results if v is not None])
@@ -428,7 +459,12 @@ def get_embedder(
     else:
         raise ValueError(f"unknown embedder {name!r}; use 'sentence-transformers' or 'hashing'")
     resolved_cache = cache
-    if resolved_cache is None and settings is not None and settings.cache_enabled:
+    if (
+        resolved_cache is None
+        and settings is not None
+        and settings.cache_enabled
+        and not isinstance(base, HashingEmbedder)
+    ):
         resolved_cache = EmbeddingCache.from_settings(settings)
     if resolved_cache is not None and resolved_cache.enabled:
         return CachedEmbedder(base, resolved_cache)

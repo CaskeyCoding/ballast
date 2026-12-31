@@ -12,8 +12,10 @@ errors, and partial interrupted streams are never cached.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
+import logging
 import os
 import threading
 import time
@@ -37,6 +39,7 @@ if TYPE_CHECKING:
     from ballast.core.trace import Trace
 
 _FINISHED_STOP_REASONS = frozenset({None, "end_turn", "stop_sequence", "STOP", "completed"})
+logger = logging.getLogger(__name__)
 
 
 def is_cacheable_response(resp: LLMResponse) -> bool:
@@ -121,8 +124,9 @@ def _atomic_write_text(path: Path, content: str) -> None:
             os.fsync(fh.fileno())
         os.replace(tmp_path, path)
     except BaseException:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
         raise
 
 
@@ -261,7 +265,7 @@ class ResponseCache:
             if self._is_expired(entry, self._clock()):
                 del self._store[key]
                 if self._disk_path is not None:
-                    self._save_locked(self._disk_path)
+                    self._try_save_locked(self._disk_path)
                 return None
             self._store.move_to_end(key)
             return replace(entry.response, cached=True)
@@ -277,7 +281,7 @@ class ResponseCache:
             self._store.move_to_end(key)
             self._evict_if_needed()
             if self._disk_path is not None:
-                self._save_locked(self._disk_path)
+                self._try_save_locked(self._disk_path)
 
     async def aget(self, key: str) -> LLMResponse | None:
         """Async-safe cache lookup."""
@@ -307,6 +311,16 @@ class ResponseCache:
         ]
         _atomic_write_text(path, json.dumps({"version": 2, "entries": entries}))
 
+    def _try_save_locked(self, path: Path) -> None:
+        try:
+            self._save_locked(path)
+        except OSError as exc:
+            logger.warning(
+                "could not persist response cache to %s (%s); keeping in-memory cache",
+                path,
+                type(exc).__name__,
+            )
+
     def save(self, path: Path) -> None:
         """Atomically persist the cache so a later run reuses identical responses."""
         with self._lock:
@@ -328,7 +342,7 @@ class ResponseCache:
             ttl_seconds=ttl_seconds,
             clock=clock,
         )
-        if path.exists():
+        if enabled and path.exists():
             cache._load_into_store(path)
         return cache
 

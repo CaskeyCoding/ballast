@@ -39,7 +39,12 @@ def build_index(
 ) -> VectorStore:
     store = store if store is not None else InMemoryVectorStore()
     chunks = chunk_corpus(corpus_dir, max_tokens=max_tokens, overlap_tokens=overlap_tokens)
-    store.upsert([(c, embedder.embed(c.text)) for c in chunks])
+    batch_fn = getattr(embedder, "embed_batch", None)
+    if chunks and callable(batch_fn):
+        vectors = batch_fn([c.text for c in chunks])
+        store.upsert([(c, vectors[i]) for i, c in enumerate(chunks)])
+    else:
+        store.upsert([(c, embedder.embed(c.text)) for c in chunks])
     return store
 
 
