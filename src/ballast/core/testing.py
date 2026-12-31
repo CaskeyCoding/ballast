@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator, Sequence
 
-from ballast.core.llm import LLMResponse, Message
+from ballast.core.llm import DEFAULT_MAX_TOKENS, LLMResponse, Message
 
 Predicate = Callable[[Sequence[Message]], bool]
 
@@ -39,7 +39,7 @@ class FakeLLMClient:
         *,
         model: str,
         system: str | None = None,
-        max_tokens: int = 1024,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
         temperature: float = 0.0,
     ) -> LLMResponse:
         self.calls.append({"messages": list(messages), "model": model, "system": system})
@@ -59,7 +59,7 @@ class FakeLLMClient:
         *,
         model: str,
         system: str | None = None,
-        max_tokens: int = 1024,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
         temperature: float = 0.0,
     ) -> Generator[str, None, LLMResponse]:
         """Yield the next response in two chunks and return its token usage."""

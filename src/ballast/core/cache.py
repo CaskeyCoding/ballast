@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ballast.core.llm import LLMResponse, Message
+from ballast.core.llm import DEFAULT_MAX_TOKENS, LLMResponse, Message
 
 
 def _key(
@@ -56,6 +56,8 @@ class ResponseCache:
                 "input_tokens": v.input_tokens,
                 "output_tokens": v.output_tokens,
                 "stop_reason": v.stop_reason,
+                "cached_input_tokens": v.cached_input_tokens,
+                "cache_write_tokens": v.cache_write_tokens,
             }
             for k, v in self._store.items()
         }
@@ -89,7 +91,7 @@ class CachingClient:
         *,
         model: str,
         system: str | None = None,
-        max_tokens: int = 1024,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
         temperature: float = 0.0,
     ) -> LLMResponse:
         key = _key(model, messages, system, max_tokens, temperature)

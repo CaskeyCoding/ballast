@@ -13,7 +13,7 @@ from typing import TypeVar
 
 from pydantic import BaseModel, ValidationError
 
-from ballast.core.llm import LLMClient, LLMError, Message
+from ballast.core.llm import DEFAULT_MAX_TOKENS, LLMClient, LLMError, Message
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -46,7 +46,7 @@ def complete_structured(
     *,
     model: str,
     system: str | None = None,
-    max_tokens: int = 1024,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
 ) -> T:
     """Return an instance of `schema`, asking the model to repair once before raising."""
     schema_json = json.dumps(schema.model_json_schema())

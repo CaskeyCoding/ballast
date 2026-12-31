@@ -10,6 +10,7 @@ exponential backoff over the transient anthropic error classes so we add no extr
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass, field
@@ -17,6 +18,10 @@ from typing import Any, Protocol, runtime_checkable
 
 # A chat message. Kept deliberately minimal (role + text); tool use is out of scope for the seam.
 Message = dict[str, str]
+
+# Room for one reply, including the model's thinking, which counts toward the limit on Claude 5
+# models. Unused tokens cost nothing; a limit that is too low cuts the reply off.
+DEFAULT_MAX_TOKENS = 4096
 
 
 @dataclass(frozen=True)
@@ -29,10 +34,25 @@ class LLMResponse:
     output_tokens: int
     stop_reason: str | None = None
     raw: Any = field(default=None, repr=False, compare=False)
+    # Parts of input_tokens that a prompt cache served or stored, which some providers price apart.
+    cached_input_tokens: int = 0
+    cache_write_tokens: int = 0
 
 
 class LLMError(RuntimeError):
     """Raised when a completion fails terminally (after exhausting retries)."""
+
+
+class LLMIncomplete(LLMError):
+    """The model stopped before it finished, or returned no text."""
+
+
+class LLMRefusal(LLMError):
+    """The model declined the request."""
+
+
+class LLMCreditExhausted(LLMError):
+    """The provider account has no credit left, so no call can work until someone adds some."""
 
 
 class ContextOverflow(LLMError):
@@ -58,7 +78,7 @@ class LLMClient(Protocol):
         *,
         model: str,
         system: str | None = None,
-        max_tokens: int = 1024,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
         temperature: float = 0.0,
     ) -> LLMResponse: ...
 
@@ -73,7 +93,7 @@ class StreamingClient(Protocol):
         *,
         model: str,
         system: str | None = None,
-        max_tokens: int = 1024,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
         temperature: float = 0.0,
     ) -> Generator[str, None, LLMResponse]: ...
 
@@ -87,6 +107,16 @@ _TRANSIENT_ERROR_NAMES = frozenset(
 def _is_transient(exc: BaseException) -> bool:
     names = {cls.__name__ for cls in type(exc).__mro__}
     return bool(names & _TRANSIENT_ERROR_NAMES)
+
+
+# Claude 5 models, Mythos Preview, and Opus 4.7 and 4.8 reject a non-default temperature with a 400.
+_NO_TEMPERATURE = re.compile(
+    r"^claude-((opus|sonnet|haiku|fable|mythos)-5|opus-4-[78]|mythos-preview)(-|$)"
+)
+
+
+def _accepts_temperature(model: str) -> bool:
+    return _NO_TEMPERATURE.match(model) is None
 
 
 class ClaudeClient:
@@ -123,28 +153,30 @@ class ClaudeClient:
         *,
         model: str,
         system: str | None = None,
-        max_tokens: int = 1024,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
         temperature: float = 0.0,
     ) -> LLMResponse:
         kwargs: dict[str, Any] = {
             "model": model,
             "max_tokens": max_tokens,
-            "temperature": temperature,
             "messages": list(messages),
         }
+        if _accepts_temperature(model):
+            kwargs["temperature"] = temperature
         if system is not None:
             kwargs["system"] = system
 
         last_exc: BaseException | None = None
         for attempt in range(self._max_retries + 1):
             try:
-                raw = self._client.messages.create(**kwargs)
-                return _parse_response(raw, model)
+                resp = _parse_response(self._client.messages.create(**kwargs), model)
             except Exception as exc:  # noqa: BLE001 - classified just below
                 last_exc = exc
                 if not _is_transient(exc) or attempt == self._max_retries:
                     raise LLMError(f"completion failed for model {model!r}: {exc}") from exc
                 self._sleep(self._base_delay * (2**attempt))
+            else:
+                return _require_finished(resp)
         # unreachable: the loop either returns or raises, but keeps mypy total
         raise LLMError(f"completion failed for model {model!r}: {last_exc}")
 
@@ -154,15 +186,16 @@ class ClaudeClient:
         *,
         model: str,
         system: str | None = None,
-        max_tokens: int = 1024,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
         temperature: float = 0.0,
     ) -> Generator[str, None, LLMResponse]:
         kwargs: dict[str, Any] = {
             "model": model,
             "max_tokens": max_tokens,
-            "temperature": temperature,
             "messages": list(messages),
         }
+        if _accepts_temperature(model):
+            kwargs["temperature"] = temperature
         if system is not None:
             kwargs["system"] = system
         try:
@@ -173,18 +206,19 @@ class ClaudeClient:
                 except BaseException as exc:  # includes GeneratorExit, when the caller stops early
                     attach_partial(exc, _partial_response(stream, model))
                     raise
-                return _parse_response(final, model)
+                resp = _parse_response(final, model)
         except Exception as exc:  # noqa: BLE001 - normalize to our typed error
             error = LLMError(f"streaming failed for model {model!r}: {exc}")
             attach_partial(error, partial_of(exc))
             raise error from exc
+        return _require_finished(resp)
 
 
 def attach_partial(exc: BaseException, partial: LLMResponse | None) -> None:
-    """Let the exception that ends a stream carry what the stream had used by then.
+    """Let the exception that ends a call carry what the call had used by then.
 
-    An interrupted generator cannot return a value, so this is how a streaming client tells
-    `MeteredClient` about the tokens it already spent.
+    An interrupted stream, or a finished reply that is not usable, returns no value, so this is how
+    a client tells `MeteredClient` about the tokens it already spent.
     """
     exc.__dict__["partial_response"] = partial
 
@@ -200,6 +234,26 @@ def _partial_response(stream: Any, model: str) -> LLMResponse | None:
         return _parse_response(stream.current_message_snapshot, model)
     except Exception:  # noqa: BLE001 - never replace the error that ended the stream
         return None
+
+
+# The only ways a complete text reply ends. Anything else (the token limit, a full context window, a
+# reason added later) is treated as unfinished.
+_FINISHED = frozenset({None, "end_turn", "stop_sequence"})
+
+
+def _require_finished(resp: LLMResponse) -> LLMResponse:
+    """Return a complete reply; raise for a refused, cut-off or empty one. Neither is retried."""
+    error: LLMError
+    if resp.stop_reason == "refusal":
+        error = LLMRefusal(f"model {resp.model!r} refused the request")
+    elif resp.stop_reason not in _FINISHED:
+        error = LLMIncomplete(f"model {resp.model!r} stopped early ({resp.stop_reason})")
+    elif not resp.text.strip():
+        error = LLMIncomplete(f"model {resp.model!r} returned no text")
+    else:
+        return resp
+    attach_partial(error, resp)  # it was billed, so the caller can still record the cost
+    raise error
 
 
 def _parse_response(raw: Any, model: str) -> LLMResponse:

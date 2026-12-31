@@ -95,9 +95,11 @@ trail, cost metering, and a per-run trace on every call.
 
 ## Stack
 
-Python 3.11 - LangGraph - Claude API (anthropic SDK) behind a swappable `core.llm.LLMClient` -
+Python 3.11 - LangGraph - Claude API (Anthropic SDK) or OpenAI Responses API behind a swappable
+`core.llm.LLMClient` -
 sentence-transformers embeddings (hashing fallback) - Chroma or in-memory vector store - Pydantic.
-The Anthropic key is read from AWS Secrets Manager at runtime (env var override for local dev).
+The selected provider's key is read from AWS Secrets Manager at runtime (env var override for local
+dev).
 
 ## Offline no-key quickstart
 
@@ -142,8 +144,9 @@ and cost notes.
 
 The public corpus is limited to the finance-education documents and author
 methodology notes documented in `corpus/README.md`; per-file provenance and
-licenses apply. Live runs use Anthropic through `core.llm.LLMClient` and resolve
-credentials from AWS Secrets Manager or the documented local override. The
+licenses apply. Live runs use Anthropic by default, or OpenAI if you select it (see
+"Opt in to OpenAI"), through `core.llm.LLMClient`. They resolve credentials from
+AWS Secrets Manager or the documented local override. The
 default LLM-backed input classifiers also need a live provider; the offline path
 above replaces them with scripted fakes.
 
@@ -187,6 +190,38 @@ python -m pytest                                                    # the full t
 Set `BALLAST_STRICT_LOCK=1` to also compare installed versions with `requirements.lock`.
 The local CI gate enables this automatically.
 
+### Opt in to OpenAI
+
+Anthropic is the default for ask, eval, the model matrix, and judge calibration. To use OpenAI
+instead in the current PowerShell session:
+
+```powershell
+$env:LLM_PROVIDER = "openai"
+$env:OPENAI_REGION = "us-east-1"  # optional, this is the default
+$env:EMBEDDER = "hashing"       # optional, avoids downloading an embedding model
+python -m ballast.rag.ask "Why does diversification reduce risk?"
+```
+
+With AWS credentials configured, Ballast reads the raw `ai-blog/openai-api-key` secret from
+Secrets Manager. An explicitly supplied `OPENAI_API_KEY` takes precedence.
+
+`gpt-6.2-sol` writes the answers, and `gpt-6-luna` does the critic, grader, judge and classifier
+work. This is the same larger and smaller split as the Claude defaults. To change it:
+
+- Set `OPENAI_MODEL` to use one model for every role: `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna`,
+  `gpt-5.4-mini` or `gpt-5.4-mini-2026-03-17`.
+- In code, override one role with `ModelRegistry.with_override`, as for Claude.
+- The model matrix swaps the generation model. It accepts those names, and `sol`, `terra`, `luna`
+  and `mini`.
+
+GPT-6 calls use low reasoning effort. No OpenAI call sends a temperature. Ballast never switches
+provider on its own: when the OpenAI account is out of credit, the call fails and says so.
+To switch back in the current shell, set `$env:LLM_PROVIDER = "anthropic"`.
+
+Metered calls check spend between calls, after the provider reports token usage. A completed
+call can take the total past the configured budget. Eval uses per-question budgets and a
+separate judge budget, so there is no single dollar cap for the entire eval run.
+
 ## Commands
 
 ```bash
@@ -212,7 +247,7 @@ from ballast.core.trace import Trace
 from ballast.rag.ask import build_gateway
 
 trace = Trace(run_id="my-app")
-gateway = build_gateway(trace)                 # real Claude client, key from Secrets Manager
+gateway = build_gateway(trace)                 # real client for the selected provider
 resp = gateway.process("How does compounding work?")
 
 print(resp.answer.text)                        # the grounded answer
@@ -250,8 +285,8 @@ opt-in per deployment via `post_hooks`.
 ## A note on CI
 
 GitHub Actions is not used. The merge gate runs locally via `make local-ci` (the eval gate fails the
-build when the hallucination rate or injection block rate breaches its threshold, p95 latency
-regresses, or the newest ledger entry is stale relative to HEAD), with a committed metrics ledger
+build when a question failed to run, a gated metric breaches its threshold or regresses, or the
+newest ledger entry is stale relative to HEAD), with a committed metrics ledger
 (`eval/history.jsonl`) carrying the trend across sessions. `CONTRIBUTING.md` says when a live
 evaluation is needed.
 

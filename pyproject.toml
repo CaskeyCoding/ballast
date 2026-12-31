@@ -37,6 +37,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 ballast = ["py.typed"]
+"ballast.gateway" = ["policy.yaml"]
 
 [tool.ruff]
 line-length = 100

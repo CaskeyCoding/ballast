@@ -10,12 +10,40 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-# (input_usd_per_mtok, output_usd_per_mtok). Approximate list prices; adjust as they change.
+# (input_usd_per_mtok, output_usd_per_mtok). Claude 5.5 rows: first-party list prices as of 2026-10.
+# GPT rows: OpenAI standard list prices as of 2026-12-30, without the 10% regional surcharge.
 PRICE_TABLE: dict[str, tuple[float, float]] = {
-    "claude-opus-4-8": (15.0, 75.0),
+    "claude-opus-5-5": (4.0, 20.0),
+    "claude-sonnet-5-5": (2.0, 10.0),
+    "claude-haiku-5-5": (0.10, 0.50),
+    "claude-opus-4-8": (5.0, 25.0),
     "claude-sonnet-4-6": (3.0, 15.0),
     "claude-haiku-4-5-20251001": (1.0, 5.0),
+    "gpt-6.2-sol": (2.0, 10.0),
+    "gpt-6.1-terra": (1.0, 5.0),
+    "gpt-6-luna": (0.10, 0.50),
+    "gpt-5.4-mini": (0.75, 4.50),
+    "gpt-5.4-mini-2026-03-17": (0.75, 4.50),
     "fake-model": (0.0, 0.0),
+}
+
+# Models that charge more for a long prompt: (prompt tokens above which it applies, prices). The
+# higher prices cover the whole request, input and output.
+_LONG_PROMPT_PRICE: dict[str, tuple[int, tuple[float, float]]] = {
+    "claude-haiku-5-5": (100_000, (0.50, 2.50)),
+    "gpt-6.2-sol": (272_000, (4.0, 15.0)),
+    "gpt-6.1-terra": (272_000, (2.0, 7.50)),
+    "gpt-6-luna": (272_000, (0.20, 0.75)),
+}
+
+# What input tokens cost when a prompt cache serves or stores them, as a share of the input price.
+# OpenAI caches long prompts by default. The shares are the same above the long-prompt threshold.
+_CACHE_SHARE: dict[str, tuple[float, float]] = {  # model: (served, stored)
+    "gpt-6.2-sol": (0.05, 1.25),
+    "gpt-6.1-terra": (0.05, 1.25),
+    "gpt-6-luna": (0.10, 1.25),
+    "gpt-5.4-mini": (0.10, 1.0),
+    "gpt-5.4-mini-2026-03-17": (0.10, 1.0),
 }
 
 # Unknown models fall back to Sonnet-class pricing rather than 0, so an unpriced model never
@@ -29,6 +57,12 @@ CONTEXT_LIMITS: dict[str, int] = {
     "claude-opus-4-8": 1_000_000,
     "claude-sonnet-4-6": 1_000_000,
     "claude-haiku-4-5-20251001": 200_000,
+    # OpenAI limits input separately: 922,000 of a 1,050,000 window, or 272,000 of 400,000.
+    "gpt-6.2-sol": 922_000,
+    "gpt-6.1-terra": 922_000,
+    "gpt-6-luna": 922_000,
+    "gpt-5.4-mini": 272_000,
+    "gpt-5.4-mini-2026-03-17": 272_000,
     "fake-model": 8_000,
 }
 
@@ -38,13 +72,29 @@ def context_limit_for(model: str) -> int:
     return CONTEXT_LIMITS.get(model, 200_000)
 
 
-def price_for(model: str) -> tuple[float, float]:
+def price_for(model: str, input_tokens: int = 0) -> tuple[float, float]:
+    if model in _LONG_PROMPT_PRICE:
+        threshold, prices = _LONG_PROMPT_PRICE[model]
+        if input_tokens > threshold:
+            return prices
     return PRICE_TABLE.get(model, _FALLBACK_PRICE)
 
 
-def cost_usd(model: str, input_tokens: int, output_tokens: int) -> float:
-    pin, pout = price_for(model)
-    return (input_tokens * pin + output_tokens * pout) / 1_000_000
+def cost_usd(
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    *,
+    cached_input_tokens: int = 0,
+    cache_write_tokens: int = 0,
+) -> float:
+    """Price one call. The cached and cache-write tokens are parts of `input_tokens`."""
+    pin, pout = price_for(model, input_tokens)
+    served, stored = _CACHE_SHARE.get(model, (1.0, 1.0))
+    full_price_input = (
+        input_tokens + cached_input_tokens * (served - 1) + cache_write_tokens * (stored - 1)
+    )
+    return (full_price_input * pin + output_tokens * pout) / 1_000_000
 
 
 class BudgetExceeded(RuntimeError):
@@ -65,8 +115,22 @@ class CostMeter:
                 f"run budget ${self.cap_usd:.4f} reached (spent ${self.spent_usd:.4f})"
             )
 
-    def add(self, model: str, input_tokens: int, output_tokens: int) -> float:
+    def add(
+        self,
+        model: str,
+        input_tokens: int,
+        output_tokens: int,
+        *,
+        cached_input_tokens: int = 0,
+        cache_write_tokens: int = 0,
+    ) -> float:
         """Record the cost of a completed call and return it."""
-        c = cost_usd(model, input_tokens, output_tokens)
+        c = cost_usd(
+            model,
+            input_tokens,
+            output_tokens,
+            cached_input_tokens=cached_input_tokens,
+            cache_write_tokens=cache_write_tokens,
+        )
         self.spent_usd += c
         return c

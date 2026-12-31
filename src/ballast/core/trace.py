@@ -19,6 +19,7 @@ from typing import Any
 
 from ballast.core.cost import CostMeter, context_limit_for
 from ballast.core.llm import (
+    DEFAULT_MAX_TOKENS,
     ContextOverflow,
     LLMClient,
     LLMError,
@@ -41,6 +42,8 @@ class LLMCall:
     cost_usd: float
     latency_s: float
     partial: bool = False  # the stream was closed or failed early, so tokens may be estimated
+    cached_input_tokens: int = 0
+    cache_write_tokens: int = 0
 
 
 @dataclass
@@ -152,30 +155,27 @@ class MeteredClient:
         *,
         model: str,
         system: str | None = None,
-        max_tokens: int = 1024,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
         temperature: float = 0.0,
     ) -> LLMResponse:
         self._meter.check()  # raises BudgetExceeded before overspending
         self._check_context(messages, system, model, max_tokens)
         start = self._clock()
-        resp = self._base.complete(
-            messages,
-            model=model,
-            system=system,
-            max_tokens=max_tokens,
-            temperature=temperature,
-        )
-        latency = self._clock() - start
-        cost = self._meter.add(resp.model, resp.input_tokens, resp.output_tokens)
-        self._trace.record_call(
-            LLMCall(
-                model=resp.model,
-                input_tokens=resp.input_tokens,
-                output_tokens=resp.output_tokens,
-                cost_usd=cost,
-                latency_s=latency,
+        try:
+            resp = self._base.complete(
+                messages,
+                model=model,
+                system=system,
+                max_tokens=max_tokens,
+                temperature=temperature,
             )
-        )
+        except LLMError as exc:
+            # A refused or cut-off reply is billed like any other, so it is recorded like one.
+            unusable = partial_of(exc)
+            if unusable is not None:
+                self._record(unusable, self._clock() - start)
+            raise
+        self._record(resp, self._clock() - start)
         return resp
 
     def stream(
@@ -184,7 +184,7 @@ class MeteredClient:
         *,
         model: str,
         system: str | None = None,
-        max_tokens: int = 1024,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
         temperature: float = 0.0,
     ) -> Generator[str, None, LLMResponse]:
         """Stream a reply and record its usage, even if it is closed early or fails partway.
@@ -228,18 +228,28 @@ class MeteredClient:
                 partial_of(exc), model, prompt, received, latency_s=self._clock() - start
             )
             raise
-        latency = self._clock() - start
-        cost = self._meter.add(resp.model, resp.input_tokens, resp.output_tokens)
+        self._record(resp, self._clock() - start)
+        return resp
+
+    def _record(self, resp: LLMResponse, latency_s: float) -> None:
+        cost = self._meter.add(
+            resp.model,
+            resp.input_tokens,
+            resp.output_tokens,
+            cached_input_tokens=resp.cached_input_tokens,
+            cache_write_tokens=resp.cache_write_tokens,
+        )
         self._trace.record_call(
             LLMCall(
                 model=resp.model,
                 input_tokens=resp.input_tokens,
                 output_tokens=resp.output_tokens,
                 cost_usd=cost,
-                latency_s=latency,
+                latency_s=latency_s,
+                cached_input_tokens=resp.cached_input_tokens,
+                cache_write_tokens=resp.cache_write_tokens,
             )
         )
-        return resp
 
     def _record_partial(
         self,

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 
@@ -24,19 +26,29 @@ def _fake_raw(text: str, model: str = "claude-test") -> Any:
 
 
 class _ScriptedSDK:
-    """A fake anthropic client whose .messages.create follows a scripted outcome list."""
+    """A fake anthropic client whose messages follow a scripted outcome list."""
 
     def __init__(self, outcomes: list[Any]) -> None:
         self._outcomes = outcomes
         self.calls = 0
-        self.messages = SimpleNamespace(create=self._create)
+        self.requests: list[dict[str, Any]] = []
+        self.messages = SimpleNamespace(create=self._create, stream=self._stream)
 
-    def _create(self, **_: Any) -> Any:
+    def _create(self, **kwargs: Any) -> Any:
+        self.requests.append(kwargs)
         outcome = self._outcomes[self.calls]
         self.calls += 1
         if isinstance(outcome, Exception):
             raise outcome
         return outcome
+
+    @contextmanager
+    def _stream(self, **kwargs: Any) -> Iterator[Any]:
+        raw = self._create(**kwargs)
+        yield SimpleNamespace(
+            text_stream=[block.text for block in raw.content],
+            get_final_message=lambda: raw,
+        )
 
 
 def _client(outcomes: list[Any], **kw: Any) -> ClaudeClient:
@@ -79,3 +91,44 @@ def test_non_transient_error_is_not_retried() -> None:
     with pytest.raises(LLMError):
         client.complete([{"role": "user", "content": "q"}], model="m")
     assert client._sdk.calls == 1  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("method", ["complete", "stream"])
+@pytest.mark.parametrize(
+    ("model", "accepts_temperature"),
+    [
+        ("claude-sonnet-5-5", False),
+        ("claude-sonnet-4-6", True),
+        ("claude-opus-5-5", False),
+        ("claude-haiku-5-5", False),
+        ("claude-fable-5-5", False),
+        ("claude-mythos-5-5", False),
+        ("claude-mythos-preview", False),
+        ("claude-sonnet-5", False),
+        ("claude-opus-4-8", False),
+        ("claude-opus-4-7", False),
+        ("claude-opus-4-6", True),
+        ("claude-sonnet-50", True),
+        ("claude-other-5-5", True),
+        ("vendor-claude-sonnet-5-5", True),
+    ],
+)
+def test_temperature_sent_only_for_supported_models(
+    method: str, model: str, accepts_temperature: bool
+) -> None:
+    client = _client([_fake_raw("ok", model=model)])
+    messages = [{"role": "user", "content": "q"}]
+    result = getattr(client, method)(messages, model=model, temperature=0.0)
+    if method == "stream":
+        assert list(result) == ["ok"]
+    else:
+        assert result.text == "ok"
+
+    expected_request: dict[str, Any] = {
+        "model": model,
+        "max_tokens": 4096,
+        "messages": messages,
+    }
+    if accepts_temperature:
+        expected_request["temperature"] = 0.0
+    assert client._sdk.requests == [expected_request]  # type: ignore[attr-defined]

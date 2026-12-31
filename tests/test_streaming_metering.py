@@ -192,7 +192,13 @@ def _claude(
 
         def get_final_message(self) -> Any:
             tokens = SimpleNamespace(input_tokens=1000, output_tokens=500)
-            return SimpleNamespace(content=[], model=MODEL, usage=tokens, stop_reason="end_turn")
+            text = "".join(chunk for chunk in chunks if isinstance(chunk, str))
+            return SimpleNamespace(
+                content=[SimpleNamespace(text=text)],
+                model=MODEL,
+                usage=tokens,
+                stop_reason="end_turn",
+            )
 
     @contextmanager
     def sdk_stream(**_: Any) -> Iterator[Stream]:
