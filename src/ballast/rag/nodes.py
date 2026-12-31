@@ -85,7 +85,7 @@ def _tracks_prefix(retriever: RetrieverLike) -> bool:
         if isinstance(cur, RerankingRetriever):
             cur = cur.base
             continue
-        return isinstance(cur, (PrefixAwareRetriever, SubmodularRetriever))
+        return isinstance(cur, PrefixAwareRetriever | SubmodularRetriever)
     return False
 
 
