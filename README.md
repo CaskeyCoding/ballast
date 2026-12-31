@@ -1,6 +1,28 @@
 # Ballast
 
-Ground, guard, and grade your LLM apps so they don't capsize into hallucination.
+[![Release](https://img.shields.io/github/v/release/CaskeyCoding/ballast)](https://github.com/CaskeyCoding/ballast/releases)
+[![License: MIT](https://img.shields.io/github/license/CaskeyCoding/ballast)](LICENSE)
+[![Listed in ToolIndex](https://toolindex.org/badges/ballast.svg)](https://toolindex.org/tools/ballast/)
+
+Ground, guard, and grade your LLM apps so they do not capsize into hallucination.
+
+**Guides and architecture:** [Ballast walkthrough guide](https://caskeycoding.com/guides/ballast) | [Ballast case study](https://caskeycoding.com/case-studies/ballast) | [Why it says "I don't know"](https://caskeycoding.com/blog/ballast-an-llm-that-says-i-dont-know) | [Measuring abstention](https://caskeycoding.com/blog/how-to-make-an-llm-say-i-dont-know)
+
+## Run it offline in 30 seconds (no API key)
+
+Requires Python 3.11 or newer. No Anthropic, OpenAI, or AWS credentials are needed. Run inside a fresh virtual environment (see [Offline no-key quickstart](#offline-no-key-quickstart) below for full Windows PowerShell and macOS/Linux venv setup):
+
+```bash
+git clone https://github.com/CaskeyCoding/ballast.git
+cd ballast
+python -m pip install -e ".[dev]"
+python -m pytest tests/test_demo.py
+python examples/guard_your_function.py
+```
+
+In one local pass with `FakeLLMClient` and hashing embeddings, this runs a policy block before any model call, a scripted self-healing retrieval retry, a cited answer, and a pattern-based PII redaction plus prompt-injection block around a plain Python function.
+
+Star [CaskeyCoding/ballast](https://github.com/CaskeyCoding/ballast) on GitHub to bookmark the guardrail gateway and evaluation gate for your own LLM stack.
 
 ## Guard your own function
 
@@ -350,8 +372,7 @@ evaluation is needed.
 Public `main` is the source of truth, and it changes through pull requests. Specs are in
 `specs/DESIGN.md`; the build queue is `specs/BACKLOG.md`.
 
-Read the architecture and benchmark writeup in the [Ballast case study](https://caskeycoding.com/case-studies/ballast), including the pure-stdlib `submodular.py` context packer and `epistemic.py` provenance modules.
-If Ballast is useful in your own work or evaluation suite, consider starring this repository or following [@CaskeyCoding](https://github.com/CaskeyCoding) on GitHub.
+Read the [Ballast walkthrough guide](https://caskeycoding.com/guides/ballast) and the architecture and benchmark writeup in the [Ballast case study](https://caskeycoding.com/case-studies/ballast), including the pure-stdlib `submodular.py` context packer and `epistemic.py` provenance modules.
 
 ## License
 
