@@ -30,7 +30,6 @@ class RAGState(TypedDict, total=False):
     prefix_chunk_ids: list[str]
     reranked: bool  # retrieved documents are ordered by a post-retrieval reranker (RAG-16)
     rerank_order: list[str]  # chunk_ids in post-rerank priority order (RAG-16)
-    rerank_scores: dict[str, float]  # optional chunk_id -> reranker score mapping (RAG-16)
     answer: str
     citations: list[Citation]
     critique: str

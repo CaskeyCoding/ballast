@@ -141,7 +141,6 @@ def generate_node(
         budget_tokens=effective_settings.context_budget_tokens,
         prefer_order=bool(state.get("reranked") or effective_settings.rerank),
         rerank_order=state.get("rerank_order") or None,
-        rerank_scores=state.get("rerank_scores") or None,
     )
     if truncated.dropped:
         trace.record_node(

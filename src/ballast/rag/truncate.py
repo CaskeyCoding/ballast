@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from ballast.core.store import Retrieved
@@ -30,19 +30,8 @@ def _priority_indices(
     *,
     prefer_order: bool,
     rerank_order: Sequence[str] | None,
-    rerank_scores: Mapping[str, float] | None,
 ) -> list[int]:
     indices = list(range(len(documents)))
-    if rerank_scores:
-        return sorted(
-            indices,
-            key=lambda i: (
-                1 if documents[i].chunk.chunk_id in rerank_scores else 0,
-                rerank_scores.get(documents[i].chunk.chunk_id, documents[i].score),
-                -i,
-            ),
-            reverse=True,
-        )
     if rerank_order:
         rank_by_id: dict[str, int] = {}
         for rank, cid in enumerate(rerank_order):
@@ -64,15 +53,14 @@ def truncate_sources(
     budget_tokens: int,
     prefer_order: bool = False,
     rerank_order: Sequence[str] | None = None,
-    rerank_scores: Mapping[str, float] | None = None,
 ) -> TruncationResult:
     """Keep the highest-priority sources within budget while preserving presentation order.
 
     By default, priority follows `Retrieved.score` descending. When post-rerank priority is
-    available (`rerank_scores`, `rerank_order`, or `prefer_order=True`), truncation selects chunks
-    by post-rerank priority instead of raw pre-rerank vector scores. Estimates include the entire
-    formatted context (headers and separators), and at least one top-priority source is always
-    retained so the caller's hard context guard can degrade explicitly.
+    available (`rerank_order` or `prefer_order=True`), truncation selects chunks by post-rerank
+    priority instead of raw pre-rerank vector scores. Estimates include the entire formatted
+    context (headers and separators), and at least one top-priority source is always retained so
+    the caller's hard context guard can degrade explicitly.
     """
     before = estimate_tokens(format_context(documents))
     if not documents or before <= budget_tokens:
@@ -84,7 +72,6 @@ def truncate_sources(
         documents,
         prefer_order=prefer_order,
         rerank_order=rerank_order,
-        rerank_scores=rerank_scores,
     ):
         candidate_indices = sorted([*kept_indices, index])
         candidate = [documents[i] for i in candidate_indices]
