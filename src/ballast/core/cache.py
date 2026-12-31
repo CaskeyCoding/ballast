@@ -214,23 +214,41 @@ class ResponseCache:
             self._store.popitem(last=False)
 
     def _load_into_store(self, path: Path) -> None:
-        raw_data = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            raw_data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            self._store.clear()
+            return
+        if not isinstance(raw_data, dict):
+            self._store.clear()
+            return
         now = self._clock()
-        if isinstance(raw_data, dict) and raw_data.get("version") == 2:
-            for item in raw_data.get("entries", []):
-                key = str(item["key"])
-                created_at = float(item.get("created_at", now))
-                resp = _deserialize_response(item["response"])
-                entry = _CacheEntry(response=resp, created_at=created_at)
-                if not self._is_expired(entry, now) and is_cacheable_response(resp):
-                    self._store[key] = entry
-        elif isinstance(raw_data, dict):
-            # Backward-compatible v1 format: {key: {text, model, ...}}
-            for key, payload in raw_data.items():
-                resp = _deserialize_response(payload)
-                entry = _CacheEntry(response=resp, created_at=now)
-                if is_cacheable_response(resp):
-                    self._store[str(key)] = entry
+        try:
+            if raw_data.get("version") == 2:
+                entries = raw_data.get("entries", [])
+                if not isinstance(entries, list):
+                    raise TypeError("entries must be a list")
+                for item in entries:
+                    if not isinstance(item, dict) or not isinstance(item.get("response"), dict):
+                        raise TypeError("invalid cache entry")
+                    key = str(item["key"])
+                    created_at = float(item.get("created_at", now))
+                    resp = _deserialize_response(item["response"])
+                    entry = _CacheEntry(response=resp, created_at=created_at)
+                    if not self._is_expired(entry, now) and is_cacheable_response(resp):
+                        self._store[key] = entry
+            else:
+                # Backward-compatible v1 format: {key: {text, model, ...}}
+                for key, payload in raw_data.items():
+                    if not isinstance(payload, dict):
+                        raise TypeError("invalid v1 cache payload")
+                    resp = _deserialize_response(payload)
+                    entry = _CacheEntry(response=resp, created_at=now)
+                    if is_cacheable_response(resp):
+                        self._store[str(key)] = entry
+        except (KeyError, TypeError, ValueError):
+            self._store.clear()
+            return
         self._evict_if_needed()
 
     def get(self, key: str) -> LLMResponse | None:

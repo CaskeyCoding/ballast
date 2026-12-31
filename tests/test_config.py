@@ -143,6 +143,17 @@ def test_openai_rejects_empty_credentials(monkeypatch: pytest.MonkeyPatch) -> No
     settings = Settings(_env_file=None, openai_secret_id="ai-blog/openai-api-key")  # type: ignore[call-arg]
     with pytest.raises(RuntimeError, match="empty"):
         settings.resolve_openai_api_key(fetch=lambda _id, _region: " \n")
+
+    # Blank/whitespace OPENAI_API_KEY is normalized to unset: with no openai_secret_id it raises
+    # an actionable missing-credentials error naming OPENAI_API_KEY without probing AWS.
     monkeypatch.setenv("OPENAI_API_KEY", " ")
-    with pytest.raises(RuntimeError, match="empty"):
+    with pytest.raises(RuntimeError, match="OPENAI_API_KEY"):
         Settings(_env_file=None).resolve_openai_api_key(fetch=lambda *_: pytest.fail())  # type: ignore[call-arg]
+
+    # With an explicit openai_secret_id under default env_first, blank OPENAI_API_KEY falls through
+    # to the explicit AWS secret.
+    with_secret = Settings(_env_file=None, openai_secret_id="ai-blog/openai-api-key")  # type: ignore[call-arg]
+    assert (
+        with_secret.resolve_openai_api_key(fetch=lambda sid, _reg: f"secret:{sid}")
+        == "secret:ai-blog/openai-api-key"
+    )

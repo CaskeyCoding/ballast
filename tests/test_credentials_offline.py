@@ -15,7 +15,9 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
+from ballast.core import providers
 from ballast.core.config import (
     ALL_PROVIDER_KEY_ENV_VARS,
     OFFLINE_PRE_HOOKS,
@@ -26,6 +28,7 @@ from ballast.core.config import (
 from ballast.core.embed import HashingEmbedder, get_embedder
 from ballast.core.llm import ClaudeClient, LLMError
 from ballast.core.logging import get_logger
+from ballast.core.openai_client import OpenAIClient
 from ballast.core.testing import FakeLLMClient
 from ballast.gateway.compose import HookContext, compose_pre
 from ballast.gateway.gateway import Gateway
@@ -46,8 +49,11 @@ _CLOUD_ENV_VARS = (
     "AWS_PROFILE",
     "AWS_REGION",
     "OPENAI_REGION",
+    "OPENAI_MODEL",
+    "RUN_BUDGET_USD",
     "CACHE_ENABLED",
     "PROMPT_CACHING",
+    "EVAL_CACHE",
 )
 
 
@@ -65,7 +71,6 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     [
         ("anthropic", "anthropic_api_key", "anthropic_secret_id", "ANTHROPIC_API_KEY"),
         ("openai", "openai_api_key", "openai_secret_id", "OPENAI_API_KEY"),
-        ("gemini", "gemini_api_key", "gemini_secret_id", "GEMINI_API_KEY"),
     ],
 )
 def test_env_first_never_probes_aws_when_secret_id_is_none(
@@ -117,12 +122,6 @@ def test_env_first_never_probes_aws_when_secret_id_is_none(
             "optin/openai",
             json.dumps({"OPENAI_API_KEY": "fake-aws-secret"}),
         ),
-        (
-            "gemini",
-            "gemini_secret_id",
-            "optin/gemini",
-            json.dumps({"api_key": "fake-aws-secret"}),
-        ),
     ],
 )
 def test_explicit_provider_secret_id_fetches_from_mocked_secrets_manager(
@@ -144,7 +143,55 @@ def test_explicit_provider_secret_id_fetches_from_mocked_secrets_manager(
     assert seen == [(secret_id, "us-east-1")]
 
 
-# --- 2. Isolated paid-runner helper clears/ignores ambient local provider keys ------------------
+# --- 2. Unsupported providers (including gemini) rejected before key resolution -----------------
+
+
+@pytest.mark.parametrize("bad_provider", ["gemini", "other"])
+def test_unsupported_providers_rejected_across_settings_factories_and_helpers(
+    monkeypatch: pytest.MonkeyPatch, bad_provider: str
+) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", bad_provider)
+    with pytest.raises(ValidationError, match="llm_provider"):
+        Settings(_env_file=None)  # type: ignore[call-arg]
+
+    monkeypatch.delenv("LLM_PROVIDER", raising=False)
+    assert not hasattr(Settings, "resolve_gemini_api_key")
+    assert "gemini_api_key" not in Settings.model_fields
+    assert "gemini_secret_id" not in Settings.model_fields
+
+    # Even if validation is bypassed via model_construct or mutation, create_client and
+    # create_registry reject the provider BEFORE resolving keys or constructing ClaudeClient.
+    def _forbid(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("must reject unsupported provider before resolving keys or clients")
+
+    monkeypatch.setattr(providers, "ClaudeClient", _forbid)
+    monkeypatch.setattr(providers, "OpenAIClient", _forbid)
+    monkeypatch.setattr(Settings, "resolve_api_key", _forbid)
+    monkeypatch.setattr(Settings, "resolve_openai_api_key", _forbid)
+
+    bypassed = Settings.model_construct(llm_provider=bad_provider)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="unsupported llm_provider"):
+        providers.create_client(bypassed)
+    with pytest.raises(ValueError, match="unsupported llm_provider"):
+        providers.create_registry(bypassed)
+
+    mutated = Settings(_env_file=None)  # type: ignore[call-arg]
+    object.__setattr__(mutated, "llm_provider", bad_provider)
+    with pytest.raises(ValueError, match="unsupported llm_provider"):
+        providers.create_client(mutated)
+    with pytest.raises(ValueError, match="unsupported llm_provider"):
+        providers.create_registry(mutated)
+
+    # Helpers and resolve_api_key also reject gemini / unknown providers with ValueError.
+    with pytest.raises(ValueError, match="unknown provider"):
+        Settings(_env_file=None)._resolve_provider_api_key(bad_provider)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="unknown provider"):
+        isolated_runner_env(provider=bad_provider, secret_id="optin/secret")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="unknown provider"):
+        Settings.for_isolated_paid_runner(provider=bad_provider, secret_id="optin/secret")  # type: ignore[arg-type]
+
+
+# --- 3. Isolated paid-runner helper clears/ignores ambient local provider keys & flags ----------
 
 
 def test_isolated_paid_runner_ignores_ambient_keys_and_fetches_only_intended_aws_secret(
@@ -155,23 +202,65 @@ def test_isolated_paid_runner_ignores_ambient_keys_and_fetches_only_intended_aws
     monkeypatch.setenv("GEMINI_API_KEY", "fake-ambient-gemini")
     monkeypatch.setenv("GOOGLE_API_KEY", "fake-ambient-google")
     monkeypatch.setenv("ANTHROPIC_SECRET_ID", "unrelated/anthropic")
+    monkeypatch.setenv("GEMINI_SECRET_ID", "unrelated/gemini")
+    monkeypatch.setenv("OFFLINE", "true")
+    monkeypatch.setenv("OFFLINE_MODE", "true")
+    monkeypatch.setenv("PROMPT_CACHING", "true")
+    monkeypatch.setenv("CACHE_ENABLED", "true")
+    monkeypatch.setenv("EVAL_CACHE", "true")
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-5.4-mini")
+    monkeypatch.setenv("RUN_BUDGET_USD", "99.0")
+    monkeypatch.setenv("OPENAI_REGION", "eu-west-1")
 
-    # Helper 1: sanitized subprocess environment strips all ambient provider keys and unrelated IDs.
+    # Helper 1 (OpenAI with explicit region): strips all ambient keys/flags and pins region.
     child_env = isolated_runner_env(
         provider="openai",
         secret_id="paid-eval/openai-key",
-        aws_region="us-east-1",
+        aws_region="us-west-2",
     )
     for key_var in ALL_PROVIDER_KEY_ENV_VARS:
         assert key_var not in child_env
     assert "ANTHROPIC_SECRET_ID" not in child_env
     assert "GEMINI_SECRET_ID" not in child_env
+    assert "OFFLINE_MODE" not in child_env
+    assert "OPENAI_MODEL" not in child_env
+    assert "RUN_BUDGET_USD" not in child_env
     assert child_env["LLM_PROVIDER"] == "openai"
     assert child_env["CREDENTIAL_SOURCE"] == "aws_only"
     assert child_env["OPENAI_SECRET_ID"] == "paid-eval/openai-key"
-    assert child_env["AWS_REGION"] == "us-east-1"
+    assert child_env["AWS_REGION"] == "us-west-2"
+    assert child_env["OPENAI_REGION"] == "us-west-2"
+    assert child_env["OFFLINE"] == "false"
+    assert child_env["PROMPT_CACHING"] == "false"
+    assert child_env["CACHE_ENABLED"] == "false"
+    assert child_env["EVAL_CACHE"] == "false"
 
-    # Helper 2: Settings.for_isolated_paid_runner ignores ambient OPENAI_API_KEY and fetches AWS.
+    # Helper 1 (OpenAI with aws_region=None): defaults OPENAI_REGION to us-east-1.
+    child_oai_default = isolated_runner_env(
+        provider="openai",
+        secret_id="paid-eval/openai-key",
+    )
+    assert child_oai_default["OPENAI_REGION"] == "us-east-1"
+    assert child_oai_default["PROMPT_CACHING"] == "false"
+    assert child_oai_default["CACHE_ENABLED"] == "false"
+    assert child_oai_default["EVAL_CACHE"] == "false"
+    assert child_oai_default["OFFLINE"] == "false"
+
+    # Helper 1 (Anthropic): strips ambient OPENAI_REGION too.
+    child_anth = isolated_runner_env(
+        provider="anthropic",
+        secret_id="paid-eval/anthropic-key",
+        aws_region="us-west-2",
+    )
+    assert "OPENAI_REGION" not in child_anth
+    assert child_anth["AWS_REGION"] == "us-west-2"
+    assert child_anth["ANTHROPIC_SECRET_ID"] == "paid-eval/anthropic-key"
+    assert child_anth["PROMPT_CACHING"] == "false"
+    assert child_anth["CACHE_ENABLED"] == "false"
+    assert child_anth["EVAL_CACHE"] == "false"
+    assert child_anth["OFFLINE"] == "false"
+
+    # Helper 2: Settings.for_isolated_paid_runner ignores all ambient env vars and fetches AWS.
     fetched: list[tuple[str, str | None]] = []
 
     def _fetch(sid: str, region: str | None) -> str:
@@ -181,16 +270,35 @@ def test_isolated_paid_runner_ignores_ambient_keys_and_fetches_only_intended_aws
     runner_settings = Settings.for_isolated_paid_runner(
         provider="openai",
         secret_id="paid-eval/openai-key",
-        aws_region="us-east-1",
+        aws_region="us-west-2",
     )
     assert runner_settings.credential_source == "aws_only"
+    assert runner_settings.offline_mode is False
+    assert runner_settings.embedder != "hashing"
+    assert "advice" in runner_settings.pre_hooks
+    assert "injection-llm" in runner_settings.pre_hooks
+    assert runner_settings.prompt_caching is False
+    assert runner_settings.cache_enabled is False
+    assert runner_settings.eval_cache is False
+    assert runner_settings.openai_model is None
+    assert runner_settings.run_budget_usd == 1.0
     assert runner_settings.openai_api_key is None
     assert runner_settings.anthropic_secret_id is None
-    assert runner_settings.gemini_secret_id is None
+    assert runner_settings.openai_region == "us-west-2"
 
     resolved = runner_settings.resolve_api_key(fetch=_fetch)
     assert resolved == "fake-aws-secret"
     assert resolved != "fake-ambient-key"
+    assert fetched == [("paid-eval/openai-key", "us-west-2")]
+
+    # OpenAI runner with aws_region=None defaults region to us-east-1 (ignoring ambient eu-west-1).
+    fetched.clear()
+    runner_default_region = Settings.for_isolated_paid_runner(
+        provider="openai",
+        secret_id="paid-eval/openai-key",
+    )
+    assert runner_default_region.openai_region == "us-east-1"
+    assert runner_default_region.resolve_openai_api_key(fetch=_fetch) == "fake-aws-secret"
     assert fetched == [("paid-eval/openai-key", "us-east-1")]
 
     # Even if an ambient key is explicitly set on a Settings with credential_source="aws_only",
@@ -205,13 +313,12 @@ def test_isolated_paid_runner_ignores_ambient_keys_and_fetches_only_intended_aws
         aws_only_missing.resolve_api_key(fetch=_fetch)
 
 
-# --- 3. Zero credentials in repr, str, model_dump, logs, or exceptions --------------------------
+# --- 4. Zero credentials in repr, str, model_dump, vars, logs, or exceptions --------------------
 
 
-def test_zero_credential_leakage_across_repr_str_dump_logs_and_exceptions() -> None:
+def test_zero_credential_leakage_across_repr_str_dump_vars_logs_and_exceptions() -> None:
     amb_anth = "fake-ambient-key"
     amb_oai = "fake-openai-ambient"
-    amb_gem = "fake-gemini-ambient"
     aws_secret = "fake-aws-secret"
     # Construct a realistic sk-ant- shaped string dynamically so secret_scan stays clean.
     realistic_key = "sk-ant-" + "z" * 28
@@ -220,7 +327,6 @@ def test_zero_credential_leakage_across_repr_str_dump_logs_and_exceptions() -> N
         _env_file=None,
         anthropic_api_key=amb_anth,
         openai_api_key=amb_oai,
-        gemini_api_key=amb_gem,
     )  # type: ignore[call-arg]
 
     for surface in (
@@ -231,7 +337,6 @@ def test_zero_credential_leakage_across_repr_str_dump_logs_and_exceptions() -> N
     ):
         assert amb_anth not in surface
         assert amb_oai not in surface
-        assert amb_gem not in surface
 
     # Fetcher exception containing a secret must not leak into the raised RuntimeError.
     def _leaky_fetch(_sid: str, _region: str | None) -> str:
@@ -248,17 +353,29 @@ def test_zero_credential_leakage_across_repr_str_dump_logs_and_exceptions() -> N
     assert excinfo.value.__cause__ is None
     assert excinfo.value.__context__ is None
 
-    # ClaudeClient repr and error messages never expose its API key.
+    # ClaudeClient vars, repr, and error messages never expose its API key.
     def _fail_create(**_kwargs: Any) -> Any:
         raise ValueError(f"bad auth token {amb_anth} / {realistic_key}")
 
     sdk = SimpleNamespace(messages=SimpleNamespace(create=_fail_create))
     client = ClaudeClient(amb_anth, client_factory=lambda _k: sdk, max_retries=0)
     assert amb_anth not in repr(client)
+    assert amb_anth not in vars(client).values()
+    assert amb_anth not in str(vars(client))
+    assert amb_anth not in repr(vars(client))
     with pytest.raises(LLMError) as llm_exc:
         client.complete([{"role": "user", "content": "hi"}], model="claude-sonnet-4-6")
     assert amb_anth not in str(llm_exc.value)
     assert realistic_key not in str(llm_exc.value)
+    assert llm_exc.value.__cause__ is None
+    assert llm_exc.value.__context__ is None
+
+    # OpenAIClient vars and repr also never expose the raw API key string.
+    oai_client = OpenAIClient(amb_oai, request=lambda *_a, **_kw: io.BytesIO(b"{}"))
+    assert amb_oai not in repr(oai_client)
+    assert amb_oai not in vars(oai_client).values()
+    assert amb_oai not in str(vars(oai_client))
+    assert amb_oai not in repr(vars(oai_client))
 
     # Structured JSON logger redacts key patterns and Settings repr leaks nothing.
     stream = io.StringIO()
@@ -267,51 +384,77 @@ def test_zero_credential_leakage_across_repr_str_dump_logs_and_exceptions() -> N
     logged = stream.getvalue()
     assert amb_anth not in logged
     assert amb_oai not in logged
-    assert amb_gem not in logged
     assert realistic_key not in logged
 
 
-# --- 4. Zero cross-provider fallback ------------------------------------------------------------
+def test_claude_client_errors_sever_cause_and_context_without_secret_leak() -> None:
+    secret_tok = "sk-ant-secret-xyz"
+
+    def _fail_create(**_kwargs: Any) -> Any:
+        raise ValueError(f"upstream auth rejected {secret_tok}")
+
+    @contextmanager
+    def _fail_stream(**_kwargs: Any) -> Iterator[Any]:
+        yield SimpleNamespace(
+            text_stream=iter(["partial"]),
+            get_final_message=lambda: (_ for _ in ()).throw(
+                RuntimeError(f"stream auth rejected {secret_tok}")
+            ),
+            current_message_snapshot=SimpleNamespace(
+                content=[],
+                model="claude-sonnet-5-5",
+                usage=SimpleNamespace(input_tokens=10, output_tokens=2),
+            ),
+        )
+
+    sdk = SimpleNamespace(messages=SimpleNamespace(create=_fail_create, stream=_fail_stream))
+    client = ClaudeClient(secret_tok, client_factory=lambda _k: sdk, max_retries=0)
+    assert secret_tok not in str(vars(client))
+
+    with pytest.raises(LLMError) as complete_exc:
+        client.complete([{"role": "user", "content": "hi"}], model="claude-sonnet-5-5")
+    assert complete_exc.value.__cause__ is None
+    assert complete_exc.value.__context__ is None
+    assert secret_tok not in "".join(traceback.format_exception(complete_exc.value))
+
+    stream = client.stream([{"role": "user", "content": "hi"}], model="claude-sonnet-5-5")
+    assert next(stream) == "partial"
+    with pytest.raises(LLMError) as stream_exc:
+        next(stream)
+    assert stream_exc.value.__cause__ is None
+    assert stream_exc.value.__context__ is None
+    assert secret_tok not in "".join(traceback.format_exception(stream_exc.value))
+
+
+# --- 5. Zero cross-provider fallback ------------------------------------------------------------
 
 
 def test_zero_cross_provider_fallback() -> None:
     def _fail(_sid: str, _region: str | None) -> str:
         raise AssertionError("AWS must not be called for another provider's secret")
 
-    # Anthropic + Gemini configured, OpenAI missing -> OpenAI fails, no cross-provider fallback.
-    only_non_openai = Settings(
+    # Anthropic configured, OpenAI missing -> OpenAI fails, no cross-provider fallback.
+    only_anthropic = Settings(
         _env_file=None,
         llm_provider="openai",
         anthropic_api_key="fake-ambient-key",
         anthropic_secret_id="optin/anthropic",
-        gemini_api_key="fake-gemini-key",
-        gemini_secret_id="optin/gemini",
     )  # type: ignore[call-arg]
     with pytest.raises(RuntimeError, match="OPENAI_API_KEY"):
-        only_non_openai.resolve_openai_api_key(fetch=_fail)
+        only_anthropic.resolve_openai_api_key(fetch=_fail)
 
-    # OpenAI configured, Gemini missing -> Gemini must fail.
+    # OpenAI configured, Anthropic missing -> Anthropic fails.
     only_openai = Settings(
-        _env_file=None,
-        llm_provider="gemini",
-        openai_api_key="fake-ambient-key",
-        openai_secret_id="optin/openai",
-    )  # type: ignore[call-arg]
-    with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
-        only_openai.resolve_gemini_api_key(fetch=_fail)
-
-    # OpenAI + Gemini configured, Anthropic missing -> Anthropic must fail.
-    only_non_anthropic = Settings(
         _env_file=None,
         llm_provider="anthropic",
         openai_api_key="fake-ambient-key",
-        gemini_api_key="fake-gemini-key",
+        openai_secret_id="optin/openai",
     )  # type: ignore[call-arg]
     with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY"):
-        only_non_anthropic.resolve_api_key(fetch=_fail)
+        only_openai.resolve_api_key(fetch=_fail)
 
 
-# --- 5. Keyless offline preset & OFFLINE=true env support + compose_pre end-to-end --------------
+# --- 6. Keyless offline preset & OFFLINE=true env support + compose_pre end-to-end --------------
 
 
 def test_settings_offline_preset_and_env_var_run_compose_pre_end_to_end(
@@ -327,7 +470,6 @@ def test_settings_offline_preset_and_env_var_run_compose_pre_end_to_end(
     assert offline.max_input_chars == 256
     assert offline.anthropic_secret_id is None
     assert offline.openai_secret_id is None
-    assert offline.gemini_secret_id is None
 
     # Offline settings never probe AWS when resolve_api_key is accidentally invoked.
     def _fail(_sid: str, _region: str | None) -> str:
@@ -367,92 +509,106 @@ def test_settings_offline_preset_and_env_var_run_compose_pre_end_to_end(
     assert fake_llm.calls == []
 
 
-# --- 6. Whitespace env-key fail-fast & strict cross-provider JSON secret rejection --------------
+# --- 7. Blank/whitespace .env vars treated as unset & strict JSON secret parsing ----------------
 
 
 @pytest.mark.parametrize(
-    ("provider", "env_var", "raw_value", "secret_field", "expected_label"),
+    ("provider", "env_var", "secret_env_var", "secret_field", "secret_id"),
     [
-        ("gemini", "GEMINI_API_KEY", "   ", "gemini_secret_id", "Gemini"),
-        ("openai", "OPENAI_API_KEY", " ", "openai_secret_id", "OpenAI"),
-        ("anthropic", "ANTHROPIC_API_KEY", "", "anthropic_secret_id", "Anthropic"),
+        (
+            "anthropic",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_SECRET_ID",
+            "anthropic_secret_id",
+            "ai-blog/anthropic-api-key",
+        ),
+        (
+            "openai",
+            "OPENAI_API_KEY",
+            "OPENAI_SECRET_ID",
+            "openai_secret_id",
+            "ai-blog/openai-api-key",
+        ),
     ],
 )
-def test_whitespace_env_key_fails_fast_without_probing_aws(
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_blank_env_key_treated_as_unset(
     monkeypatch: pytest.MonkeyPatch,
     provider: Any,
     env_var: str,
-    raw_value: str,
+    secret_env_var: str,
     secret_field: str,
-    expected_label: str,
+    secret_id: str,
+    blank: str,
 ) -> None:
     def _fail(_sid: str, _region: str | None) -> str:
-        raise AssertionError("AWS Secrets Manager must not be probed when env key is whitespace")
+        raise AssertionError("AWS Secrets Manager must not be probed")
 
-    monkeypatch.setenv(env_var, raw_value)
-    for source in ("env_first", "env_only"):
-        settings = Settings(
-            _env_file=None,
-            llm_provider=provider,
-            credential_source=source,
-            **{secret_field: f"optin/{provider}"},
-        )  # type: ignore[call-arg]
-        with pytest.raises(RuntimeError, match=f"{expected_label} API key.*empty"):
-            settings.resolve_api_key(fetch=_fail)
+    monkeypatch.setenv(env_var, blank)
 
-    # Also verify explicit whitespace field value fails fast without probing AWS.
-    monkeypatch.delenv(env_var, raising=False)
-    field_name = env_var.lower()
-    explicit = Settings(
-        _env_file=None,
-        llm_provider=provider,
-        **{field_name: raw_value, secret_field: f"optin/{provider}"},
-    )  # type: ignore[call-arg]
-    with pytest.raises(RuntimeError, match=f"{expected_label} API key.*empty"):
-        explicit.resolve_api_key(fetch=_fail)
+    # 1. Blank env key + explicit *_SECRET_ID under default env_first -> resolves via AWS secret.
+    monkeypatch.setenv(secret_env_var, secret_id)
+    seen: list[str] = []
+
+    def _fetch(sid: str, _region: str | None) -> str:
+        seen.append(sid)
+        return "fake-aws-key"
+
+    with_secret = Settings(_env_file=None, llm_provider=provider)  # type: ignore[call-arg]
+    assert with_secret.resolve_api_key(fetch=_fetch) == "fake-aws-key"
+    assert seen == [secret_id]
+
+    # 2. Blank env key + explicit *_SECRET_ID under env_only -> env_only error, zero AWS probe.
+    env_only = Settings(_env_file=None, llm_provider=provider, credential_source="env_only")  # type: ignore[call-arg]
+    with pytest.raises(RuntimeError, match="env_only") as env_only_exc:
+        env_only.resolve_api_key(fetch=_fail)
+    assert env_var in str(env_only_exc.value)
+    assert "SECRET_ID" not in str(env_only_exc.value)
+
+    # 3. Blank env key + no *_SECRET_ID (or blank *_SECRET_ID) -> missing-credentials error, no AWS.
+    monkeypatch.setenv(secret_env_var, blank)
+    without_secret = Settings(_env_file=None, llm_provider=provider)  # type: ignore[call-arg]
+    assert getattr(without_secret, secret_field) is None
+    with pytest.raises(RuntimeError, match=env_var) as missing_exc:
+        without_secret.resolve_api_key(fetch=_fail)
+    assert "Settings.offline()" in str(missing_exc.value)
+
+    # 4. Actual empty/whitespace secret returned by AWS Secrets Manager still raises RuntimeError.
+    monkeypatch.setenv(secret_env_var, secret_id)
+    aws_settings = Settings(_env_file=None, llm_provider=provider)  # type: ignore[call-arg]
+    for empty_payload in ("", "  \n", json.dumps({env_var: ""})):
+        with pytest.raises(RuntimeError, match="empty"):
+            aws_settings.resolve_api_key(fetch=lambda _sid, _reg, p=empty_payload: p)
 
 
 def test_json_secret_rejects_cross_provider_keys_and_malformed_json() -> None:
-    # Cross-provider JSON payload must be rejected when resolving Gemini.
-    gem_settings = Settings(
-        _env_file=None,
-        llm_provider="gemini",
-        gemini_secret_id="optin/gemini",
-    )  # type: ignore[call-arg]
-    with pytest.raises(RuntimeError, match="Gemini API key not found in JSON secret"):
-        gem_settings.resolve_api_key(
-            fetch=lambda _sid, _reg: json.dumps({"ANTHROPIC_API_KEY": "fake-ant-key"})
-        )
-    with pytest.raises(RuntimeError, match="Gemini API key not found in JSON secret"):
-        gem_settings.resolve_api_key(
-            fetch=lambda _sid, _reg: json.dumps({"OPENAI_API_KEY": "fake-oai-key"})
-        )
-
-    # Cross-provider JSON payload must also be rejected for OpenAI and Anthropic.
     oai_settings = Settings(
         _env_file=None,
         llm_provider="openai",
         openai_secret_id="optin/openai",
     )  # type: ignore[call-arg]
-    with pytest.raises(RuntimeError, match="OpenAI API key not found in JSON secret"):
-        oai_settings.resolve_api_key(
-            fetch=lambda _sid, _reg: json.dumps({"gemini_api_key": "fake-gem-key"})
-        )
-
     anth_settings = Settings(
         _env_file=None,
         llm_provider="anthropic",
         anthropic_secret_id="optin/anthropic",
     )  # type: ignore[call-arg]
-    with pytest.raises(RuntimeError, match="Anthropic API key not found in JSON secret"):
-        anth_settings.resolve_api_key(
-            fetch=lambda _sid, _reg: json.dumps({"OPENAI_API_KEY": "fake-oai-key"})
-        )
 
-    # Malformed JSON must fail cleanly without leaking the raw secret text.
+    for bad_key in ("ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "gemini_api_key"):
+        with pytest.raises(RuntimeError, match="OpenAI API key not found in JSON secret"):
+            oai_settings.resolve_api_key(
+                fetch=lambda _sid, _reg, k=bad_key: json.dumps({k: "fake-other-key"})
+            )
+
+    for bad_key in ("OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "google_api_key"):
+        with pytest.raises(RuntimeError, match="Anthropic API key not found in JSON secret"):
+            anth_settings.resolve_api_key(
+                fetch=lambda _sid, _reg, k=bad_key: json.dumps({k: "fake-other-key"})
+            )
+
+    # Malformed JSON fails cleanly without leaking the raw secret text.
     malformed = "{bad-secret-payload"
-    with pytest.raises(RuntimeError, match="Gemini API key secret contains invalid JSON") as exc:
-        gem_settings.resolve_api_key(fetch=lambda _sid, _reg: malformed)
+    with pytest.raises(RuntimeError, match="Anthropic API key secret contains invalid JSON") as exc:
+        anth_settings.resolve_api_key(fetch=lambda _sid, _reg: malformed)
     assert malformed not in str(exc.value)
     assert "{bad" not in str(exc.value)
     assert exc.value.__cause__ is None
@@ -460,103 +616,14 @@ def test_json_secret_rejects_cross_provider_keys_and_malformed_json() -> None:
 
     # Matching provider key and generic single-key dict continue to work.
     assert (
-        gem_settings.resolve_api_key(
-            fetch=lambda _sid, _reg: json.dumps({"gemini_api_key": "fake-gem-secret"})
+        anth_settings.resolve_api_key(
+            fetch=lambda _sid, _reg: json.dumps({"anthropic_api_key": "fake-anth-secret"})
         )
-        == "fake-gem-secret"
+        == "fake-anth-secret"
     )
     assert (
-        gem_settings.resolve_api_key(
+        oai_settings.resolve_api_key(
             fetch=lambda _sid, _reg: json.dumps({"secret": "fake-generic-secret"})
         )
         == "fake-generic-secret"
     )
-
-
-# --- 7. Review findings F-03, F-05, and F-15(b) -------------------------------------------------
-
-
-def test_isolated_paid_runner_ignores_ambient_offline_region_and_caching_env(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("OFFLINE", "true")
-    monkeypatch.setenv("OFFLINE_MODE", "true")
-    monkeypatch.setenv("OPENAI_REGION", "eu-west-1")
-    monkeypatch.setenv("CACHE_ENABLED", "true")
-    monkeypatch.setenv("PROMPT_CACHING", "true")
-
-    seen: list[tuple[str, str | None]] = []
-
-    def _fetch(sid: str, region: str | None) -> str:
-        seen.append((sid, region))
-        return "fake-aws-secret"
-
-    runner = Settings.for_isolated_paid_runner(
-        provider="openai",
-        aws_region="us-east-1",
-        aws_secret_id="test/secret",
-    )
-    assert runner.offline_mode is False
-    assert runner.embedder != "hashing"
-    assert "advice" in runner.pre_hooks
-    assert "injection-llm" in runner.pre_hooks
-    assert runner.cache_enabled is False
-    assert runner.prompt_caching is False
-    assert runner.resolve_openai_api_key(fetch=_fetch) == "fake-aws-secret"
-    assert seen == [("test/secret", "us-east-1")]
-
-
-def test_claude_client_errors_sever_cause_and_context_without_secret_leak() -> None:
-    secret_tok = "sk-ant-secret-xyz"
-
-    def _fail_create(**_kwargs: Any) -> Any:
-        raise ValueError(f"upstream auth rejected {secret_tok}")
-
-    @contextmanager
-    def _fail_stream(**_kwargs: Any) -> Iterator[Any]:
-        yield SimpleNamespace(
-            text_stream=iter(["partial"]),
-            get_final_message=lambda: (_ for _ in ()).throw(
-                RuntimeError(f"stream auth rejected {secret_tok}")
-            ),
-            current_message_snapshot=SimpleNamespace(
-                content=[],
-                model="claude-sonnet-5-5",
-                usage=SimpleNamespace(input_tokens=10, output_tokens=2),
-            ),
-        )
-
-    sdk = SimpleNamespace(messages=SimpleNamespace(create=_fail_create, stream=_fail_stream))
-    client = ClaudeClient(secret_tok, client_factory=lambda _k: sdk, max_retries=0)
-
-    with pytest.raises(LLMError) as complete_exc:
-        client.complete([{"role": "user", "content": "hi"}], model="claude-sonnet-5-5")
-    assert complete_exc.value.__cause__ is None
-    assert complete_exc.value.__context__ is None
-    assert secret_tok not in "".join(traceback.format_exception(complete_exc.value))
-
-    stream = client.stream([{"role": "user", "content": "hi"}], model="claude-sonnet-5-5")
-    assert next(stream) == "partial"
-    with pytest.raises(LLMError) as stream_exc:
-        next(stream)
-    assert stream_exc.value.__cause__ is None
-    assert stream_exc.value.__context__ is None
-    assert secret_tok not in "".join(traceback.format_exception(stream_exc.value))
-
-
-@pytest.mark.parametrize("key_name", ["google_api_key", "GOOGLE_API_KEY"])
-def test_google_api_key_json_accepted_for_gemini_and_rejected_for_other_providers(
-    key_name: str,
-) -> None:
-    payload = json.dumps({key_name: "fake-gem-key"})
-
-    gem = Settings(_env_file=None, llm_provider="gemini", gemini_secret_id="optin/gemini")  # type: ignore[call-arg]
-    assert gem.resolve_gemini_api_key(fetch=lambda _sid, _reg: payload) == "fake-gem-key"
-
-    anth = Settings(_env_file=None, llm_provider="anthropic", anthropic_secret_id="optin/anth")  # type: ignore[call-arg]
-    with pytest.raises(RuntimeError, match="Anthropic API key not found in JSON secret"):
-        anth.resolve_api_key(fetch=lambda _sid, _reg: payload)
-
-    oai = Settings(_env_file=None, llm_provider="openai", openai_secret_id="optin/oai")  # type: ignore[call-arg]
-    with pytest.raises(RuntimeError, match="OpenAI API key not found in JSON secret"):
-        oai.resolve_openai_api_key(fetch=lambda _sid, _reg: payload)

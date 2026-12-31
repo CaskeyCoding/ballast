@@ -1,10 +1,10 @@
 """Single-sourced configuration: settings, the model registry, and tuned thresholds.
 
 Model ids, paths, and gate thresholds live here so nothing downstream hardcodes a literal.
-Credential resolution is env-first by default (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
-`GEMINI_API_KEY`). AWS Secrets Manager is probed only when explicitly opted in via a
-provider-specific `*_secret_id` (or `credential_source="aws_only"` for isolated paid runners).
-Keyless offline operation is available via `Settings.offline()` or `OFFLINE=true`.
+Credential resolution is env-first by default (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`). AWS
+Secrets Manager is probed only when explicitly opted in via a provider-specific `*_secret_id`
+(or `credential_source="aws_only"` for isolated paid runners). Keyless offline operation is
+available via `Settings.offline()` or `OFFLINE=true`.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import AliasChoices, BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from ballast.core.redact import redact
@@ -24,25 +24,22 @@ from ballast.core.redact import redact
 # (secret_id, region) -> secret value. Injectable so tests need no boto3 or network.
 SecretFetcher = Callable[[str, str | None], str]
 
-ProviderName = Literal["anthropic", "openai", "gemini"]
+ProviderName = Literal["anthropic", "openai"]
 CredentialSource = Literal["env_first", "env_only", "aws_only"]
 
 PROVIDER_ENV_VARS: dict[str, str] = {
     "anthropic": "ANTHROPIC_API_KEY",
     "openai": "OPENAI_API_KEY",
-    "gemini": "GEMINI_API_KEY",
 }
 
 PROVIDER_LABELS: dict[str, str] = {
     "anthropic": "Anthropic",
     "openai": "OpenAI",
-    "gemini": "Gemini",
 }
 
 PROVIDER_JSON_KEYS: dict[str, tuple[str, ...]] = {
     "anthropic": ("ANTHROPIC_API_KEY", "api_key", "anthropic_api_key"),
     "openai": ("OPENAI_API_KEY", "api_key", "openai_api_key"),
-    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY", "api_key", "gemini_api_key", "google_api_key"),
 }
 
 ALL_PROVIDER_JSON_KEYS: frozenset[str] = frozenset(
@@ -61,8 +58,13 @@ ALL_PROVIDER_JSON_KEYS: frozenset[str] = frozenset(
 PROVIDER_SECRET_ID_ENV_VARS: dict[str, str] = {
     "anthropic": "ANTHROPIC_SECRET_ID",
     "openai": "OPENAI_SECRET_ID",
-    "gemini": "GEMINI_SECRET_ID",
 }
+
+_ALL_PROVIDER_SECRET_ID_ENV_VARS: tuple[str, ...] = (
+    "ANTHROPIC_SECRET_ID",
+    "OPENAI_SECRET_ID",
+    "GEMINI_SECRET_ID",
+)
 
 ALL_PROVIDER_KEY_ENV_VARS: tuple[str, ...] = (
     "ANTHROPIC_API_KEY",
@@ -161,8 +163,9 @@ def isolated_runner_env(
 ) -> dict[str, str]:
     """Return a sanitized environment for an isolated paid runner.
 
-    Clears all ambient local provider keys and unrelated provider secret IDs so the subprocess
-    resolves strictly the intended provider-specific AWS secret.
+    Clears ambient local provider keys, unrelated secret IDs, and caching/model/budget overrides so
+    the subprocess resolves strictly the intended provider-specific AWS secret with default
+    uncached paid-run settings.
     """
     if provider not in PROVIDER_ENV_VARS:
         known = ", ".join(sorted(PROVIDER_ENV_VARS))
@@ -173,16 +176,26 @@ def isolated_runner_env(
     sanitized = dict(os.environ if env is None else env)
     for var in (
         *ALL_PROVIDER_KEY_ENV_VARS,
-        *PROVIDER_SECRET_ID_ENV_VARS.values(),
-        "OFFLINE",
+        *_ALL_PROVIDER_SECRET_ID_ENV_VARS,
         "OFFLINE_MODE",
+        "OPENAI_MODEL",
+        "RUN_BUDGET_USD",
+        "OPENAI_REGION",
     ):
         sanitized.pop(var, None)
     sanitized["LLM_PROVIDER"] = provider
     sanitized["CREDENTIAL_SOURCE"] = "aws_only"
     sanitized[PROVIDER_SECRET_ID_ENV_VARS[provider]] = secret_id.strip()
+    sanitized["OFFLINE"] = "false"
+    sanitized["PROMPT_CACHING"] = "false"
+    sanitized["CACHE_ENABLED"] = "false"
+    sanitized["EVAL_CACHE"] = "false"
     if aws_region is not None:
         sanitized["AWS_REGION"] = aws_region
+        if provider == "openai":
+            sanitized["OPENAI_REGION"] = aws_region
+    elif provider == "openai":
+        sanitized["OPENAI_REGION"] = "us-east-1"
     return sanitized
 
 
@@ -247,10 +260,8 @@ class Settings(BaseSettings):
     credential_source: CredentialSource = "env_first"
     anthropic_api_key: str | None = Field(default=None, repr=False, exclude=True)
     openai_api_key: str | None = Field(default=None, repr=False, exclude=True)
-    gemini_api_key: str | None = Field(default=None, repr=False, exclude=True)
     anthropic_secret_id: str | None = None
     openai_secret_id: str | None = None
-    gemini_secret_id: str | None = None
     aws_region: str | None = None
     openai_region: str = "us-east-1"
     openai_model: str | None = None  # one model for every role, instead of the defaults
@@ -294,6 +305,19 @@ class Settings(BaseSettings):
     pre_hooks: list[str] = ["size", "pii", "secrets", "injection", "advice", "injection-llm"]
     post_hooks: list[str] = ["schema", "policy"]
 
+    @field_validator(
+        "anthropic_api_key",
+        "openai_api_key",
+        "anthropic_secret_id",
+        "openai_secret_id",
+        mode="before",
+    )
+    @classmethod
+    def _blank_credential_as_none(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     def model_post_init(self, __context: Any) -> None:
         if self.offline_mode:
             if "embedder" not in self.model_fields_set:
@@ -304,7 +328,7 @@ class Settings(BaseSettings):
                 self.credential_source = "env_only"
 
     def _secret_values(self) -> tuple[str | None, ...]:
-        return (self.anthropic_api_key, self.openai_api_key, self.gemini_api_key)
+        return (self.anthropic_api_key, self.openai_api_key)
 
     def __repr__(self) -> str:
         return _scrub_secrets(super().__repr__(), self._secret_values())
@@ -323,10 +347,8 @@ class Settings(BaseSettings):
             "credential_source": "env_only",
             "anthropic_api_key": None,
             "openai_api_key": None,
-            "gemini_api_key": None,
             "anthropic_secret_id": None,
             "openai_secret_id": None,
-            "gemini_secret_id": None,
         }
         params.update(overrides)
         return cls(**params)
@@ -355,12 +377,13 @@ class Settings(BaseSettings):
             "offline_mode": False,
             "cache_enabled": False,
             "prompt_caching": False,
+            "eval_cache": False,
+            "openai_model": None,
+            "run_budget_usd": 1.0,
             "anthropic_api_key": None,
             "openai_api_key": None,
-            "gemini_api_key": None,
             "anthropic_secret_id": None,
             "openai_secret_id": None,
-            "gemini_secret_id": None,
             f"{provider}_secret_id": resolved_secret_id.strip(),
             "aws_region": aws_region,
             "openai_region": aws_region if aws_region is not None else "us-east-1",
@@ -392,14 +415,6 @@ class Settings(BaseSettings):
                 PROVIDER_ENV_VARS["openai"],
                 PROVIDER_SECRET_ID_ENV_VARS["openai"],
             )
-        if provider == "gemini":
-            return (
-                self.gemini_api_key,
-                self.gemini_secret_id,
-                self.aws_region,
-                PROVIDER_ENV_VARS["gemini"],
-                PROVIDER_SECRET_ID_ENV_VARS["gemini"],
-            )
         known = ", ".join(sorted(PROVIDER_ENV_VARS))
         raise ValueError(f"unknown provider {provider!r}; expected one of: {known}")
 
@@ -411,14 +426,14 @@ class Settings(BaseSettings):
     ) -> str:
         env_key, secret_id, region, env_var, secret_env_var = self._provider_fields(target)
         label = PROVIDER_LABELS[target]
-        secret_id_clean = secret_id.strip() if secret_id else None
+        env_key_clean = env_key.strip() if isinstance(env_key, str) and env_key.strip() else None
+        secret_id_clean = (
+            secret_id.strip() if isinstance(secret_id, str) and secret_id.strip() else None
+        )
 
         if self.credential_source in ("env_first", "env_only"):
-            if env_key is not None:
-                stripped_key = env_key.strip()
-                if not stripped_key:
-                    raise RuntimeError(f"{label} API key resolved to an empty value.")
-                return stripped_key
+            if env_key_clean is not None:
+                return env_key_clean
             if self.credential_source == "env_only":
                 raise RuntimeError(
                     f"no API key configured for provider {target!r} "
@@ -483,10 +498,6 @@ class Settings(BaseSettings):
     def resolve_openai_api_key(self, *, fetch: SecretFetcher | None = None) -> str:
         """Resolve the OpenAI API key without falling back to any other provider."""
         return self._resolve_provider_api_key("openai", fetch=fetch)
-
-    def resolve_gemini_api_key(self, *, fetch: SecretFetcher | None = None) -> str:
-        """Resolve the Gemini API key without falling back to any other provider."""
-        return self._resolve_provider_api_key("gemini", fetch=fetch)
 
 
 def load_thresholds(path: Path | None = None) -> dict[str, float]:

@@ -1,5 +1,6 @@
 """Shared runtime factories for the selected LLM provider."""
 
+from ballast.core.cache import CachingClient, ResponseCache
 from ballast.core.config import (
     DEFAULT_MODELS,
     OPENAI_DEFAULT_MODELS,
@@ -22,14 +23,30 @@ def _openai_models(settings: Settings) -> dict[str, str]:
 def create_client(settings: Settings) -> LLMClient:
     if settings.llm_provider == "openai":
         _openai_models(settings)  # reject a bad name before reading the key
-        return OpenAIClient(settings.resolve_openai_api_key())
-    key = settings.resolve_api_key()
-    if settings.prompt_caching:
-        return ClaudeClient(key, prompt_caching=True)
-    return ClaudeClient(key)
+        client: LLMClient = OpenAIClient(settings.resolve_openai_api_key())
+    elif settings.llm_provider == "anthropic":
+        key = settings.resolve_api_key(provider="anthropic")
+        client = (
+            ClaudeClient(key, prompt_caching=True) if settings.prompt_caching else ClaudeClient(key)
+        )
+    else:
+        raise ValueError(
+            f"unsupported llm_provider {settings.llm_provider!r}; expected 'anthropic' or 'openai'"
+        )
+    if settings.cache_enabled:
+        return CachingClient(
+            client,
+            ResponseCache.from_settings(settings),
+            provider=settings.llm_provider,
+        )
+    return client
 
 
 def create_registry(settings: Settings) -> ModelRegistry:
     if settings.llm_provider == "openai":
         return ModelRegistry(models=_openai_models(settings))
-    return ModelRegistry()
+    if settings.llm_provider == "anthropic":
+        return ModelRegistry()
+    raise ValueError(
+        f"unsupported llm_provider {settings.llm_provider!r}; expected 'anthropic' or 'openai'"
+    )

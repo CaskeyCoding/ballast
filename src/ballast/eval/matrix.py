@@ -106,7 +106,7 @@ def main() -> None:
                 f"matrix model {name!r} is incompatible with LLM_PROVIDER={settings.llm_provider}"
             )
     base_registry = create_registry(settings)
-    embedder = get_embedder(settings.embedder, model_name=settings.embed_model)
+    embedder = get_embedder(settings.embedder, model_name=settings.embed_model, settings=settings)
     store = get_store(settings.vector_store, chroma_dir=settings.chroma_dir)
     build_index(CORPUS_DIR, embedder, store=store)
     pairs = [(c.chunk_id, c.text) for c in chunk_corpus(CORPUS_DIR)]

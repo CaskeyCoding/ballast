@@ -515,10 +515,10 @@ def test_interrupted_stream_meters_partial_provider_cache_tokens() -> None:
     assert meter.spent_usd == pytest.approx(expected)
 
 
-# --- 4. PR #28 signature defaults & temperature compatibility -----------------------------------
+# --- 4. Signature defaults & temperature compatibility ------------------------------------------
 
 
-def test_pr28_signature_defaults_and_temperature_rules_intact() -> None:
+def test_signature_defaults_and_temperature_rules_intact() -> None:
     assert DEFAULT_MAX_TOKENS == 4096
     for fn in (
         LLMClient.complete,
@@ -541,3 +541,37 @@ def test_pr28_signature_defaults_and_temperature_rules_intact() -> None:
     assert _accepts_temperature("claude-sonnet-5-5") is False
     assert _accepts_temperature("claude-haiku-5-5") is False
     assert _accepts_temperature("claude-opus-4-8") is False
+
+
+def test_cache_write_and_read_tokens_accurately_enforced_against_dollar_cap() -> None:
+    # A call with 10,800 cache_creation_input_tokens + 150 plain input + 10 output on
+    # claude-sonnet-5-5 ($2.00/MTok base, $2.50/MTok write, $10.00/MTok output) costs:
+    #   (150 * 2.0 + 10,800 * 2.5 + 10 * 10.0) / 1e6 = $0.0274 (not $0.0004 without cache writes).
+    model = "claude-sonnet-5-5"
+    big_system = "s" * (512 * 4)
+    uncached_only = cost_usd(model, 150, 10)
+    full_cost = cost_usd(model, 150, 10, cache_creation_input_tokens=10_800)
+    assert uncached_only == pytest.approx(0.0004)
+    assert full_cost == pytest.approx(0.0274)
+
+    sdk = _SDK(
+        lambda _req: _raw(
+            "cached write reply",
+            model=model,
+            input_tokens=150,
+            output_tokens=10,
+            cache_creation_input_tokens=10_800,
+            cache_read_input_tokens=0,
+        )
+    )
+    meter, trace = CostMeter(cap_usd=0.02), Trace("dollar-cap-cache-write")
+    client = MeteredClient(_claude(sdk, prompt_caching=True), meter, trace)
+
+    client.complete(_ASK, model=model, system=big_system)
+    assert meter.spent_usd == pytest.approx(0.0274)
+    assert trace.total_cost_usd == pytest.approx(0.0274)
+
+    # Because full cache write spend ($0.0274) exceeded the $0.02 cap, the next call stops.
+    with pytest.raises(BudgetExceeded, match="run budget"):
+        client.complete(_ASK, model=model, system=big_system)
+    assert len(sdk.requests) == 1

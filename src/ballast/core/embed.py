@@ -215,16 +215,36 @@ class EmbeddingCache:
             self._store.popitem(last=False)
 
     def _load_into_store(self, path: Path) -> None:
-        raw_data = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            raw_data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            self._store.clear()
+            return
+        if not isinstance(raw_data, dict) or raw_data.get("version") != 1:
+            self._store.clear()
+            return
         now = self._clock()
-        if isinstance(raw_data, dict) and raw_data.get("version") == 1:
-            for item in raw_data.get("entries", []):
+        try:
+            entries = raw_data.get("entries", [])
+            if not isinstance(entries, list):
+                raise TypeError("entries must be a list")
+            for item in entries:
+                if not isinstance(item, dict):
+                    raise TypeError("invalid embedding cache entry")
                 key = str(item["key"])
                 created_at = float(item.get("created_at", now))
-                vec = np.asarray(item["vector"], dtype=np.float64)
+                raw_vec = item["vector"]
+                if not isinstance(raw_vec, list):
+                    raise TypeError("embedding vector must be a list")
+                vec = np.asarray(raw_vec, dtype=np.float64)
+                if vec.ndim != 1:
+                    raise ValueError("embedding vector must be 1-D")
                 entry = _EmbeddingEntry(vector=vec, created_at=created_at)
                 if not self._is_expired(entry, now):
                     self._store[key] = entry
+        except (KeyError, TypeError, ValueError):
+            self._store.clear()
+            return
         self._evict_if_needed()
 
     def get(self, key: str) -> Vector | None:
@@ -397,6 +417,7 @@ def get_embedder(
     *,
     model_name: str = "all-MiniLM-L6-v2",
     cache: EmbeddingCache | None = None,
+    settings: Settings | None = None,
 ) -> Embedder:
     """Factory: pick the embedder backend by name. `hashing` needs no torch."""
     base: Embedder
@@ -406,6 +427,9 @@ def get_embedder(
         base = SentenceTransformerEmbedder(model_name=model_name)
     else:
         raise ValueError(f"unknown embedder {name!r}; use 'sentence-transformers' or 'hashing'")
-    if cache is not None and cache.enabled:
-        return CachedEmbedder(base, cache)
+    resolved_cache = cache
+    if resolved_cache is None and settings is not None and settings.cache_enabled:
+        resolved_cache = EmbeddingCache.from_settings(settings)
+    if resolved_cache is not None and resolved_cache.enabled:
+        return CachedEmbedder(base, resolved_cache)
     return base

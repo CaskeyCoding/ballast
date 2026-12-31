@@ -132,11 +132,14 @@ def _accepts_temperature(model: str) -> bool:
     return _NO_TEMPERATURE.match(model) is None
 
 
-def _scrub_secret(text: str, secret: str) -> str:
-    cleaned = redact(text)
-    if secret and secret in cleaned:
-        cleaned = cleaned.replace(secret, "[REDACTED_SECRET]")
-    return cleaned
+def _make_secret_scrubber(secret: str) -> Callable[[str], str]:
+    def _scrub(text: str) -> str:
+        cleaned = redact(text)
+        if secret and secret in cleaned:
+            cleaned = cleaned.replace(secret, "[REDACTED_SECRET]")
+        return cleaned
+
+    return _scrub
 
 
 def _strip_cache_markers(message: Mapping[str, Any]) -> dict[str, Any]:
@@ -271,7 +274,7 @@ class ClaudeClient:
         sleep: Callable[[float], None] = time.sleep,
         prompt_caching: bool = False,
     ) -> None:
-        self._api_key = api_key
+        self._scrub = _make_secret_scrubber(api_key)
         self._max_retries = max_retries
         self._base_delay = base_delay
         self._sleep = sleep
@@ -347,7 +350,7 @@ class ClaudeClient:
                 resp = _parse_response(self._client.messages.create(**kwargs), model)
             except Exception as exc:  # noqa: BLE001 - classified just below
                 if not _is_transient(exc) or attempt == self._max_retries:
-                    detail = _scrub_secret(str(exc), self._api_key)
+                    detail = self._scrub(str(exc))
                     terminal_err = LLMError(f"completion failed for model {model!r}: {detail}")
                     break
                 self._sleep(self._base_delay * (2**attempt))
@@ -391,7 +394,7 @@ class ClaudeClient:
                 if not resp.text and streamed_parts:
                     resp = replace(resp, text="".join(streamed_parts))
         except Exception as exc:  # noqa: BLE001 - normalize to our typed error
-            detail = _scrub_secret(str(exc), self._api_key)
+            detail = self._scrub(str(exc))
             stream_err = LLMError(f"streaming failed for model {model!r}: {detail}")
             attach_partial(stream_err, partial_of(exc))
         if stream_err is not None:

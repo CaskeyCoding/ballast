@@ -766,7 +766,7 @@ def test_empty_text_errors_and_interrupted_streams_remain_excluded(
     assert interrupted.calls == 2
 
 
-# --- 7. Review findings F-10 and F-12 -----------------------------------------------------------
+# --- 7. Provider inference and corrupt/disabled disk cache handling -----------------------------
 
 
 def test_infer_provider_maps_known_client_class_names_without_provider_attr() -> None:
@@ -822,3 +822,111 @@ def test_disabled_caches_skip_disk_load_on_corrupt_files(tmp_path: Path) -> None
 
     assert len(rc_dir) == 0 and len(rc_path) == 0
     assert len(ec_dir) == 0 and len(ec_path) == 0
+
+
+@pytest.mark.parametrize(
+    "bad_payload",
+    [
+        "{not valid json",
+        "[]",
+        '{"version": 2, "entries": "not-a-list"}',
+        '{"version": 2, "entries": [{"bad": "entry"}]}',
+        '{"version": 1, "entries": [{"key": "k", "vector": "not-numbers"}]}',
+        '{"legacy_key": "not-a-dict"}',
+    ],
+)
+def test_corrupt_disk_cache_files_load_as_empty_without_crashing(
+    tmp_path: Path, bad_payload: str
+) -> None:
+    llm_file = tmp_path / "llm_cache.json"
+    emb_file = tmp_path / "embed_cache.json"
+    llm_file.write_text(bad_payload, encoding="utf-8")
+    emb_file.write_text(bad_payload, encoding="utf-8")
+
+    # Both constructor auto-load and explicit .load() must recover as empty without raising.
+    rc = ResponseCache(cache_dir=tmp_path, enabled=True)
+    rc_loaded = ResponseCache.load(llm_file, enabled=True)
+    ec = EmbeddingCache(cache_dir=tmp_path, enabled=True)
+    ec_loaded = EmbeddingCache.load(emb_file, enabled=True)
+
+    assert len(rc) == 0 and len(rc_loaded) == 0
+    assert len(ec) == 0 and len(ec_loaded) == 0
+
+    # Subsequent writes overwrite the corrupt file cleanly.
+    rc.put("ok", LLMResponse("recovered", "claude-sonnet-5-5", 10, 5, "end_turn"))
+    assert ResponseCache(cache_dir=tmp_path, enabled=True).get("ok") == LLMResponse(
+        "recovered", "claude-sonnet-5-5", 10, 5, "end_turn"
+    )
+    ec.put("ok", np.array([1.0, 0.0], dtype=np.float64))
+    reopened_vec = EmbeddingCache(cache_dir=tmp_path, enabled=True).get("ok")
+    assert reopened_vec is not None
+    assert np.allclose(reopened_vec, np.array([1.0, 0.0], dtype=np.float64))
+
+
+def test_cache_enabled_wires_runtime_client_and_embedder_factories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ballast.core import providers
+    from ballast.core.llm import LLMClient, StreamingClient
+    from ballast.core.openai_client import OpenAIClient
+
+    # Default CACHE_ENABLED=false keeps create_client and get_embedder unwrapped.
+    default_anth = Settings(_env_file=None, anthropic_api_key="test-ant")  # type: ignore[call-arg]
+    assert default_anth.cache_enabled is False
+    raw_anth_fake = FakeLLMClient(["first"])
+    monkeypatch.setattr(providers, "ClaudeClient", lambda _k, **_kw: raw_anth_fake)
+    assert providers.create_client(default_anth) is raw_anth_fake
+    assert isinstance(get_embedder("hashing", settings=default_anth), HashingEmbedder)
+
+    # Opt-in CACHE_ENABLED=true wraps create_client in CachingClient and bills $0 on hits.
+    cached_anth_settings = Settings(
+        _env_file=None,
+        anthropic_api_key="test-ant",
+        cache_enabled=True,
+        cache_dir=tmp_path,
+    )  # type: ignore[call-arg]
+    cached_client = providers.create_client(cached_anth_settings)
+    assert isinstance(cached_client, CachingClient)
+    assert isinstance(cached_client, LLMClient)
+    assert isinstance(cached_client, StreamingClient)
+    assert cached_client.provider == "anthropic"
+
+    meter, trace = CostMeter(cap_usd=1.0), Trace("factory-cache")
+    metered = MeteredClient(cached_client, meter, trace)
+    msgs = [{"role": "user", "content": "What is compounding?"}]
+    r1 = metered.complete(msgs, model="claude-sonnet-5-5")
+    spent = meter.spent_usd
+    r2 = metered.complete(msgs, model="claude-sonnet-5-5")
+    assert r1.cached is False and r2.cached is True
+    assert r2 == r1
+    assert meter.spent_usd == pytest.approx(spent)
+    assert trace.calls[1].cached is True and trace.calls[1].cost_usd == 0.0
+    assert (tmp_path / "llm_cache.json").is_file()
+
+    # OpenAI also wraps when cache_enabled=True and stays unwrapped when False.
+    default_oai = Settings(
+        _env_file=None,
+        llm_provider="openai",
+        openai_api_key="test-oai",
+    )  # type: ignore[call-arg]
+    assert isinstance(providers.create_client(default_oai), OpenAIClient)
+
+    cached_oai_settings = Settings(
+        _env_file=None,
+        llm_provider="openai",
+        openai_api_key="test-oai",
+        cache_enabled=True,
+        cache_dir=tmp_path,
+    )  # type: ignore[call-arg]
+    cached_oai = providers.create_client(cached_oai_settings)
+    assert isinstance(cached_oai, CachingClient)
+    assert cached_oai.provider == "openai"
+
+    # Embedder factory wraps in CachedEmbedder when settings.cache_enabled is True.
+    wrapped_emb = get_embedder("hashing", settings=cached_anth_settings)
+    assert isinstance(wrapped_emb, CachedEmbedder)
+    v1 = wrapped_emb.embed("diversification")
+    v2 = wrapped_emb.embed("diversification")
+    assert np.allclose(v1, v2)
+    assert wrapped_emb.misses == 1 and wrapped_emb.hits == 1
+    assert (tmp_path / "embed_cache.json").is_file()

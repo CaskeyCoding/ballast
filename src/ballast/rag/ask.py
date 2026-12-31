@@ -1,8 +1,9 @@
 """`make ask` / `python -m ballast.rag.ask "question"`: the full stack, gateway + RAG.
 
-Wires the selected provider through MeteredClient with credentials from Secrets Manager,
-an in-process corpus index, the self-healing RAG graph, and the guardrails gateway.
-Prints the guardrail audit, the cited answer, and cost.
+Wires the selected provider through MeteredClient with env-first credentials (`ANTHROPIC_API_KEY`
+or `OPENAI_API_KEY`; AWS Secrets Manager is queried only when `ANTHROPIC_SECRET_ID` or
+`OPENAI_SECRET_ID` is explicitly set), an in-process corpus index, the self-healing RAG graph,
+and the guardrails gateway. Prints the guardrail audit, the cited answer, and cost.
 `--show-trace` dumps the RAG run trace.
 """
 
@@ -38,7 +39,7 @@ def build_gateway(
     registry = create_registry(settings)
     base = base_client if base_client is not None else create_client(settings)
     client = MeteredClient(base, CostMeter(settings.run_budget_usd), trace)
-    embedder = get_embedder(settings.embedder, model_name=settings.embed_model)
+    embedder = get_embedder(settings.embedder, model_name=settings.embed_model, settings=settings)
     store = get_store(settings.vector_store, chroma_dir=settings.chroma_dir)
     build_index(CORPUS_DIR, embedder, store=store)
     pairs = [(c.chunk_id, c.text) for c in chunk_corpus(CORPUS_DIR)]

@@ -4,7 +4,8 @@ A runnable tour of the self-healing RAG stack. It indexes the seed corpus, asks 
 the same pipeline `make ask` uses, and prints the run trace so a reader can see each step: how many
 chunks were indexed, the cited answer, and the node-by-node flow with cost and tokens.
 
-Run it for real (uses the key from Secrets Manager):
+Run it for real (set ANTHROPIC_API_KEY / OPENAI_API_KEY, or opt into AWS Secrets Manager with
+ANTHROPIC_SECRET_ID / OPENAI_SECRET_ID):
     python examples/walkthrough.py
     python examples/walkthrough.py "how should I think about diversification"
 
@@ -17,11 +18,12 @@ from __future__ import annotations
 import argparse
 import sys
 
-from ballast.core.config import ModelRegistry, Settings
+from ballast.core.config import Settings
 from ballast.core.cost import CostMeter
 from ballast.core.embed import get_embedder
 from ballast.core.ingest import CORPUS_DIR, build_index, chunk_corpus
 from ballast.core.llm import LLMClient
+from ballast.core.providers import create_client, create_registry
 from ballast.core.store import get_store
 from ballast.core.trace import MeteredClient, Trace
 from ballast.obs.viewer import render_trace
@@ -40,10 +42,8 @@ def run_walkthrough(
     settings = settings or Settings()
     trace = Trace(run_id="walkthrough")
 
-    if client is None:  # real run: the key is resolved from Secrets Manager, never read from disk
-        from ballast.core.llm import ClaudeClient
-
-        client = ClaudeClient(settings.resolve_api_key())
+    if client is None:  # real run: resolve selected provider client via env-first or AWS opt-in
+        client = create_client(settings)
     metered = MeteredClient(client, CostMeter(settings.run_budget_usd), trace)
 
     print("=" * 70)
@@ -51,15 +51,17 @@ def run_walkthrough(
     print("=" * 70)
 
     # Step 1: ingest. Chunk the corpus and build the in-memory index the retriever searches.
-    embedder = get_embedder(settings.embedder, model_name=settings.embed_model)
+    embedder = get_embedder(settings.embedder, model_name=settings.embed_model, settings=settings)
     store = get_store(settings.vector_store, chroma_dir=settings.chroma_dir)
     build_index(CORPUS_DIR, embedder, store=store)
     pairs = [(c.chunk_id, c.text) for c in chunk_corpus(CORPUS_DIR)]
-    print(f"\n[1/3] ingest: indexed {len(pairs)} chunks from {CORPUS_DIR.name}/ "
-          f"using the {settings.embedder} embedder and the {settings.vector_store} store.")
+    print(
+        f"\n[1/3] ingest: indexed {len(pairs)} chunks from {CORPUS_DIR.name}/ "
+        f"using the {settings.embedder} embedder and the {settings.vector_store} store."
+    )
 
     # Step 2: ask. The self-healing graph retrieves, grades, generates, and critiques the answer.
-    registry = ModelRegistry()
+    registry = create_registry(settings)
     graph = build_pipeline(
         settings, metered, registry, trace, store=store, embedder=embedder, chunks=pairs
     )
