@@ -144,10 +144,11 @@ def test_build_gateway_out_of_range_citation_marker_is_abstained() -> None:
     assert resp.provenance.answer_accepted is False
     prov_audits = [a for a in resp.audit if a.stage == "provenance"]
     assert any("invalid_citation" in a.rule for a in prov_audits)
-    # Audit reason must not leak corpus text or host filesystem paths.
+    # Audit reason must not leak corpus text or filesystem paths.
     for entry in prov_audits:
-        assert "C:\\" not in entry.reason
-        assert "/Users/" not in entry.reason
+        assert "\\" not in entry.reason
+        assert "/" not in entry.reason
+        assert "Bonds are loans" not in entry.reason
 
 
 def test_build_gateway_uncited_answer_without_markers_is_abstained() -> None:
