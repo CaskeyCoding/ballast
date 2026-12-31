@@ -24,7 +24,7 @@ from ballast.gateway.types import (
     ProvenanceEnvelope,
     Request,
 )
-from ballast.rag.ask import build_gateway
+from ballast.rag.ask import answer_from_rag_result, build_gateway
 
 _INDEX = CorpusIndex.from_corpus_dir(DEFAULT_CORPUS_DIR)
 _REAL_CHUNKS = sorted(_INDEX.chunk_ids)
@@ -687,3 +687,86 @@ def test_blocked_output_policy_guard_sets_abstained_provenance() -> None:
     assert resp_out.provenance.grade == EpistemicGrade.ABSTAINED
     assert resp_out.provenance.confidence == 0.0
     assert resp_out.provenance.answer_accepted is False
+
+
+@pytest.mark.parametrize("turn2_mode", ["abstain_fallback", "uncited_text"])
+def test_saved_conversation_two_turns_do_not_leak_turn1_critic_or_sources(
+    turn2_mode: str,
+) -> None:
+    """Turn 1 CITED_FACT must not leak its critic verdict or sources into Turn 2."""
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from ballast.core.config import ModelRegistry
+    from ballast.core.embed import HashingEmbedder
+    from ballast.core.ingest import CORPUS_DIR, build_index, chunk_corpus
+    from ballast.rag.pipeline import build_pipeline
+
+    settings = _offline_settings()
+    embedder = HashingEmbedder()
+    store = build_index(CORPUS_DIR, embedder)
+    loaded = chunk_corpus(CORPUS_DIR)
+    pairs = [(c.chunk_id, c.text) for c in loaded]
+    active_index = CorpusIndex.from_texts({c.chunk_id: c.text for c in loaded})
+
+    turn1_replies = [
+        '{"relevant_indices": [0]}',
+        "Diversification spreads risk across holdings [1].",
+        '{"grounded": true, "relevant": true, "reason": "supported by source 1"}',
+    ]
+    if turn2_mode == "abstain_fallback":
+        # Turn 2 finds no relevant sources across retries and routes to fallback_node.
+        turn2_replies = [
+            '{"relevant_indices": []}',
+            "rewritten unknown query",
+            '{"relevant_indices": []}',
+            "rewritten unknown query 2",
+            '{"relevant_indices": []}',
+        ]
+    else:
+        # Turn 2 produces an uncited answer with zero [n] markers.
+        turn2_replies = [
+            '{"relevant_indices": [0]}',
+            "Bonds are loans.",
+            '{"grounded": true, "relevant": true, "reason": "ok"}',
+        ]
+
+    client = FakeLLMClient([*turn1_replies, *turn2_replies])
+    trace = Trace("saved-convo-prov")
+    saver = InMemorySaver()
+    graph = build_pipeline(
+        settings,
+        client,
+        ModelRegistry(),
+        trace,
+        store=store,
+        embedder=embedder,
+        chunks=pairs,
+        checkpointer=saver,
+    )
+    thread_cfg = {"configurable": {"thread_id": f"prov-thread-{turn2_mode}"}}
+
+    def _handler(question: str, correction: str | None) -> Answer:
+        result = graph.invoke(
+            {"question": question, "correction": correction or "", "retries": 0},
+            config=thread_cfg,
+        )
+        return answer_from_rag_result(result)
+
+    gw = Gateway(_handler, corpus_index=active_index, include_provenance=True)
+
+    resp1 = gw.process("Why does diversification reduce risk?")
+    assert resp1.blocked is False
+    assert resp1.provenance is not None
+    assert resp1.provenance.grade == EpistemicGrade.CITED_FACT
+    assert resp1.provenance.confidence == 1.0
+    assert resp1.provenance.answer_accepted is True
+    assert len(resp1.provenance.cited_chunk_ids) == 1
+
+    resp2 = gw.process("What about an unrelated topic?")
+    assert resp2.blocked is False
+    assert resp2.provenance is not None
+    assert resp2.provenance.grade == EpistemicGrade.ABSTAINED
+    assert resp2.provenance.confidence == 0.0
+    assert resp2.provenance.cited_chunk_ids == ()
+    assert resp2.provenance.answer_accepted is False
+    assert resp2.provenance.matches_output(resp2.answer.text) is False

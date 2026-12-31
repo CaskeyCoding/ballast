@@ -12,7 +12,9 @@ from __future__ import annotations
 import argparse
 import json
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from ballast.core.config import Settings
 from ballast.core.cost import BudgetExceeded, CostMeter
@@ -29,6 +31,25 @@ from ballast.gateway.gateway import Gateway
 from ballast.gateway.types import Answer
 from ballast.obs.store import save_trace
 from ballast.rag.pipeline import build_pipeline
+
+
+def answer_from_rag_result(result: Mapping[str, Any]) -> Answer:
+    """Build a Gateway `Answer` carrying supplied source IDs and critic verdict from RAG state."""
+    docs = result.get("documents", [])
+    supplied = tuple(d.chunk.chunk_id for d in docs)
+    grounded = result.get("grounded")
+    relevant = result.get("relevant")
+    failed = bool(result.get("failed", False))
+    answer_text = str(result.get("answer", ""))
+    critic_supported = bool(grounded is True and relevant is True and not failed)
+    abstained = failed or answer_text.strip() == INSUFFICIENT or not critic_supported
+    return Answer(
+        text=answer_text,
+        citations=list(result.get("citations", [])),
+        supplied_chunk_ids=supplied,
+        critic_supported=critic_supported,
+        abstained=abstained,
+    )
 
 
 def build_gateway(
@@ -56,21 +77,7 @@ def build_gateway(
 
     def handler(question: str, correction: str | None) -> Answer:
         result = graph.invoke({"question": question, "correction": correction or "", "retries": 0})
-        docs = result.get("documents", [])
-        supplied = tuple(d.chunk.chunk_id for d in docs)
-        grounded = result.get("grounded")
-        relevant = result.get("relevant")
-        failed = bool(result.get("failed", False))
-        answer_text = result["answer"]
-        critic_supported = bool(grounded is True and relevant is True and not failed)
-        abstained = failed or answer_text.strip() == INSUFFICIENT or not critic_supported
-        return Answer(
-            text=answer_text,
-            citations=result.get("citations", []),
-            supplied_chunk_ids=supplied,
-            critic_supported=critic_supported,
-            abstained=abstained,
-        )
+        return answer_from_rag_result(result)
 
     ctx = HookContext(client, registry, settings)
     return Gateway(
