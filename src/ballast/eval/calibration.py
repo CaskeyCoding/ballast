@@ -57,7 +57,7 @@ def main() -> None:
     from ballast.core.trace import MeteredClient, Trace
     from ballast.eval.metrics.faithfulness import faithfulness_score
 
-    settings = Settings()
+    settings = Settings().model_copy(update={"cache_enabled": False})
     registry = create_registry(settings)
     judge_client = MeteredClient(
         create_client(settings), CostMeter(settings.run_budget_usd), Trace("cal")

@@ -56,7 +56,7 @@ def main() -> None:
     parser.add_argument("--category", default=None, help="run only records in this category")
     args = parser.parse_args()
 
-    settings = Settings()
+    settings = Settings().model_copy(update={"cache_enabled": False})
     registry = create_registry(settings)
     embedder = get_embedder(settings.embedder, model_name=settings.embed_model, settings=settings)
     store = get_store(settings.vector_store, chroma_dir=settings.chroma_dir)

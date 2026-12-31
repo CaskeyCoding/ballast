@@ -74,6 +74,16 @@ ALL_PROVIDER_KEY_ENV_VARS: tuple[str, ...] = (
 )
 
 OFFLINE_PRE_HOOKS: tuple[str, ...] = ("size", "pii", "secrets", "injection")
+DEFAULT_PRE_HOOKS: tuple[str, ...] = (
+    "size",
+    "pii",
+    "secrets",
+    "injection",
+    "advice",
+    "injection-llm",
+)
+DEFAULT_POST_HOOKS: tuple[str, ...] = ("schema", "policy")
+DEFAULT_RUN_BUDGET_USD: float = 1.0
 
 _secret_cache: dict[tuple[str, str | None], str] = {}
 
@@ -163,9 +173,9 @@ def isolated_runner_env(
 ) -> dict[str, str]:
     """Return a sanitized environment for an isolated paid runner.
 
-    Clears ambient local provider keys, unrelated secret IDs, and caching/model/budget overrides so
-    the subprocess resolves strictly the intended provider-specific AWS secret with default
-    uncached paid-run settings.
+    Clears stray provider keys and explicitly pins every `.env`-loadable `Settings` field to its
+    default paid-runner value so neither ambient environment variables nor a `.env` file in the
+    working directory can inject local keys, caching flags, model overrides, or altered budgets.
     """
     if provider not in PROVIDER_ENV_VARS:
         known = ", ".join(sorted(PROVIDER_ENV_VARS))
@@ -174,28 +184,47 @@ def isolated_runner_env(
         raise ValueError("isolated_runner_env requires a non-empty provider-specific secret_id")
 
     sanitized = dict(os.environ if env is None else env)
-    for var in (
-        *ALL_PROVIDER_KEY_ENV_VARS,
-        *_ALL_PROVIDER_SECRET_ID_ENV_VARS,
-        "OFFLINE_MODE",
-        "OPENAI_MODEL",
-        "RUN_BUDGET_USD",
-        "OPENAI_REGION",
-    ):
+    for var in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GEMINI_SECRET_ID"):
         sanitized.pop(var, None)
-    sanitized["LLM_PROVIDER"] = provider
-    sanitized["CREDENTIAL_SOURCE"] = "aws_only"
-    sanitized[PROVIDER_SECRET_ID_ENV_VARS[provider]] = secret_id.strip()
-    sanitized["OFFLINE"] = "false"
-    sanitized["PROMPT_CACHING"] = "false"
-    sanitized["CACHE_ENABLED"] = "false"
-    sanitized["EVAL_CACHE"] = "false"
-    if aws_region is not None:
-        sanitized["AWS_REGION"] = aws_region
-        if provider == "openai":
-            sanitized["OPENAI_REGION"] = aws_region
-    elif provider == "openai":
-        sanitized["OPENAI_REGION"] = "us-east-1"
+
+    sanitized.update(
+        {
+            "LLM_PROVIDER": provider,
+            "CREDENTIAL_SOURCE": "aws_only",
+            "ANTHROPIC_API_KEY": "",
+            "OPENAI_API_KEY": "",
+            "ANTHROPIC_SECRET_ID": secret_id.strip() if provider == "anthropic" else "",
+            "OPENAI_SECRET_ID": secret_id.strip() if provider == "openai" else "",
+            "AWS_REGION": aws_region if aws_region is not None else "",
+            "OPENAI_REGION": aws_region if aws_region is not None else "us-east-1",
+            "OPENAI_MODEL": "",
+            "OFFLINE": "false",
+            "OFFLINE_MODE": "false",
+            "PROMPT_CACHING": "false",
+            "CACHE_ENABLED": "false",
+            "CACHE_DIR": ".ballast_cache",
+            "CACHE_TTL_SECONDS": "",
+            "CACHE_MAX_ENTRIES": "1024",
+            "CHROMA_DIR": ".chroma",
+            "RUN_BUDGET_USD": str(DEFAULT_RUN_BUDGET_USD),
+            "EMBEDDER": "sentence-transformers",
+            "EMBED_MODEL": "all-MiniLM-L6-v2",
+            "VECTOR_STORE": "memory",
+            "RETRIEVAL": "vector",
+            "RETRIEVAL_BUDGET_TOKENS": "550",
+            "RETRIEVAL_POOL": "24",
+            "RERANK": "false",
+            "QUERY_TRANSFORM": "none",
+            "MAX_RETRIES": "2",
+            "CONTEXT_BUDGET_TOKENS": "6000",
+            "GENERATION_PROMPT": "default",
+            "EVAL_CACHE": "false",
+            "EVAL_CACHE_PATH": ".eval_cache.json",
+            "MAX_INPUT_CHARS": "8000",
+            "PRE_HOOKS": json.dumps(list(DEFAULT_PRE_HOOKS)),
+            "POST_HOOKS": json.dumps(list(DEFAULT_POST_HOOKS)),
+        }
+    )
     return sanitized
 
 
@@ -310,6 +339,9 @@ class Settings(BaseSettings):
         "openai_api_key",
         "anthropic_secret_id",
         "openai_secret_id",
+        "aws_region",
+        "openai_model",
+        "cache_ttl_seconds",
         mode="before",
     )
     @classmethod
@@ -376,10 +408,29 @@ class Settings(BaseSettings):
             "credential_source": "aws_only",
             "offline_mode": False,
             "cache_enabled": False,
+            "cache_dir": Path(".ballast_cache"),
+            "cache_ttl_seconds": None,
+            "cache_max_entries": 1024,
+            "chroma_dir": Path(".chroma"),
             "prompt_caching": False,
             "eval_cache": False,
+            "eval_cache_path": Path(".eval_cache.json"),
             "openai_model": None,
-            "run_budget_usd": 1.0,
+            "run_budget_usd": DEFAULT_RUN_BUDGET_USD,
+            "embedder": "sentence-transformers",
+            "embed_model": "all-MiniLM-L6-v2",
+            "vector_store": "memory",
+            "retrieval": "vector",
+            "retrieval_budget_tokens": 550,
+            "retrieval_pool": 24,
+            "rerank": False,
+            "query_transform": "none",
+            "max_retries": 2,
+            "context_budget_tokens": 6_000,
+            "generation_prompt": "default",
+            "max_input_chars": 8000,
+            "pre_hooks": list(DEFAULT_PRE_HOOKS),
+            "post_hooks": list(DEFAULT_POST_HOOKS),
             "anthropic_api_key": None,
             "openai_api_key": None,
             "anthropic_secret_id": None,

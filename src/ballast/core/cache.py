@@ -21,7 +21,9 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -40,6 +42,39 @@ if TYPE_CHECKING:
 
 _FINISHED_STOP_REASONS = frozenset({None, "end_turn", "stop_sequence", "STOP", "completed"})
 logger = logging.getLogger(__name__)
+
+ResponseValidator = Callable[[LLMResponse], Any]
+_RESPONSE_VALIDATORS: ContextVar[tuple[ResponseValidator, ...]] = ContextVar(
+    "ballast_response_validators", default=()
+)
+
+
+@contextmanager
+def response_validation(validator: ResponseValidator | None) -> Iterator[None]:
+    """Attach a response validator checked before `CachingClient` stores a reply.
+
+    Validators stack when nested; passing `None` temporarily clears active validators within the
+    block. Previous validators are always restored in `finally`.
+    """
+    if validator is None:
+        token = _RESPONSE_VALIDATORS.set(())
+    else:
+        token = _RESPONSE_VALIDATORS.set((*_RESPONSE_VALIDATORS.get(), validator))
+    try:
+        yield
+    finally:
+        _RESPONSE_VALIDATORS.reset(token)
+
+
+def _passes_response_validation(resp: LLMResponse) -> bool:
+    for validator in _RESPONSE_VALIDATORS.get():
+        try:
+            ok = validator(resp)
+        except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+            return False
+        if ok is False:
+            return False
+    return True
 
 
 def is_cacheable_response(resp: LLMResponse) -> bool:
@@ -461,7 +496,7 @@ class CachingClient:
             max_tokens=max_tokens,
             temperature=temperature,
         )
-        if is_cacheable_response(resp):
+        if is_cacheable_response(resp) and _passes_response_validation(resp):
             self._cache.put(key, resp)
         return resp
 
@@ -542,6 +577,6 @@ class CachingClient:
                 except StopIteration:
                     pass
                 raise
-        if is_cacheable_response(resp):
+        if is_cacheable_response(resp) and _passes_response_validation(resp):
             self._cache.put(key, resp)
         return resp

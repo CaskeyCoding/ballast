@@ -89,7 +89,7 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=None, help="run only the first N records")
     args = parser.parse_args()
 
-    settings = Settings()
+    settings = Settings().model_copy(update={"cache_enabled": False})
     aliases = OPENAI_ALIASES if settings.llm_provider == "openai" else MODEL_ALIASES
     names = parse_models(args.matrix)
     if not names:
