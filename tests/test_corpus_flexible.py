@@ -603,10 +603,14 @@ def test_load_corpus_200_files_is_linear_and_calls_resolve_doc_ids_once(
 ) -> None:
     import time
 
+    paths = []
     for i in range(200):
-        (tmp_path / f"doc_{i:03d}.txt").write_text(
-            f"Linear corpus note number {i} with token_{i:03d}.", encoding="utf-8"
-        )
+        p = tmp_path / f"doc_{i:03d}.txt"
+        p.write_text(f"Linear corpus note number {i} with token_{i:03d}.", encoding="utf-8")
+        paths.append(p)
+    # Prime OS/AV first-read cache on newly created temp files so timing measures load_corpus.
+    for p in paths:
+        p.read_bytes()
 
     calls = 0
     real_resolve = corpus_mod._resolve_doc_ids
@@ -622,7 +626,7 @@ def test_load_corpus_200_files_is_linear_and_calls_resolve_doc_ids_once(
     elapsed = time.perf_counter() - start
 
     assert len(docs) == 200
-    assert calls <= 1
+    assert calls == 1
     assert elapsed < 2.0
     for sample in (docs[0], docs[100], docs[-1]):
         assert load_document(sample.path, corpus_dir=tmp_path).doc_id == sample.doc_id

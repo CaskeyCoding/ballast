@@ -274,6 +274,32 @@ def load_document(
     )
 
 
+def _is_content_entry(
+    path: Path,
+    *,
+    resolved_rel: Path,
+    corpus_dir: Path | None = None,
+) -> bool:
+    """Content predicate when `path` is already verified inside `corpus_dir.resolve()`."""
+    try:
+        if not path.is_file():
+            return False
+    except OSError:
+        return False
+    if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+        return False
+    if path.name.lower() in {"readme.md", "readme.txt"}:
+        return False
+    if corpus_dir is not None:
+        try:
+            lexical_parts = path.relative_to(corpus_dir).parts
+        except ValueError:
+            lexical_parts = ()
+        if any(part.startswith(("_", ".")) for part in lexical_parts):
+            return False
+    return not any(part.startswith(("_", ".")) for part in resolved_rel.parts)
+
+
 def _is_content(path: Path, corpus_dir: Path | None = None) -> bool:
     # README and underscore/dot-prefixed files or dirs are docs/metadata, not knowledge to ingest.
     try:
@@ -305,8 +331,8 @@ def _is_content(path: Path, corpus_dir: Path | None = None) -> bool:
     return not any(part.startswith(("_", ".")) for part in rel_parts)
 
 
-def iter_corpus_paths(corpus_dir: Path | str) -> list[Path]:
-    """Return every knowledge `.md` / `.txt` under `corpus_dir`, sorted by relative POSIX path."""
+def _iter_corpus_entries(corpus_dir: Path | str) -> list[tuple[str, Path]]:
+    """Return `(rel_posix, path)` for every knowledge file under `corpus_dir`, sorted."""
     root = Path(corpus_dir)
     try:
         if not root.is_dir():
@@ -342,14 +368,23 @@ def iter_corpus_paths(corpus_dir: Path | str) -> list[Path]:
                     stack.append(entry)
                 continue
 
+            if entry.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                continue
+            if entry.name.lower() in {"readme.md", "readme.txt"}:
+                continue
             rel = _resolved_relative(entry, resolved_root)
             if rel is None:
                 continue
-            if _is_content(entry, root):
+            if _is_content_entry(entry, resolved_rel=rel, corpus_dir=root):
                 contained.append((rel.as_posix(), entry))
 
     contained.sort(key=lambda item: item[0])
-    return [path for _, path in contained]
+    return contained
+
+
+def iter_corpus_paths(corpus_dir: Path | str) -> list[Path]:
+    """Return every knowledge `.md` / `.txt` under `corpus_dir`, sorted by relative POSIX path."""
+    return [path for _, path in _iter_corpus_entries(corpus_dir)]
 
 
 def load_documents_for_paths(
@@ -362,7 +397,13 @@ def load_documents_for_paths(
     root = Path(corpus_dir)
     if not paths:
         return []
-    rels = [_relative_posix(p, root) for p in paths]
+    resolved_root = root.resolve()
+    rels: list[str] = []
+    for path in paths:
+        rel = _resolved_relative(path, resolved_root)
+        if rel is None:
+            raise ValueError(f"{path.name} resolves outside corpus_dir")
+        rels.append(rel.as_posix())
     doc_id_map = _resolve_doc_ids(rels)
     return [
         _load_document_with_id(
@@ -382,8 +423,17 @@ def load_corpus(
 ) -> list[Document]:
     """Load every knowledge `.md`/`.txt` under `corpus_dir` in deterministic sorted order."""
     root = Path(corpus_dir)
-    paths = iter_corpus_paths(root)
-    docs = load_documents_for_paths(root, paths, strict_frontmatter=strict_frontmatter)
-    if not docs:
+    entries = _iter_corpus_entries(root)
+    if not entries:
         raise ValueError(f"no corpus documents found under {root}")
-    return docs
+    rels = [rel for rel, _ in entries]
+    doc_id_map = _resolve_doc_ids(rels)
+    return [
+        _load_document_with_id(
+            path,
+            strict_frontmatter=strict_frontmatter,
+            rel_posix=rel,
+            doc_id=doc_id_map[rel],
+        )
+        for rel, path in entries
+    ]
