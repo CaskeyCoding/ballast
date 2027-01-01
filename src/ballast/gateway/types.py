@@ -63,6 +63,9 @@ class Answer:
     from equality and `repr` so default callers see unchanged `Answer` semantics. Setting
     `critic_supported=True` vouches that a critic checked and supported the answer; custom handlers
     should only set it when a real verification check passed.
+
+    A post-hook withdraws support by returning an answer with `critic_supported=False` or
+    `abstained=True`, and later hooks cannot undo it. `critic_supported=None` is not a withdrawal.
     """
 
     text: str

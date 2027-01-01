@@ -118,14 +118,28 @@ def test_folder_loading_matches_the_readme(tmp_path: Path) -> None:
     folder = tmp_path / "docs"
     _write(folder, "kept", "Zorbium one.")
     _write(folder, "README", "Zorbium two.")
+    (folder / "README.txt").write_text("Zorbium readme txt.", encoding="utf-8")
     _write(folder, "_draft", "Zorbium three.")
     _write(folder / "sub", "nested", "Zorbium four.")
     (folder / "plain.txt").write_text("Zorbium five.", encoding="utf-8")
-    assert _cited(_gateway(folder), "zorbium") == ["docs/kept"]
+    (folder / "ignored.json").write_text('{"note": "Zorbium ignored."}', encoding="utf-8")
+    hidden = folder / ".hidden"
+    hidden.mkdir()
+    (hidden / "secret.txt").write_text("Zorbium hidden.", encoding="utf-8")
+
+    cited = _cited(_gateway(folder), "zorbium")
+    assert sorted(cited) == ["docs/kept", "local:plain.txt", "sub/nested"]
 
     (folder / "bare.md").write_text("Zorbium six.", encoding="utf-8")
+    assert "local:bare.md" in _cited(_gateway(folder), "zorbium")
     with pytest.raises(ValueError, match="bare.md is missing required frontmatter"):
-        _gateway(folder)
+        build_gateway(
+            Trace("folders"),
+            corpus_dir=folder,
+            base_client=_Client(),
+            settings=Settings(_env_file=None, embedder="hashing", pre_hooks=[], post_hooks=[]),  # type: ignore[call-arg]
+            strict_frontmatter=True,
+        )
 
 
 def test_empty_or_missing_folder_is_an_error(tmp_path: Path) -> None:
