@@ -348,6 +348,48 @@ The pipeline makes several model calls per question (grade, generate, critique),
 scripts a reply for each one. `tests/test_demo.py` shows complete scripts for a block, a retry and a
 cited answer.
 
+## Opt-in epistemic provenance
+
+Provenance tracking is off by default (`resp.provenance is None`), leaving default
+`Gateway.process()` behavior unchanged. Pass `include_provenance=True` to `build_gateway(...)` or
+`gateway.process(...)` (or pass `provenance_context=ProvenanceContext(...)` on a downstream step)
+to attach a monotone `ProvenanceEnvelope` with one of four grades:
+
+- `cited` (`confidence_cap` `<= 1.0`): granted only when the pipeline critic explicitly verified
+  the final unmodified answer, every upstream step was accepted and critic-supported, and every
+  prose `[n]` marker maps to a supplied chunk verified in the active corpus index.
+- `bounded_inference` (`confidence_cap` `<= 0.79`): maximum grade when valid verified `[n]`
+  citations exist without a passing critic verdict (for example, a custom handler or downstream
+  synthesizer), when an upstream step was unaccepted or lacked critic support, when missing
+  evidence axes remain, when unreadable digit brackets appear (`[2008]`, `[1-2]`, `[Source 1]`),
+  or when a post-hook changed the answer text after critic verification.
+- `hypothesis` (`confidence_cap` `<= 0.49`): tentative claim grade set by callers or relays for
+  early hypotheses before stronger verification.
+- `abstained` (`confidence_cap` `0.0`): assigned when a guard blocks the turn, the critic rejects
+  support, the answer declines, no `[n]` citation marker appears in prose, or any clean `[n]`
+  marker is non-positive, out of range, or unverified.
+
+Important limits: `confidence_cap` is a fixed limit for each label, not a measured probability.
+Nobody checks which cited source supports which individual sentence, a refusal with unusual
+wording can be missed, and a `cited` answer can still be wrong. Setting
+`Answer.critic_supported=True` in a custom handler vouches that a real verification check passed.
+
+Square-bracketed 1-to-3-digit integers (`[1]`, `[1, 2]`) outside code blocks, inline code, links,
+and quotes are parsed as 1-based inline source citations against the turn's supplied chunks
+(`cited_chunk_ids` records only what the current step cited, while `inherited_chunk_ids` records
+verified chunks carried from upstream steps).
+
+Serialize envelopes between agent steps with `env.to_dict()` / `ProvenanceEnvelope.from_dict(...)`
+and verify that shown output still matches the accepted claim via `env.matches_output(text)`.
+`ProvenanceEnvelope` is unsigned in-boundary metadata: only pass `upstream_provenance` produced by
+trusted steps within your own execution boundary.
+
+Run the offline, no-key two-step handoff example:
+
+```bash
+python examples/provenance_two_step.py
+```
+
 ## Configuration
 
 Strategy, credential, caching, and guardrail options are config-driven (`core.config.Settings`, via

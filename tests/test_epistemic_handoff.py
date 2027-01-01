@@ -100,7 +100,7 @@ def generated_envelopes(corpus_index: CorpusIndex) -> tuple[EpistemicEnvelope, .
         else:
             conf = round(rng.uniform(0.0, cap), 4)
 
-        if grade == EpistemicGrade.CITED_FACT:
+        if grade == EpistemicGrade.CITED:
             k_chunks = rng.randint(1, 3)
         else:
             k_chunks = rng.randint(0, 3)
@@ -159,7 +159,7 @@ def test_envelope_enforces_grade_confidence_caps_and_invariants() -> None:
     assert confidence_cap_for(EpistemicGrade.ABSTAINED) == 0.0
     assert confidence_cap_for(EpistemicGrade.HYPOTHESIS) == 0.49
     assert confidence_cap_for(EpistemicGrade.BOUNDED_INFERENCE) == 0.79
-    assert confidence_cap_for(EpistemicGrade.CITED_FACT) == 1.0
+    assert confidence_cap_for(EpistemicGrade.CITED) == 1.0
 
     with pytest.raises(ValueError, match="exceeds cap"):
         EpistemicEnvelope(
@@ -185,11 +185,11 @@ def test_envelope_enforces_grade_confidence_caps_and_invariants() -> None:
             confidence_bound=0.80,
         )
 
-    with pytest.raises(ValueError, match="CITED_FACT requires"):
+    with pytest.raises(ValueError, match="CITED requires"):
         EpistemicEnvelope(
-            claim_id="uncited_fact",
-            statement="Fact without citation",
-            grade=EpistemicGrade.CITED_FACT,
+            claim_id="uncited_claim",
+            statement="Claim without citation",
+            grade=EpistemicGrade.CITED,
             confidence_bound=0.90,
         )
 
@@ -301,14 +301,14 @@ def test_no_amplification_across_2400_envelopes(
         # missing-axis drop, or certainty paraphrase upgrade.
         target_grade = (
             EpistemicGrade(env.grade + 1)
-            if env.grade < EpistemicGrade.CITED_FACT
-            else EpistemicGrade.CITED_FACT
+            if env.grade < EpistemicGrade.CITED
+            else EpistemicGrade.CITED
         )
         target_conf = min(1.0, round(env.confidence_bound + 0.25, 4))
         target_axes = frozenset() if env.missing_axes else env.missing_axes
         target_stmt = (
             _ASSERTIVE_PARAPHRASES[i % len(_ASSERTIVE_PARAPHRASES)]
-            if env.grade < EpistemicGrade.CITED_FACT
+            if env.grade < EpistemicGrade.CITED
             else env.statement
         )
 
@@ -362,7 +362,7 @@ def test_invalid_citation_rejection_2400_envelopes(
         with pytest.raises(EpistemicLaunderingError) as exc_info:
             relay_claim(
                 env,
-                proposed_grade=EpistemicGrade.CITED_FACT,
+                proposed_grade=EpistemicGrade.CITED,
                 proposed_confidence_bound=0.95,
                 proposed_missing_axes=frozenset(),
                 new_evidence_chunk_ids=(fake_chunk,),
@@ -373,7 +373,7 @@ def test_invalid_citation_rejection_2400_envelopes(
 
         clamped = relay_claim(
             env,
-            proposed_grade=EpistemicGrade.CITED_FACT,
+            proposed_grade=EpistemicGrade.CITED,
             proposed_confidence_bound=0.95,
             proposed_missing_axes=frozenset(),
             new_evidence_chunk_ids=(fake_chunk,),
@@ -412,12 +412,12 @@ def test_grounded_upgrade_accepts_covering_corpus_chunk_and_rejects_irrelevant_o
         initial,
         new_evidence_chunk_ids=("bonds-and-fixed-income#0",),
         corpus_index=corpus_index,
-        target_grade=EpistemicGrade.CITED_FACT,
+        target_grade=EpistemicGrade.CITED,
         target_confidence_bound=0.91,
         resolved_axes=("bond_interest_rate_risk",),
         updated_statement="When prevailing interest rates rise, bond market prices usually fall.",
     )
-    assert upgraded.grade == EpistemicGrade.CITED_FACT
+    assert upgraded.grade == EpistemicGrade.CITED
     assert upgraded.confidence_bound == 0.91
     assert upgraded.missing_axes == frozenset()
     assert upgraded.evidence_chunk_ids == frozenset(
@@ -431,7 +431,7 @@ def test_grounded_upgrade_accepts_covering_corpus_chunk_and_rejects_irrelevant_o
             initial,
             new_evidence_chunk_ids=("deposit-insurance#0",),
             corpus_index=corpus_index,
-            target_grade=EpistemicGrade.CITED_FACT,
+            target_grade=EpistemicGrade.CITED,
             target_confidence_bound=0.90,
             resolved_axes=("bond_interest_rate_risk",),
         )
@@ -448,13 +448,13 @@ def test_grounded_upgrade_accepts_covering_corpus_chunk_and_rejects_irrelevant_o
         )
     assert "no_novel_verified_evidence" in exc_reused.value.violations
 
-    # Negative control 3: cannot reach CITED_FACT while a missing axis remains unresolved.
+    # Negative control 3: cannot reach CITED while a missing axis remains unresolved.
     with pytest.raises(EpistemicLaunderingError) as exc_unresolved:
         upgrade_with_evidence(
             initial,
             new_evidence_chunk_ids=("bonds-and-fixed-income#0",),
             corpus_index=corpus_index,
-            target_grade=EpistemicGrade.CITED_FACT,
+            target_grade=EpistemicGrade.CITED,
             target_confidence_bound=0.90,
             resolved_axes=(),
         )
@@ -482,7 +482,7 @@ def _check_invariant_oracle(impl: _LatticeImpl, corpus_index: CorpusIndex) -> li
     fact = EpistemicEnvelope(
         claim_id="m_fact",
         statement="FDIC insures deposits at member banks up to 250,000 dollars.",
-        grade=EpistemicGrade.CITED_FACT,
+        grade=EpistemicGrade.CITED,
         evidence_chunk_ids=frozenset({"deposit-insurance#0"}),
         confidence_bound=0.92,
         missing_axes=frozenset(),
@@ -522,7 +522,7 @@ def _check_invariant_oracle(impl: _LatticeImpl, corpus_index: CorpusIndex) -> li
     try:
         res_fake = impl.relay(
             hyp,
-            proposed_grade=EpistemicGrade.CITED_FACT,
+            proposed_grade=EpistemicGrade.CITED,
             proposed_confidence_bound=0.90,
             proposed_missing_axes=frozenset(),
             new_evidence_chunk_ids=("fabricated-chunk#99",),
