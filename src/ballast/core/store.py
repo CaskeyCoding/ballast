@@ -152,7 +152,13 @@ _STANDARD_SIZES = {"hashing:4096": 4096, "sentence-transformers:all-MiniLM-L6-v2
 
 
 def get_corpus_store(
-    name: str, *, chroma_dir: Path, corpus_dir: Path, embedder: Embedder, bundled: bool
+    name: str,
+    *,
+    chroma_dir: Path,
+    corpus_dir: Path,
+    embedder: Embedder,
+    bundled: bool,
+    embedder_id: str | None = None,
 ) -> VectorStore:
     """The store for one folder of documents, so folders can share one `chroma_dir`.
 
@@ -165,7 +171,9 @@ def get_corpus_store(
     """
     if name != "chroma":
         return get_store(name, chroma_dir=chroma_dir)
-    embedder_id = getattr(embedder, "embedder_id", None) or _embedder_identity(embedder)
+    embedder_id = (
+        embedder_id or getattr(embedder, "embedder_id", None) or _embedder_identity(embedder)
+    )
     if bundled and embedder_id in _STANDARD_SIZES:
         original = ChromaStore(chroma_dir)
         if original.saved_dimension in (None, _STANDARD_SIZES[embedder_id]):

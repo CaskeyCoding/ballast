@@ -21,6 +21,30 @@ from ballast.gateway.types import Answer, HookResult, Request
 
 DEFAULT_POLICY = Path(__file__).resolve().parent / "policy.yaml"
 _VALID_TYPES = {"require_citation", "forbid_patterns"}
+_RULE_FIELDS = ("name", "type", "message", "patterns")
+
+
+class _PolicyLoader(yaml.SafeLoader):
+    """Reads YAML safely, but refuses a repeated field instead of keeping only the last one."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        seen: set[str] = set()
+        for key, _ in node.value:
+            if isinstance(key, yaml.ScalarNode):
+                if key.value in seen:
+                    raise yaml.constructor.ConstructorError(
+                        None, None, f"repeated field {key.value!r}", key.start_mark
+                    )
+                seen.add(key.value)
+        return super().construct_mapping(node, deep=deep)
+
+
+def _refuse_unknown_fields(raw: Mapping[Any, Any], allowed: Sequence[str], where: str) -> None:
+    for field_name in raw:
+        if field_name not in allowed:
+            raise ValueError(
+                f"{where} has unknown field {field_name!r}; use only {', '.join(allowed)}"
+            )
 
 
 @dataclass
@@ -86,6 +110,7 @@ def parse_rules(
         rule_type = raw.get("type")
         if not isinstance(rule_type, str) or rule_type not in _VALID_TYPES:
             raise ValueError(f"policy rule {name!r} has unknown type {rule_type!r}")
+        _refuse_unknown_fields(raw, _RULE_FIELDS, f"policy rule {name!r}")
 
         raw_message = raw.get("message", name)
         if not isinstance(raw_message, str) or not raw_message.strip():
@@ -128,7 +153,7 @@ def parse_rules(
 def load_rules(path: Path | str | None = None) -> list[PolicyRule]:
     text, label = _read_policy_text(path)
     try:
-        data = yaml.safe_load(text)
+        data = yaml.load(text, Loader=_PolicyLoader)
     except yaml.YAMLError as exc:
         raise ValueError(f"invalid policy YAML ({label}): {exc}") from exc
 
@@ -138,6 +163,7 @@ def load_rules(path: Path | str | None = None) -> list[PolicyRule]:
     raw_rules = data.get("rules")
     if not isinstance(raw_rules, list):
         raise ValueError(f"policy YAML ({label}) 'rules' must be a list")
+    _refuse_unknown_fields(data, ("rules",), f"policy YAML ({label})")
     return parse_rules(raw_rules, source=label)
 
 

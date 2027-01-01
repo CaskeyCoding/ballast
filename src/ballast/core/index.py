@@ -49,6 +49,15 @@ def _explicit_embedder_id(embedder: Embedder) -> str | None:
     return None
 
 
+def require_saved_embedder_id(embedder: Embedder) -> None:
+    """Refuse an embedder that does not say which model it is, before its vectors are saved."""
+    if _explicit_embedder_id(embedder) is None:
+        raise ValueError(
+            "saving to Chroma requires an explicit non-empty string 'embedder_id', 'cache_id', or "
+            "'model_name' on the embedder so distinct models never share one saved database"
+        )
+
+
 def embedder_identifier(embedder: Embedder) -> str:
     """Return a stable identifier for an embedder without forcing lazy model downloads."""
     explicit = _explicit_embedder_id(embedder)
@@ -111,9 +120,31 @@ def _embed_texts(embedder: Embedder, texts: Sequence[str]) -> list[Vector]:
     return [embedder.embed(t) for t in texts]
 
 
+def _require_matching_store(store: VectorStore, chunks: Sequence[Chunk], root: Path) -> None:
+    """Refuse a store unless it is empty or holds exactly `chunks`.
+
+    Accepting a store that holds only some of them is not safe: an index built earlier on that
+    store would then also answer from the text added here.
+    """
+    saved = store.count()
+    if saved == 0:
+        return
+    own = {c.chunk_id: c for c in chunks}
+    if saved == len(own) and all(store.get(cid) == chunk for cid, chunk in own.items()):
+        return
+    raise ValueError(
+        f"the given store already holds text that does not match the documents in {root}. It may "
+        "come from another folder or an older version of this one, which cannot be told apart. "
+        "Pass an empty store, or omit store="
+    )
+
+
 @dataclass(frozen=True)
 class RetrievalIndex:
-    """A warm, reusable vector + BM25 index over one corpus directory."""
+    """A warm, reusable vector + BM25 index over one corpus directory.
+
+    `corpus_dir` is the resolved path, so it stays correct if the working directory changes.
+    """
 
     corpus_dir: Path
     fingerprint: str
@@ -162,7 +193,8 @@ def validate_retrieval_index_match(
 ) -> None:
     """Validate that caller options do not silently conflict with a reused `RetrievalIndex`."""
     if corpus_dir is not None:
-        if str(Path(corpus_dir).resolve()) != str(Path(retrieval_index.corpus_dir).resolve()):
+        # The saved path is already resolved. Resolving it again could follow a newer link.
+        if str(Path(corpus_dir).resolve()) != str(retrieval_index.corpus_dir):
             raise ValueError(
                 "corpus_dir does not match the provided retrieval_index; omit corpus_dir or pass "
                 "the same directory used to build retrieval_index"
@@ -206,9 +238,14 @@ def build_retrieval_index(
     overlap_tokens: int = 40,
     strict_frontmatter: bool = False,
 ) -> RetrievalIndex:
-    """Ingest, chunk, and embed a corpus directory once into a reusable `RetrievalIndex`."""
+    """Ingest, chunk, and embed a corpus directory once into a reusable `RetrievalIndex`.
+
+    A given `store` must be empty or already hold exactly this folder's text. Otherwise the build
+    raises a `ValueError`, so that two folders never share one store.
+    """
     cfg = settings or Settings()
     root = Path(corpus_dir) if corpus_dir is not None else CORPUS_DIR
+    resolved_root = root.resolve()
     paths = iter_corpus_paths(root)
     if not paths:
         raise ValueError(f"no corpus documents found under {root}")
@@ -222,12 +259,8 @@ def build_retrieval_index(
     persisting_chroma = (store is None and cfg.vector_store == "chroma") or isinstance(
         store, ChromaStore
     )
-    if persisting_chroma and _explicit_embedder_id(emb) is None:
-        raise ValueError(
-            "persisting a RetrievalIndex to Chroma requires an explicit non-empty string "
-            "'embedder_id', 'cache_id', or 'model_name' on the embedder so distinct models "
-            "never share one saved database"
-        )
+    if persisting_chroma:
+        require_saved_embedder_id(emb)
 
     emb_id = embedder_identifier(emb)
     fingerprint = compute_corpus_fingerprint(
@@ -244,6 +277,7 @@ def build_retrieval_index(
         chunks.extend(chunk_document(doc, max_tokens=max_tokens, overlap_tokens=overlap_tokens))
 
     if store is not None:
+        _require_matching_store(store, chunks, root)
         vec_store = store
     elif cfg.vector_store == "memory":
         vec_store = InMemoryVectorStore()
@@ -271,7 +305,7 @@ def build_retrieval_index(
     chunk_tuple = tuple(chunks)
     bm25_pairs = tuple((c.chunk_id, c.text) for c in chunk_tuple)
     return RetrievalIndex(
-        corpus_dir=root,
+        corpus_dir=resolved_root,
         fingerprint=fingerprint,
         embedder_id=emb_id,
         doc_count=len(docs),

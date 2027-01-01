@@ -62,6 +62,11 @@ class Document:
     is_markdown: bool = True
 
 
+def _warn(message: str) -> None:
+    logger.warning(message)
+    warnings.warn(message, UserWarning, stacklevel=4)
+
+
 def _split_frontmatter(
     text: str,
     *,
@@ -82,15 +87,25 @@ def _split_frontmatter(
     if not strict_frontmatter and raw_meta:
         lower_keys = {str(k).strip().lower() for k in raw_meta}
         if not (lower_keys & KNOWN_FRONTMATTER_KEYS):
-            msg = (
+            _warn(
                 f"{filename} starts with a '---' block containing no recognized frontmatter "
                 "fields; keeping the full text as document body"
             )
-            logger.warning(msg)
-            warnings.warn(msg, UserWarning, stacklevel=3)
             return {}, text.strip()
-    meta = {str(k): str(v) for k, v in raw_meta.items() if v is not None}
-    return meta, text[match.end() :].strip()
+    meta: dict[str, str] = {}
+    ignored: list[str] = []
+    for key, value in raw_meta.items():
+        name = str(key).strip().lower()
+        if name not in KNOWN_FRONTMATTER_KEYS or name in meta:
+            ignored.append(str(key))
+        elif value is not None:
+            meta[name] = str(value)
+    if ignored:
+        _warn(f"{filename} has metadata fields that are ignored: {', '.join(ignored)}")
+    body = text[match.end() :].strip()
+    if raw_meta and not body:
+        _warn(f"{filename} has metadata but no text, so it is never used in an answer")
+    return meta, body
 
 
 def _humanize_stem(stem: str) -> str:

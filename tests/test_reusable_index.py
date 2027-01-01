@@ -20,7 +20,7 @@ from ballast.core.embed import (
 from ballast.core.index import RetrievalIndex, build_retrieval_index, embedder_identifier
 from ballast.core.ingest import CORPUS_DIR
 from ballast.core.retrieve import HybridRetriever, RerankingRetriever, Retriever
-from ballast.core.store import InMemoryVectorStore
+from ballast.core.store import ChromaStore, InMemoryVectorStore, VectorStore
 from ballast.core.testing import FakeLLMClient
 from ballast.core.trace import Trace
 from ballast.rag.ask import build_gateway
@@ -748,3 +748,125 @@ def test_build_gateway_accepts_explicit_settings_with_matching_custom_embedder(
     resp = gw.process("when do production releases run")
     assert not resp.blocked
     assert "Tuesday through Thursday" in resp.answer.text
+
+
+def _write_note(folder: Path, text: str, name: str = "n.txt") -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text(text, encoding="utf-8")
+    return folder
+
+
+def _new_store(kind: str, tmp_path: Path) -> VectorStore:
+    if kind == "memory":
+        return InMemoryVectorStore()
+    pytest.importorskip("chromadb")
+    return ChromaStore(tmp_path / "chroma")
+
+
+@pytest.mark.parametrize("kind", ["memory", "chroma"])
+def test_a_store_with_text_from_another_folder_is_refused(tmp_path: Path, kind: str) -> None:
+    store = _new_store(kind, tmp_path)
+    first_dir = _write_note(tmp_path / "first", "Zorbium is stored in a vault.")
+    first = build_retrieval_index(first_dir, settings=_settings(), store=store)
+
+    same_name = _write_note(tmp_path / "second", "Quell licences are renewed every year.")
+    # Contains all of the first folder's text, so only an exact comparison can tell them apart.
+    larger = _write_note(tmp_path / "third", "Zorbium is stored in a vault.")
+    _write_note(larger, "Zorbium is stored in a cellar.", name="other.txt")
+    for other in (same_name, larger, None):  # None is the bundled folder
+        with pytest.raises(ValueError, match="store already holds text that does not match"):
+            build_retrieval_index(other, settings=_settings(), store=store)
+
+    assert store.count() == 1
+    assert [store.get(c.chunk_id) for c in first.chunks] == list(first.chunks)
+
+
+@pytest.mark.parametrize("kind", ["memory", "chroma"])
+def test_the_same_folder_can_be_built_again_into_its_own_store(tmp_path: Path, kind: str) -> None:
+    store = _new_store(kind, tmp_path)
+    folder = _write_note(tmp_path / "docs", "Zorbium is stored in a vault.")
+    _write_note(folder / "sub", "Zorbium \u00e9t\u00e9.\r\n\r\n# Two\n\nQuell.", name="b.md")
+    first = build_retrieval_index(folder, settings=_settings(), store=store)
+    if kind == "chroma":
+        store = _new_store(kind, tmp_path)  # opened again, as in a later run
+
+    second = build_retrieval_index(folder, settings=_settings(), store=store)
+
+    assert second.chunks == first.chunks
+    assert store.count() == first.chunk_count
+    hits = second.as_retriever().retrieve("How is zorbium stored?", k=1)
+    assert hits[0].chunk.text == "Zorbium is stored in a vault."
+
+
+@pytest.mark.parametrize("kind", ["memory", "chroma"])
+def test_an_edited_folder_needs_a_new_store(tmp_path: Path, kind: str) -> None:
+    store = _new_store(kind, tmp_path)
+    folder = _write_note(tmp_path / "docs", "Zorbium is stored in a vault.")
+    build_retrieval_index(folder, settings=_settings(), store=store)
+
+    # The saved text cannot be told apart from another folder's text.
+    _write_note(folder, "Zorbium moved.")
+    with pytest.raises(ValueError, match="another folder or an older version of this one"):
+        build_retrieval_index(folder, settings=_settings(), store=store)
+
+
+def test_a_relative_folder_is_not_confused_after_the_working_directory_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for parent in ("x", "y"):
+        _write_note(tmp_path / parent / "my", f"Zorbium belongs to {parent}.")
+    monkeypatch.chdir(tmp_path / "x")
+    index = build_retrieval_index(Path("my"), settings=_settings())
+    monkeypatch.chdir(tmp_path / "y")
+
+    def gateway(corpus_dir: Path) -> object:
+        return build_gateway(
+            Trace("cwd"),
+            base_client=FakeLLMClient([]),
+            settings=_settings(),
+            corpus_dir=corpus_dir,
+            retrieval_index=index,
+        )
+
+    with pytest.raises(ValueError, match="corpus_dir does not match"):
+        gateway(Path("my"))
+    gateway(tmp_path / "x" / "my")  # the folder it was built from still works
+    assert index.corpus_dir == (tmp_path / "x" / "my").resolve()
+
+
+class _UnnamedEmbedder:
+    """A user-written embedder that does not say which model it is."""
+
+    dim = 8
+
+    def embed(self, text: str) -> Vector:
+        return HashingEmbedder(8).embed(text)
+
+
+class _ModelNameEmbedder(_UnnamedEmbedder):
+    def __init__(self, model_name: str) -> None:
+        self.model_name = model_name
+
+
+def test_build_gateway_needs_an_embedder_id_to_save_to_chroma(tmp_path: Path) -> None:
+    pytest.importorskip("chromadb")
+    folder = _write_note(tmp_path / "docs", "Zorbium is stored in a vault.")
+    chroma_dir = tmp_path / "chroma"
+
+    def gateway(embedder: Any, vector_store: str = "chroma") -> None:
+        build_gateway(
+            Trace("id"),
+            base_client=FakeLLMClient([]),
+            settings=_settings(vector_store=vector_store, chroma_dir=chroma_dir),
+            corpus_dir=folder,
+            embedder=embedder,
+        )
+
+    with pytest.raises(ValueError, match="requires an explicit non-empty string 'embedder_id'"):
+        gateway(_UnnamedEmbedder())
+    assert not chroma_dir.exists()
+    gateway(_UnnamedEmbedder(), vector_store="memory")  # nothing is saved, so no id is needed
+
+    gateway(_ModelNameEmbedder("one"))
+    gateway(_ModelNameEmbedder("two"))
+    assert len(list(chroma_dir.glob("folder_*"))) == 2

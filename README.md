@@ -314,7 +314,8 @@ and skips other file types, `README.md`, `README.txt`, and names that start with
 Optional YAML frontmatter supplies explicit provenance (`title`, `source`, `url`, `published`);
 by default (`strict_frontmatter=False`), omitted fields fall back to local relative metadata
 (`local:<relpath>`), while passing `strict_frontmatter=True` requires all four fields and raises
-a `ValueError` naming any file that omits them:
+a `ValueError` naming any file that omits them. Field names work in any letter case. An unknown
+field, or a file with metadata but no text, gives a warning:
 
 ```markdown
 ---
@@ -330,8 +331,13 @@ Refunds take five working days.
 An empty or missing folder raises `ValueError: no corpus documents found under my_docs`. With
 `VECTOR_STORE=chroma`, several folders can share one `CHROMA_DIR`: each keeps its own documents.
 To reuse one warm index across many queries without re-reading or re-embedding, build it once with
-`ballast.core.index.build_retrieval_index(Path("my_docs"))` and pass `retrieval_index=...` (and
-optionally `policy_path=...` for custom YAML rules) to `build_gateway`.
+`ballast.core.index.build_retrieval_index(Path("my_docs"))` and pass `retrieval_index=...` to
+`build_gateway`. If you also pass `store=...`, use a separate store for each folder: a store that
+holds any other text, including an older version of the same folder, raises a `ValueError`.
+
+Pass `policy_path=...` to `build_gateway` to use your own YAML rules. They replace all the default
+rules, including the one that requires a citation, so copy the rules you want to keep from
+`src/ballast/gateway/policy.yaml`. A repeated or unknown field raises a `ValueError`.
 
 To drive it in tests or offline with no API key, use `Settings.offline()` and inject a fake client:
 
@@ -368,6 +374,10 @@ to attach a monotone `ProvenanceEnvelope` with one of four grades:
 - `abstained` (`confidence_cap` `0.0`): assigned when a guard blocks the turn, the critic rejects
   support, the answer declines, no `[n]` citation marker appears in prose, or any clean `[n]`
   marker is non-positive, out of range, or unverified.
+
+A custom guard withdraws support by returning a modified answer with `critic_supported=False` or
+`abstained=True`. Later guards cannot undo that. `critic_supported=None` does not count as a
+withdrawal.
 
 Important limits: `confidence_cap` is a fixed limit for each label, not a measured probability.
 Nobody checks which cited source supports which individual sentence, a refusal with unusual

@@ -718,3 +718,35 @@ def test_unfielded_frontmatter_block_warns_and_preserves_body(tmp_path: Path) ->
     # Strict mode still rejects missing required provenance fields.
     with pytest.raises(ValueError, match="missing required frontmatter"):
         load_document(warning_file, strict_frontmatter=True, corpus_dir=tmp_path)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_metadata_names_are_read_in_any_letter_case(tmp_path: Path, strict: bool) -> None:
+    note = tmp_path / "a.md"
+    note.write_text(
+        "---\nTitle: Refund policy\nSOURCE: Shop\nURL: https://example.org/r\n"
+        "Published: 2025-01-01\n---\nFive days.",
+        encoding="utf-8",
+    )
+    doc = load_document(note, strict_frontmatter=strict)
+    assert (doc.title, doc.source, doc.url) == ("Refund policy", "Shop", "https://example.org/r")
+    assert doc.published == "2025-01-01"
+    assert doc.body == "Five days."
+
+
+def test_ignored_metadata_gives_a_warning(tmp_path: Path) -> None:
+    note = tmp_path / "bleach.md"
+    note.write_text("---\nOwner: Bob\nWarning: never mix\n---\nBody.", encoding="utf-8")
+    with pytest.warns(UserWarning, match="bleach.md has metadata fields that are ignored: Warning"):
+        load_document(note)
+
+    note.write_text("---\ntitle: First\nTitle: Second\n---\nBody.", encoding="utf-8")
+    with pytest.warns(UserWarning, match="bleach.md has metadata fields that are ignored: Title"):
+        assert load_document(note).title == "First"
+
+
+def test_a_file_with_only_metadata_gives_a_warning(tmp_path: Path) -> None:
+    note = tmp_path / "only.md"
+    note.write_text("---\ntitle: Refunds take five days\n---\n", encoding="utf-8")
+    with pytest.warns(UserWarning, match="only.md has metadata but no text"):
+        load_document(note)

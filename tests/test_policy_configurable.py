@@ -185,3 +185,38 @@ def test_compose_post_threads_custom_policy_path_without_mutating_defaults(
         hooks_default[0].check(_REQ, Answer("Here is the secret pineapple.", [_CIT])).action
         == "allow"
     )
+
+
+_RULE = "rules:\n  - name: no-aurora\n    type: forbid_patterns\n    patterns: ['aurora']\n"
+
+
+@pytest.mark.parametrize(
+    ("yaml_text", "error"),
+    [
+        (_RULE + "rules: []\n", "repeated field 'rules'"),
+        (_RULE + "    patterns: ['other']\n", "repeated field 'patterns'"),
+        (_RULE + "    pattern: 'pricing'\n", "unknown field 'pattern'"),
+        (_RULE + "extra: 1\n", "unknown field 'extra'"),
+        (
+            "rules:\n  - name: cite\n    type: require_citation\n    pattern: 'x'\n",
+            "unknown field 'pattern'",
+        ),
+    ],
+)
+def test_repeated_and_unknown_policy_fields_are_refused(
+    tmp_path: Path, yaml_text: str, error: str
+) -> None:
+    path = tmp_path / "policy.yaml"
+    path.write_text(yaml_text, encoding="utf-8")
+    with pytest.raises(ValueError, match=error):
+        load_rules(path)
+
+
+def test_a_policy_may_reuse_a_rule_through_a_yaml_anchor(tmp_path: Path) -> None:
+    path = tmp_path / "policy.yaml"
+    path.write_text(
+        "rules:\n  - &base {name: one, type: forbid_patterns, patterns: [aurora]}\n"
+        "  - {<<: *base, name: two}\n",
+        encoding="utf-8",
+    )
+    assert [rule.name for rule in load_rules(path)] == ["one", "two"]

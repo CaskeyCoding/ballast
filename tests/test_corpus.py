@@ -12,7 +12,7 @@ CORPUS_DIR = Path(__file__).resolve().parents[1] / "corpus"
 
 
 def test_seed_corpus_loads_at_least_eight_docs() -> None:
-    docs = load_corpus(CORPUS_DIR)
+    docs = load_corpus(CORPUS_DIR, strict_frontmatter=True)
     assert len(docs) >= 8
     for doc in docs:
         for field in REQUIRED_FIELDS:

@@ -20,7 +20,12 @@ from ballast.core.config import Settings
 from ballast.core.cost import BudgetExceeded, CostMeter
 from ballast.core.embed import Embedder, get_embedder
 from ballast.core.epistemic import CorpusIndex
-from ballast.core.index import RetrievalIndex, validate_retrieval_index_match
+from ballast.core.index import (
+    RetrievalIndex,
+    embedder_identifier,
+    require_saved_embedder_id,
+    validate_retrieval_index_match,
+)
 from ballast.core.ingest import CORPUS_DIR, chunk_corpus, upsert_chunks
 from ballast.core.llm import LLMClient, LLMError
 from ballast.core.providers import create_client, create_registry
@@ -107,11 +112,15 @@ def build_gateway(
             if embedder is not None
             else get_embedder(settings.embedder, model_name=settings.embed_model, settings=settings)
         )
+        saves_to_chroma = settings.vector_store == "chroma"
+        if saves_to_chroma:
+            require_saved_embedder_id(resolved_embedder)
         store = get_corpus_store(
             settings.vector_store,
             chroma_dir=settings.chroma_dir,
             corpus_dir=effective_dir,
             embedder=resolved_embedder,
+            embedder_id=embedder_identifier(resolved_embedder) if saves_to_chroma else None,
             # Compared as text because Windows paths compare equal when only letter case differs.
             bundled=str(effective_dir.resolve()) == str(CORPUS_DIR.resolve()),
         )
