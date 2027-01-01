@@ -1,0 +1,416 @@
+{
+  "schema_version": "1.0.0",
+  "fixture_package_revision": "1.0.0-fixtures.2",
+  "kind": "semantic-invalid-manifest",
+  "count": 17,
+  "summary": {
+    "all_pass_json_schema_with_zero_errors": true,
+    "all_fail_semantic_validation": true,
+    "all_recomputed_content_hash": true
+  },
+  "fixtures": [
+    {
+      "file": "01-run-units-extra-judge-agreement.json",
+      "title": "Run units lists judge_agreement absent from metrics (frontend bug 1)",
+      "rationale": "Frontend bug 1 exact reproduction.",
+      "failure_class": "semantic (0 JSON Schema errors, fails semantic validation)",
+      "recomputed_content_hash_after_mutation": true,
+      "schema_error_count": 0,
+      "semantic_issue_count": 1,
+      "semantic_codes": [
+        "run_units_key_mismatch"
+      ],
+      "expected_codes": [
+        "run_units_key_mismatch"
+      ],
+      "exact_codes_match": true,
+      "semantic_issues": [
+        {
+          "code": "run_units_key_mismatch",
+          "path": "runs[0].units",
+          "message": "run units keys != metrics keys (extra in units: ['judge_agreement'], missing from units: [])"
+        }
+      ]
+    },
+    {
+      "file": "02-paired-ci-claims-3-with-null-faithfulness.json",
+      "title": "faithfulness paired CI claims 3 pairs with null q3 value (frontend bug 2)",
+      "rationale": "Frontend bug 2 exact reproduction.",
+      "failure_class": "semantic (0 JSON Schema errors, fails semantic validation)",
+      "recomputed_content_hash_after_mutation": true,
+      "schema_error_count": 0,
+      "semantic_issue_count": 1,
+      "semantic_codes": [
+        "paired_ci_invalid_sample"
+      ],
+      "expected_codes": [
+        "paired_ci_invalid_sample"
+      ],
+      "exact_codes_match": true,
+      "semantic_issues": [
+        {
+          "code": "paired_ci_invalid_sample",
+          "path": "comparisons[0].deltas[4]",
+          "message": "Paired CI presence mismatch for faithfulness_mean: stored present=True, expected present on full identical non-null sample=False"
+        }
+      ]
+    },
+    {
+      "file": "03-paired-ci-understates-sample-count.json",
+      "title": "paired_sample_n 2 while 3 full pairs exist",
+      "rationale": "paired_sample_n must equal exact full pair count.",
+      "failure_class": "semantic (0 JSON Schema errors, fails semantic validation)",
+      "recomputed_content_hash_after_mutation": true,
+      "schema_error_count": 0,
+      "semantic_issue_count": 1,
+      "semantic_codes": [
+        "paired_ci_invalid_sample"
+      ],
+      "expected_codes": [
+        "paired_ci_invalid_sample"
+      ],
+      "exact_codes_match": true,
+      "semantic_issues": [
+        {
+          "code": "paired_ci_invalid_sample",
+          "path": "comparisons[0].deltas[9].paired_sample_n",
+          "message": "paired_sample_n 2 != full non-null pair count 3"
+        }
+      ]
+    },
+    {
+      "file": "04-paired-ci-bounds-not-from-pairs.json",
+      "title": "Paired CI bounds arbitrary rather than bootstrap of pairs",
+      "rationale": "Bounds checked against deterministic bootstrap of paired diffs.",
+      "failure_class": "semantic (0 JSON Schema errors, fails semantic validation)",
+      "recomputed_content_hash_after_mutation": true,
+      "schema_error_count": 0,
+      "semantic_issue_count": 1,
+      "semantic_codes": [
+        "paired_ci_value_mismatch"
+      ],
+      "expected_codes": [
+        "paired_ci_value_mismatch"
+      ],
+      "exact_codes_match": true,
+      "semantic_issues": [
+        {
+          "code": "paired_ci_value_mismatch",
+          "path": "comparisons[0].deltas[9].paired_delta_ci95",
+          "message": "paired_delta_ci95 [-999.0, 999.0] != deterministic bootstrap CI [-0.0004, -0.0002]"
+        }
+      ]
+    },
+    {
+      "file": "05-verified-comparison-on-unverified-runs.json",
+      "title": "verified_comparison true on unverified runs",
+      "rationale": "Cross-run verified_live check fails closed.",
+      "failure_class": "semantic (0 JSON Schema errors, fails semantic validation)",
+      "recomputed_content_hash_after_mutation": true,
+      "schema_error_count": 0,
+      "semantic_issue_count": 3,
+      "semantic_codes": [
+        "caveats_mismatch",
+        "comparison_metadata_mismatch",
+        "comparison_verified_contradiction"
+      ],
+      "expected_codes": [
+        "comparison_verified_contradiction"
+      ],
+      "exact_codes_match": false,
+      "semantic_issues": [
+        {
+          "code": "caveats_mismatch",
+          "path": "comparisons[0].matched_inputs.caveats",
+          "message": "caveats [] != derived caveats ['Both runs are synthetic offline fixtures, not verified live measurements.']"
+        },
+        {
+          "code": "comparison_metadata_mismatch",
+          "path": "comparisons[0].synthetic",
+          "message": "stored synthetic=False != derived True"
+        },
+        {
+          "code": "comparison_verified_contradiction",
+          "path": "comparisons[0].verified_comparison",
+          "message": "stored verified_comparison=True != derived False"
+        }
+      ]
+    },
+    {
+      "file": "06-verified-live-stale-false-on-clean-run.json",
+      "title": "verified_live false when clean live evidence gives true",
+      "rationale": "Contradictory verification flags rejected in both directions.",
+      "failure_class": "semantic (0 JSON Schema errors, fails semantic validation)",
+      "recomputed_content_hash_after_mutation": true,
+      "schema_error_count": 0,
+      "semantic_issue_count": 1,
+      "semantic_codes": [
+        "verified_live_contradiction"
+      ],
+      "expected_codes": [
+        "verified_live_contradiction"
+      ],
+      "exact_codes_match": true,
+      "semantic_issues": [
+        {
+          "code": "verified_live_contradiction",
+          "path": "runs[0].verified_live",
+          "message": "stored verified_live=False != strict recomputation True"
+        }
+      ]
+    },
+    {
+      "file": "07-excerpt-tampered-matching-hash.json",
+      "title": "Tampered excerpt with updated sha256",
+      "rationale": "On-disk corpus substring check independent of excerpt hash.",
+      "failure_class": "semantic (0 JSON Schema errors, fails semantic validation)",
+      "recomputed_content_hash_after_mutation": true,
+      "schema_error_count": 0,
+      "semantic_issue_count": 1,
+      "semantic_codes": [
+        "excerpt_not_in_public_corpus"
+      ],
+      "expected_codes": [
+        "excerpt_not_in_public_corpus"
+      ],
+      "exact_codes_match": true,
+      "semantic_issues": [
+        {
+          "code": "excerpt_not_in_public_corpus",
+          "path": "examples[0].citations[0].excerpt",
+          "message": "excerpt is not a verbatim substring of document corpus/diversification.md"
+        }
+      ]
+    },
+    {
+      "file": "08-local-user-path-in-answer.json",
+      "title": "Local path in answer_text",
+      "rationale": "Privacy regex semantic check on free text.",
+      "failure_class": "semantic (0 JSON Schema errors, fails semantic validation)",
+      "recomputed_content_hash_after_mutation": true,
+      "schema_error_count": 0,
+      "semantic_issue_count": 1,
+      "semantic_codes": [
+        "private_path_or_trace_leak"
+      ],
+      "expected_codes": [
+        "private_path_or_trace_leak"
+      ],
+      "exact_codes_match": true,
+      "semantic_issues": [
+        {
+          "code": "private_path_or_trace_leak",
+          "path": "examples[0].answer_text",
+          "message": "Text contains local filesystem path or trace directory pattern"
+        }
+      ]
+    },
+    {
+      "file": "09-metric-delta-arithmetic-wrong.json",
+      "title": "delta arithmetic wrong",
+      "rationale": "delta must equal rounded(candidate - baseline).",
+      "failure_class": "semantic (0 JSON Schema errors, fails semantic validation)",
+      "recomputed_content_hash_after_mutation": true,
+      "schema_error_count": 0,
+      "semantic_issue_count": 1,
+      "semantic_codes": [
+        "metric_delta_mismatch"
+      ],
+      "expected_codes": [
+        "metric_delta_mismatch"
+      ],
+      "exact_codes_match": true,
+      "semantic_issues": [
+        {
+          "code": "metric_delta_mismatch",
+          "path": "comparisons[0].deltas[9].delta",
+          "message": "delta 0.9997333333 != rounded(candidate - baseline) -0.0002666667"
+        }
+      ]
+    },
+    {
+      "file": "10-guide-preset-missing-unsupported.json",
+      "title": "Missing unsupported primary example",
+      "rationale": "Guide preset primary scenario coverage is semantic.",
+      "failure_class": "semantic (0 JSON Schema errors, fails semantic validation)",
+      "recomputed_content_hash_after_mutation": true,
+      "schema_error_count": 0,
+      "semantic_issue_count": 1,
+      "semantic_codes": [
+        "guide_primary_scenarios_missing"
+      ],
+      "expected_codes": [
+        "guide_primary_scenarios_missing"
+      ],
+      "exact_codes_match": true,
+      "semantic_issues": [
+        {
+          "code": "guide_primary_scenarios_missing",
+          "path": "examples",
+          "message": "Guide preset requires primary cited/unsupported/block once each; got ['block', 'cited']"
+        }
+      ]
+    },
+    {
+      "file": "11-config-fingerprint-repeated-b-chars.json",
+      "title": "config_fingerprint repeated b characters not matching preimage",
+      "rationale": "Run config_fingerprint recomputed from documented canonical preimage.",
+      "failure_class": "semantic (0 JSON Schema errors, fails semantic validation)",
+      "recomputed_content_hash_after_mutation": true,
+      "schema_error_count": 0,
+      "semantic_issue_count": 1,
+      "semantic_codes": [
+        "config_fingerprint_mismatch"
+      ],
+      "expected_codes": [
+        "config_fingerprint_mismatch"
+      ],
+      "exact_codes_match": true,
+      "semantic_issues": [
+        {
+          "code": "config_fingerprint_mismatch",
+          "path": "runs[0].config.config_fingerprint",
+          "message": "config_fingerprint does not match canonical preimage hash of provider/models/non-null config"
+        }
+      ]
+    },
+    {
+      "file": "12-config-diffs-missing-models-grader.json",
+      "title": "config_diffs omits differing models.grader",
+      "rationale": "Complete config_diffs recomputed from references including models.grader.",
+      "failure_class": "semantic (0 JSON Schema errors, fails semantic validation)",
+      "recomputed_content_hash_after_mutation": true,
+      "schema_error_count": 0,
+      "semantic_issue_count": 1,
+      "semantic_codes": [
+        "config_diffs_mismatch"
+      ],
+      "expected_codes": [
+        "config_diffs_mismatch"
+      ],
+      "exact_codes_match": true,
+      "semantic_issues": [
+        {
+          "code": "config_diffs_mismatch",
+          "path": "comparisons[0].config_diffs",
+          "message": "config_diffs list/fields/values do not equal complete diff computed from referenced runs (includes provider, models.* roles incl. generation/grader, config.* keys)"
+        }
+      ]
+    },
+    {
+      "file": "13-caveats-omit-real-mismatch.json",
+      "title": "caveats omit real case/hash mismatch caveats on mismatched comparison",
+      "rationale": "caveats derived from actual referenced runs mismatches.",
+      "failure_class": "semantic (0 JSON Schema errors, fails semantic validation)",
+      "recomputed_content_hash_after_mutation": true,
+      "schema_error_count": 0,
+      "semantic_issue_count": 1,
+      "semantic_codes": [
+        "caveats_mismatch"
+      ],
+      "expected_codes": [
+        "caveats_mismatch"
+      ],
+      "exact_codes_match": true,
+      "semantic_issues": [
+        {
+          "code": "caveats_mismatch",
+          "path": "comparisons[1].matched_inputs.caveats",
+          "message": "caveats [] != derived caveats ['Both runs are synthetic offline fixtures, not verified live measurements.', 'Case ID sets differ (2 matched of 3 baseline / 3 candidate).', 'Corpus hashes are unknown or do not match.', 'Golden dataset hashes are missing or do not match.', 'Non-provider settings differ or unknown: retrieval.']"
+        }
+      ]
+    },
+    {
+      "file": "14-nondegenerate-paired-ci-on-constant-minus-005-diffs.json",
+      "title": "Nondegenerate interval on constant -0.05 paired diffs",
+      "rationale": "Constant paired differences [-0.05]*3 must yield point interval [-0.05, -0.05], never nondegenerate interval.",
+      "failure_class": "semantic (0 JSON Schema errors, fails semantic validation)",
+      "recomputed_content_hash_after_mutation": true,
+      "schema_error_count": 0,
+      "semantic_issue_count": 1,
+      "semantic_codes": [
+        "paired_ci_value_mismatch"
+      ],
+      "expected_codes": [
+        "paired_ci_value_mismatch"
+      ],
+      "exact_codes_match": true,
+      "semantic_issues": [
+        {
+          "code": "paired_ci_value_mismatch",
+          "path": "comparisons[0].deltas[1].paired_delta_ci95",
+          "message": "paired_delta_ci95 [-0.12, 0.0] != deterministic bootstrap CI [-0.05, -0.05]"
+        }
+      ]
+    },
+    {
+      "file": "15-unresolved-chunk-id-with-valid-doc-excerpt.json",
+      "title": "Unresolved chunk_id #1 with valid document excerpt",
+      "rationale": "Excerpt is verbatim in document and sha matches, but chunk_id #1 does not resolve in public chunker output (only diversification#0 exists).",
+      "failure_class": "semantic (0 JSON Schema errors, fails semantic validation)",
+      "recomputed_content_hash_after_mutation": true,
+      "schema_error_count": 0,
+      "semantic_issue_count": 1,
+      "semantic_codes": [
+        "chunk_unresolved"
+      ],
+      "expected_codes": [
+        "chunk_unresolved"
+      ],
+      "exact_codes_match": true,
+      "semantic_issues": [
+        {
+          "code": "chunk_unresolved",
+          "path": "examples[0].citations[0].chunk_id",
+          "message": "chunk_id 'diversification#1' does not resolve to a chunk from public chunk_document (default 256/40); available IDs: ['diversification#0']"
+        }
+      ]
+    },
+    {
+      "file": "16-resolved-chunk-mismatched-citation-metadata.json",
+      "title": "Resolved chunk_id #0 with citation title differing from chunk metadata",
+      "rationale": "Citation metadata fields must equal resolved public chunk metadata.",
+      "failure_class": "semantic (0 JSON Schema errors, fails semantic validation)",
+      "recomputed_content_hash_after_mutation": true,
+      "schema_error_count": 0,
+      "semantic_issue_count": 1,
+      "semantic_codes": [
+        "citation_metadata_mismatch"
+      ],
+      "expected_codes": [
+        "citation_metadata_mismatch"
+      ],
+      "exact_codes_match": true,
+      "semantic_issues": [
+        {
+          "code": "citation_metadata_mismatch",
+          "path": "examples[0].citations[0].title",
+          "message": "title='Wrong fabricated title' != resolved chunk metadata 'Diversification and Asset Allocation Basics'"
+        }
+      ]
+    },
+    {
+      "file": "17-answer-text-chunk-ref-not-in-citations.json",
+      "title": "answer_text cites [diversification#1] absent from example citations",
+      "rationale": "Bracketed chunk refs in answer_text must all exist among example citation chunk_ids.",
+      "failure_class": "semantic (0 JSON Schema errors, fails semantic validation)",
+      "recomputed_content_hash_after_mutation": true,
+      "schema_error_count": 0,
+      "semantic_issue_count": 1,
+      "semantic_codes": [
+        "answer_citation_ref_mismatch"
+      ],
+      "expected_codes": [
+        "answer_citation_ref_mismatch"
+      ],
+      "exact_codes_match": true,
+      "semantic_issues": [
+        {
+          "code": "answer_citation_ref_mismatch",
+          "path": "examples[0].answer_text",
+          "message": "answer_text references chunk 'diversification#1' not present in example citations ['diversification#0']"
+        }
+      ]
+    }
+  ]
+}

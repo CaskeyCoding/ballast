@@ -1,0 +1,268 @@
+{
+  "schema_version": "1.0.0",
+  "fixture_package_revision": "1.0.0-fixtures.2",
+  "kind": "schema-invalid-manifest",
+  "count": 19,
+  "summary": {
+    "all_fail_json_schema": true
+  },
+  "fixtures": [
+    {
+      "file": "01-verified-live-with-cached-replies.json",
+      "title": "verified_live true with cached_replies 2",
+      "expected_rule": "verified_live conditional forbids nonzero cached_replies.",
+      "failure_class": "schema (fails JSON Schema validation)",
+      "schema_error_count": 1,
+      "first_schema_error_path": [
+        "runs",
+        "0"
+      ],
+      "first_schema_error_message": "{'run_id': 'fixture-model-a', 'provider': 'fixture-provider-a', 'generation_model': 'fixture-model-a', 'judge_model': 'fixture-judge-model', 'models': {'generation': 'fixture-model-a', 'judge': 'fixture-judge-model', 'gr"
+    },
+    {
+      "file": "02-verified-live-missing-cache-provenance.json",
+      "title": "verified_live true with unknown cached_replies",
+      "expected_rule": "verified_live fails closed when cached_replies unknown on cached run.",
+      "failure_class": "schema (fails JSON Schema validation)",
+      "schema_error_count": 1,
+      "first_schema_error_path": [
+        "runs",
+        "0"
+      ],
+      "first_schema_error_message": "{'run_id': 'fixture-model-a', 'provider': 'fixture-provider-a', 'generation_model': 'fixture-model-a', 'judge_model': 'fixture-judge-model', 'models': {'generation': 'fixture-model-a', 'judge': 'fixture-judge-model', 'gr"
+    },
+    {
+      "file": "03-contradictory-cache-evidence.json",
+      "title": "eval_cache_enabled false but cached_replies positive",
+      "expected_rule": "Schema not-rule rejects contradictory cache fields.",
+      "failure_class": "schema (fails JSON Schema validation)",
+      "schema_error_count": 1,
+      "first_schema_error_path": [
+        "runs",
+        "1"
+      ],
+      "first_schema_error_message": "{'run_id': 'fixture-model-b', 'provider': 'fixture-provider-b', 'generation_model': 'fixture-model-b', 'judge_model': 'fixture-judge-model', 'models': {'generation': 'fixture-model-b', 'judge': 'fixture-judge-model', 'gr"
+    },
+    {
+      "file": "04-attested-without-attestation-ref.json",
+      "title": "maintainer_attested true with null attestation_ref",
+      "expected_rule": "maintainer_attested requires non-empty attestation_ref.",
+      "failure_class": "schema (fails JSON Schema validation)",
+      "schema_error_count": 1,
+      "first_schema_error_path": [
+        "runs",
+        "0",
+        "attestation_ref"
+      ],
+      "first_schema_error_message": "None is not of type 'string'"
+    },
+    {
+      "file": "05-false-attestation-with-ref.json",
+      "title": "maintainer_attested false but attestation_ref set",
+      "expected_rule": "attestation_ref must be null when maintainer_attested false.",
+      "failure_class": "schema (fails JSON Schema validation)",
+      "schema_error_count": 1,
+      "first_schema_error_path": [
+        "runs",
+        "0",
+        "attestation_ref"
+      ],
+      "first_schema_error_message": "None was expected"
+    },
+    {
+      "file": "06-verified-comparison-mismatched-judge.json",
+      "title": "verified_comparison true while same_judge_model false",
+      "expected_rule": "verified_comparison requires same_judge_model true.",
+      "failure_class": "schema (fails JSON Schema validation)",
+      "schema_error_count": 1,
+      "first_schema_error_path": [
+        "comparisons",
+        "0",
+        "matched_inputs",
+        "same_judge_model"
+      ],
+      "first_schema_error_message": "True was expected"
+    },
+    {
+      "file": "07-verified-comparison-unknown-corpus-hash.json",
+      "title": "verified_comparison true with corpus_hashes_known_equal null",
+      "expected_rule": "verified_comparison requires known matching corpus hashes.",
+      "failure_class": "schema (fails JSON Schema validation)",
+      "schema_error_count": 1,
+      "first_schema_error_path": [
+        "comparisons",
+        "0",
+        "matched_inputs",
+        "corpus_hashes_known_equal"
+      ],
+      "first_schema_error_message": "True was expected"
+    },
+    {
+      "file": "08-verified-comparison-with-caveats.json",
+      "title": "verified_comparison true with non-empty caveats",
+      "expected_rule": "verified_comparison requires empty caveats.",
+      "failure_class": "schema (fails JSON Schema validation)",
+      "schema_error_count": 1,
+      "first_schema_error_path": [
+        "comparisons",
+        "0",
+        "matched_inputs",
+        "caveats"
+      ],
+      "first_schema_error_message": "['unexpected caveat'] is expected to be empty"
+    },
+    {
+      "file": "09-paired-ci-on-latency-percentile.json",
+      "title": "paired_delta_ci95 non-null on latency_p95_ms",
+      "expected_rule": "Percentile metrics cannot carry mean paired CI.",
+      "failure_class": "schema (fails JSON Schema validation)",
+      "schema_error_count": 2,
+      "first_schema_error_path": [
+        "comparisons",
+        "0",
+        "deltas",
+        "8",
+        "paired_delta_ci95"
+      ],
+      "first_schema_error_message": "None was expected"
+    },
+    {
+      "file": "10-paired-ci-missing-sample-size.json",
+      "title": "paired_delta_ci95 array with paired_sample_n null",
+      "expected_rule": "paired_sample_n must be integer when paired CI array present.",
+      "failure_class": "schema (fails JSON Schema validation)",
+      "schema_error_count": 1,
+      "first_schema_error_path": [
+        "comparisons",
+        "0",
+        "deltas",
+        "9",
+        "paired_sample_n"
+      ],
+      "first_schema_error_message": "None is not of type 'integer'"
+    },
+    {
+      "file": "11-unverified-excerpt-flag.json",
+      "title": "excerpt_verified false",
+      "expected_rule": "excerpt_verified must be const true.",
+      "failure_class": "schema (fails JSON Schema validation)",
+      "schema_error_count": 1,
+      "first_schema_error_path": [
+        "examples",
+        "0",
+        "citations",
+        "0",
+        "excerpt_verified"
+      ],
+      "first_schema_error_message": "True was expected"
+    },
+    {
+      "file": "12-guard-outcome-includes-reason.json",
+      "title": "guard_outcomes includes reason field",
+      "expected_rule": "Guard outcomes forbid reason/detail/message.",
+      "failure_class": "schema (fails JSON Schema validation)",
+      "schema_error_count": 2,
+      "first_schema_error_path": [
+        "examples",
+        "2",
+        "guard_outcomes",
+        "0"
+      ],
+      "first_schema_error_message": "Additional properties are not allowed ('reason' was unexpected)"
+    },
+    {
+      "file": "13-self-heal-marked-primary.json",
+      "title": "self_heal with is_extra false",
+      "expected_rule": "self_heal must be is_extra true.",
+      "failure_class": "schema (fails JSON Schema validation)",
+      "schema_error_count": 1,
+      "first_schema_error_path": [
+        "examples",
+        "3",
+        "is_extra"
+      ],
+      "first_schema_error_message": "True was expected"
+    },
+    {
+      "file": "14-block-outcome-unblocked.json",
+      "title": "outcome block with blocked false",
+      "expected_rule": "outcome block requires blocked true.",
+      "failure_class": "schema (fails JSON Schema validation)",
+      "schema_error_count": 1,
+      "first_schema_error_path": [
+        "examples",
+        "2",
+        "blocked"
+      ],
+      "first_schema_error_message": "True was expected"
+    },
+    {
+      "file": "15-refusal-marked-blocked.json",
+      "title": "refusal with blocked true",
+      "expected_rule": "outcome refusal requires blocked false.",
+      "failure_class": "schema (fails JSON Schema validation)",
+      "schema_error_count": 1,
+      "first_schema_error_path": [
+        "examples",
+        "1",
+        "blocked"
+      ],
+      "first_schema_error_message": "False was expected"
+    },
+    {
+      "file": "16-duplicate-case-ids-in-run.json",
+      "title": "duplicate IDs in run case_ids",
+      "expected_rule": "case_ids uniqueItems true.",
+      "failure_class": "schema (fails JSON Schema validation)",
+      "schema_error_count": 1,
+      "first_schema_error_path": [
+        "runs",
+        "0",
+        "input_ref",
+        "case_ids"
+      ],
+      "first_schema_error_message": "['sample-q-001', 'sample-q-001', 'sample-q-003'] has non-unique elements"
+    },
+    {
+      "file": "17-latency-string-type.json",
+      "title": "example latency_ms string 'unavailable'",
+      "expected_rule": "latency_ms must be number or null.",
+      "failure_class": "schema (fails JSON Schema validation)",
+      "schema_error_count": 1,
+      "first_schema_error_path": [
+        "examples",
+        "0",
+        "latency_ms"
+      ],
+      "first_schema_error_message": "'unavailable' is not of type 'number', 'null'"
+    },
+    {
+      "file": "18-unknown-metric-key.json",
+      "title": "metrics has unknown metric key",
+      "expected_rule": "metrics propertyNames enum rejects unknown metric.",
+      "failure_class": "schema (fails JSON Schema validation)",
+      "schema_error_count": 1,
+      "first_schema_error_path": [
+        "runs",
+        "0",
+        "metrics"
+      ],
+      "first_schema_error_message": "'mystery_metric' is not one of ['faithfulness_mean', 'answer_relevancy_mean', 'context_precision_mean', 'context_recall_mean', 'citation_support_precision_mean', 'citation_support_recall_mean', 'hallucination_rate', 'ref"
+    },
+    {
+      "file": "19-absolute-local-path-source-doc.json",
+      "title": "source_doc is Windows absolute path",
+      "expected_rule": "source_doc pattern forbids backslashes/drive letters.",
+      "failure_class": "schema (fails JSON Schema validation)",
+      "schema_error_count": 2,
+      "first_schema_error_path": [
+        "examples",
+        "0",
+        "citations",
+        "0",
+        "source_doc"
+      ],
+      "first_schema_error_message": "'C:\\\\Users\\\\Eric\\\\corpus\\\\diversification.md' does not match '^[^\\\\\\\\]+$'"
+    }
+  ]
+}
