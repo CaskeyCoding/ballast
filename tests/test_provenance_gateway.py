@@ -1715,3 +1715,130 @@ def test_cached_reused_answer_object_is_isolated_across_retry_and_sequential_cal
         assert resp_locked.provenance.critic_supported is False
         assert cached_locked.text == original_text
         assert cached_locked.citations == [original_cit]
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "inplace_critic_false",
+        "inplace_abstained_true",
+        "replace_critic_false",
+        "replace_abstained_true",
+    ],
+)
+def test_second_post_hook_rebuilding_answer_cannot_undo_earlier_withdrawal(mode: str) -> None:
+    class _WithdrawFirst:
+        name = "withdraw-first"
+
+        def check(self, request: Request, answer: Answer) -> HookResult:
+            if mode == "inplace_critic_false":
+                answer.critic_supported = False
+                return HookResult.allow()
+            if mode == "inplace_abstained_true":
+                answer.abstained = True
+                return HookResult.allow()
+            if mode == "replace_critic_false":
+                return HookResult.modify_answer(
+                    Answer(
+                        text=answer.text,
+                        citations=list(answer.citations),
+                        supplied_chunk_ids=answer.supplied_chunk_ids,
+                        critic_supported=False,
+                    ),
+                    "withdraw-first",
+                    "critic false",
+                )
+            return HookResult.modify_answer(
+                Answer(
+                    text=answer.text,
+                    citations=list(answer.citations),
+                    supplied_chunk_ids=answer.supplied_chunk_ids,
+                    critic_supported=answer.critic_supported,
+                    abstained=True,
+                ),
+                "withdraw-first",
+                "abstained true",
+            )
+
+    class _RebuildFreshAnswer:
+        name = "rebuild-fresh"
+
+        def check(self, request: Request, answer: Answer) -> HookResult:
+            return HookResult.modify_answer(
+                Answer(
+                    text=answer.text,
+                    citations=list(answer.citations),
+                    supplied_chunk_ids=answer.supplied_chunk_ids,
+                    critic_supported=True,
+                    abstained=False,
+                ),
+                "rebuild-fresh",
+                "rebuilt answer with identical text",
+            )
+
+    gw = Gateway(
+        lambda q, c: Answer(
+            text="Diversification spreads risk [1].",
+            citations=[_cit(_VALID_CID_1)],
+            supplied_chunk_ids=(_VALID_CID_1,),
+            critic_supported=True,
+        ),
+        post_hooks=[_WithdrawFirst(), _RebuildFreshAnswer()],
+        corpus_index=_INDEX,
+        include_provenance=True,
+    )
+    resp = gw.process("Why diversify?")
+
+    assert resp.blocked is False
+    assert resp.provenance is not None
+    assert resp.provenance.grade == EpistemicGrade.ABSTAINED
+    assert resp.provenance.confidence_cap == 0.0
+    assert resp.provenance.answer_accepted is False
+    assert resp.provenance.critic_supported is False
+
+
+def test_retry_after_first_try_withdrawal_and_block_grades_cited_when_clean() -> None:
+    attempt = 0
+
+    class _WithdrawTryOneOnly:
+        name = "withdraw-try-one"
+
+        def check(self, request: Request, answer: Answer) -> HookResult:
+            if attempt == 1:
+                answer.critic_supported = False
+                answer.abstained = True
+            return HookResult.allow()
+
+    class _BlockTryOneOnly:
+        name = "block-try-one"
+
+        def check(self, request: Request, answer: Answer) -> HookResult:
+            if attempt == 1:
+                return HookResult.block("retry-rule", "try again")
+            return HookResult.allow()
+
+    def _handler(q: str, c: str | None) -> Answer:
+        nonlocal attempt
+        attempt += 1
+        return Answer(
+            text="Diversification spreads risk [1].",
+            citations=[_cit(_VALID_CID_1)],
+            supplied_chunk_ids=(_VALID_CID_1,),
+            critic_supported=True,
+        )
+
+    gw = Gateway(
+        _handler,
+        post_hooks=[_WithdrawTryOneOnly(), _BlockTryOneOnly()],
+        corpus_index=_INDEX,
+        include_provenance=True,
+    )
+    resp = gw.process("Why diversify?")
+
+    assert attempt == 2
+    assert resp.blocked is False
+    assert resp.provenance is not None
+    assert resp.provenance.grade == EpistemicGrade.CITED
+    assert resp.provenance.confidence_cap == 1.0
+    assert resp.provenance.answer_accepted is True
+    assert resp.provenance.critic_supported is True

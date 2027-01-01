@@ -21,7 +21,7 @@ from ballast.core.corpus import (
     resolve_strict_frontmatter,
 )
 from ballast.core.embed import HashingEmbedder
-from ballast.core.index import build_corpus_index
+from ballast.core.index import build_retrieval_index
 from ballast.core.ingest import build_index, chunk_corpus
 from ballast.core.llm import LLMResponse, Message
 from ballast.core.retrieve import Retriever
@@ -308,7 +308,7 @@ def test_subfolder_duplicate_filenames_produce_unique_posix_chunk_ids(tmp_path: 
     assert store.count() == 5
 
     cfg = Settings(_env_file=None, embedder="hashing", vector_store="memory")  # type: ignore[call-arg]
-    warm = build_corpus_index(tmp_path, settings=cfg, embedder=embedder)
+    warm = build_retrieval_index(tmp_path, settings=cfg, embedder=embedder)
     assert warm.doc_count == 5
     assert warm.chunk_count == 5
     assert warm.store.count() == 5
@@ -350,7 +350,7 @@ def test_same_folder_md_and_txt_stems_do_not_collide(tmp_path: Path) -> None:
 
     embedder = HashingEmbedder()
     cfg = Settings(_env_file=None, embedder="hashing", vector_store="memory")  # type: ignore[call-arg]
-    warm = build_corpus_index(tmp_path, settings=cfg, embedder=embedder)
+    warm = build_retrieval_index(tmp_path, settings=cfg, embedder=embedder)
     assert warm.store.count() == 5
     retriever = warm.as_retriever()
     assert retriever.retrieve("obsidian facts", k=1)[0].chunk.chunk_id == "foo.md#0"

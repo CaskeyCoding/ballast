@@ -19,8 +19,8 @@ from typing import Any
 from ballast.core.config import Settings
 from ballast.core.cost import BudgetExceeded, CostMeter
 from ballast.core.embed import Embedder, get_embedder
-from ballast.core.epistemic import CorpusIndex as EpistemicCorpusIndex
-from ballast.core.index import CorpusIndex, validate_corpus_index_match
+from ballast.core.epistemic import CorpusIndex
+from ballast.core.index import RetrievalIndex, validate_retrieval_index_match
 from ballast.core.ingest import CORPUS_DIR, chunk_corpus, upsert_chunks
 from ballast.core.llm import LLMClient, LLMError
 from ballast.core.providers import create_client, create_registry
@@ -59,7 +59,7 @@ def build_gateway(
     base_client: LLMClient | None = None,
     settings: Settings | None = None,
     corpus_dir: Path | None = None,
-    corpus_index: CorpusIndex | None = None,
+    retrieval_index: RetrievalIndex | None = None,
     embedder: Embedder | None = None,
     policy_path: Path | str | None = None,
     strict_frontmatter: bool | None = None,
@@ -70,32 +70,32 @@ def build_gateway(
     registry = create_registry(settings)
     base = base_client if base_client is not None else create_client(settings)
     client = MeteredClient(base, CostMeter(settings.run_budget_usd), trace)
-    if corpus_index is not None:
-        validate_corpus_index_match(
-            corpus_index,
+    if retrieval_index is not None:
+        validate_retrieval_index_match(
+            retrieval_index,
             corpus_dir=corpus_dir,
             strict_frontmatter=strict_frontmatter,
             embedder=embedder,
-            explicit_settings=explicit_settings,
+            explicit_settings=explicit_settings if embedder is None else None,
             ambient_settings=settings,
         )
         pipeline_embedder = (
             embedder
             if embedder is not None
             else (
-                corpus_index.embedder
-                if explicit_settings is None and not corpus_index.built_from_settings
+                retrieval_index.embedder
+                if explicit_settings is None and not retrieval_index.built_from_settings
                 else None
             )
         )
-        active_corpus_index = EpistemicCorpusIndex.from_texts(dict(corpus_index.bm25_chunks))
+        active_corpus_index = CorpusIndex.from_texts(dict(retrieval_index.bm25_chunks))
         graph = build_pipeline(
             settings,
             client,
             registry,
             trace,
             embedder=pipeline_embedder,
-            corpus_index=corpus_index,
+            retrieval_index=retrieval_index,
             corpus_dir=corpus_dir,
             strict_frontmatter=strict_frontmatter,
         )
@@ -120,7 +120,7 @@ def build_gateway(
         pairs = [(c.chunk_id, c.text) for c in chunks]
         if isinstance(store, ChromaStore):  # a saved database may hold edited or deleted documents
             store.keep_only([chunk_id for chunk_id, _ in pairs])
-        active_corpus_index = EpistemicCorpusIndex.from_texts(dict(pairs))
+        active_corpus_index = CorpusIndex.from_texts(dict(pairs))
         graph = build_pipeline(
             settings,
             client,

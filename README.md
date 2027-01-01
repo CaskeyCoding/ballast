@@ -330,7 +330,7 @@ Refunds take five working days.
 An empty or missing folder raises `ValueError: no corpus documents found under my_docs`. With
 `VECTOR_STORE=chroma`, several folders can share one `CHROMA_DIR`: each keeps its own documents.
 To reuse one warm index across many queries without re-reading or re-embedding, build it once with
-`ballast.core.index.build_corpus_index(Path("my_docs"))` and pass `corpus_index=...` (and
+`ballast.core.index.build_retrieval_index(Path("my_docs"))` and pass `retrieval_index=...` (and
 optionally `policy_path=...` for custom YAML rules) to `build_gateway`.
 
 To drive it in tests or offline with no API key, use `Settings.offline()` and inject a fake client:

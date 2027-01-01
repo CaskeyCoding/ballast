@@ -632,7 +632,11 @@ class Gateway:
         )
 
     def _run_post(
-        self, request: Request, answer: Answer, audit: list[AuditEntry]
+        self,
+        request: Request,
+        answer: Answer,
+        audit: list[AuditEntry],
+        rejections: set[str] | None = None,
     ) -> tuple[Answer, HookResult | None]:
         """Run post-hooks; return (answer, first blocking result) without rebuilding Answer."""
         for post in self._post:
@@ -640,6 +644,12 @@ class Gateway:
             audit.append(AuditEntry("output", post.name, result.action, result.rule, result.reason))
             if result.action == "block":
                 return answer, result
+            if rejections is not None:
+                for seen in (answer, result.answer):
+                    if getattr(seen, "critic_supported", None) is False:
+                        rejections.add("critic")
+                    if getattr(seen, "abstained", False):
+                        rejections.add("abstained")
             if result.action == "modify" and result.answer is not None:
                 answer = result.answer
         return answer, None
@@ -738,7 +748,8 @@ class Gateway:
         pre_hook_abstained = answer.abstained if want else False
         if want:
             answer = _copy_answer_for_hooks(answer)
-        answer, blocked = self._run_post(request, answer, audit)
+        rejections: set[str] | None = set() if want else None
+        answer, blocked = self._run_post(request, answer, audit, rejections)
 
         if blocked is not None:
             # GW-12: one corrected retry before falling back.
@@ -751,7 +762,8 @@ class Gateway:
             pre_hook_abstained = answer.abstained if want else False
             if want:
                 answer = _copy_answer_for_hooks(answer)
-            answer, blocked = self._run_post(request, answer, audit)
+            rejections = set() if want else None
+            answer, blocked = self._run_post(request, answer, audit, rejections)
 
         if blocked is not None:
             return self._finalize_response(
@@ -774,9 +786,9 @@ class Gateway:
 
         modified_by_post = want and answer.text != pre_hook_text
         if want:
-            if getattr(answer, "critic_supported", None) is False:
+            if rejections and "critic" in rejections:
                 pre_hook_critic_supported = False
-            if bool(getattr(answer, "abstained", False)):
+            if rejections and "abstained" in rejections:
                 pre_hook_abstained = True
         return self._finalize_response(
             answer=answer,

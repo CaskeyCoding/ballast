@@ -1,12 +1,12 @@
-"""Reusable warm corpus index: ingest, chunk, and embed once; query many times.
+"""Reusable warm retrieval index: ingest, chunk, and embed once; query many times.
 
-`build_corpus_index` loads a corpus directory, computes a deterministic SHA-256 fingerprint over
+`build_retrieval_index` loads a corpus directory, computes a deterministic SHA-256 fingerprint over
 `(sorted relative posix paths, raw file bytes, chunk settings, embedder identifier)`, chunks and
-embeds every document once, and returns an immutable `CorpusIndex`. Callers reuse
-`corpus_index.as_retriever(...)` (or pass `corpus_index=` into `rag.pipeline` / `rag.ask`) across
-many queries without re-reading files or re-embedding documents. When backed by a persistent Chroma
-store, each fingerprint uses its own subfolder database so distinct corpora never bleed into each
-other.
+embeds every document once, and returns an immutable `RetrievalIndex`. Callers reuse
+`retrieval_index.as_retriever(...)` (or pass `retrieval_index=` into `rag.pipeline` / `rag.ask`)
+across many queries without re-reading files or re-embedding documents. When backed by a persistent
+Chroma store, each fingerprint uses its own subfolder database so distinct corpora never bleed into
+each other.
 """
 
 from __future__ import annotations
@@ -112,8 +112,8 @@ def _embed_texts(embedder: Embedder, texts: Sequence[str]) -> list[Vector]:
 
 
 @dataclass(frozen=True)
-class CorpusIndex:
-    """A warm, reusable index over one corpus directory."""
+class RetrievalIndex:
+    """A warm, reusable vector + BM25 index over one corpus directory."""
 
     corpus_dir: Path
     fingerprint: str
@@ -127,7 +127,6 @@ class CorpusIndex:
     settings: Settings
     strict_frontmatter: bool = False
     built_from_settings: bool = True
-    configured_embedder: str = ""
     max_tokens: int = 256
     overlap_tokens: int = 40
 
@@ -152,8 +151,8 @@ class CorpusIndex:
         )
 
 
-def validate_corpus_index_match(
-    corpus_index: CorpusIndex,
+def validate_retrieval_index_match(
+    retrieval_index: RetrievalIndex,
     *,
     corpus_dir: Path | str | None = None,
     strict_frontmatter: bool | None = None,
@@ -161,43 +160,43 @@ def validate_corpus_index_match(
     explicit_settings: Settings | None = None,
     ambient_settings: Settings | None = None,
 ) -> None:
-    """Validate that caller options do not silently conflict with a reused `CorpusIndex`."""
+    """Validate that caller options do not silently conflict with a reused `RetrievalIndex`."""
     if corpus_dir is not None:
-        if str(Path(corpus_dir).resolve()) != str(Path(corpus_index.corpus_dir).resolve()):
+        if str(Path(corpus_dir).resolve()) != str(Path(retrieval_index.corpus_dir).resolve()):
             raise ValueError(
-                "corpus_dir does not match the provided corpus_index; omit corpus_dir or pass "
-                "the same directory used to build corpus_index"
+                "corpus_dir does not match the provided retrieval_index; omit corpus_dir or pass "
+                "the same directory used to build retrieval_index"
             )
     if strict_frontmatter is not None:
-        if bool(strict_frontmatter) != bool(corpus_index.strict_frontmatter):
+        if bool(strict_frontmatter) != bool(retrieval_index.strict_frontmatter):
             raise ValueError(
                 f"strict_frontmatter={strict_frontmatter!r} does not match "
-                f"corpus_index.strict_frontmatter={corpus_index.strict_frontmatter!r}"
+                f"retrieval_index.strict_frontmatter={retrieval_index.strict_frontmatter!r}"
             )
     if embedder is not None:
         actual_id = embedder_identifier(embedder)
-        if actual_id != corpus_index.embedder_id:
+        if actual_id != retrieval_index.embedder_id:
             raise ValueError(
                 f"embedder {actual_id!r} does not match "
-                f"corpus_index.embedder_id={corpus_index.embedder_id!r}"
+                f"retrieval_index.embedder_id={retrieval_index.embedder_id!r}"
             )
     if explicit_settings is not None:
         expected_id = configured_embedder_id(explicit_settings)
-        if expected_id != corpus_index.embedder_id:
+        if expected_id != retrieval_index.embedder_id:
             raise ValueError(
                 f"settings embedder {expected_id!r} does not match "
-                f"corpus_index.embedder_id={corpus_index.embedder_id!r}"
+                f"retrieval_index.embedder_id={retrieval_index.embedder_id!r}"
             )
-    elif embedder is None and corpus_index.built_from_settings and ambient_settings is not None:
+    elif embedder is None and retrieval_index.built_from_settings and ambient_settings is not None:
         ambient_id = configured_embedder_id(ambient_settings)
-        if ambient_id != corpus_index.embedder_id:
+        if ambient_id != retrieval_index.embedder_id:
             raise ValueError(
                 f"ambient settings embedder {ambient_id!r} does not match "
-                f"corpus_index.embedder_id={corpus_index.embedder_id!r}"
+                f"retrieval_index.embedder_id={retrieval_index.embedder_id!r}"
             )
 
 
-def build_corpus_index(
+def build_retrieval_index(
     corpus_dir: Path | str | None = None,
     *,
     settings: Settings | None = None,
@@ -206,8 +205,8 @@ def build_corpus_index(
     max_tokens: int = 256,
     overlap_tokens: int = 40,
     strict_frontmatter: bool = False,
-) -> CorpusIndex:
-    """Ingest, chunk, and embed a corpus directory once into a reusable `CorpusIndex`."""
+) -> RetrievalIndex:
+    """Ingest, chunk, and embed a corpus directory once into a reusable `RetrievalIndex`."""
     cfg = settings or Settings()
     root = Path(corpus_dir) if corpus_dir is not None else CORPUS_DIR
     paths = iter_corpus_paths(root)
@@ -225,7 +224,7 @@ def build_corpus_index(
     )
     if persisting_chroma and _explicit_embedder_id(emb) is None:
         raise ValueError(
-            "persisting a CorpusIndex to Chroma requires an explicit non-empty string "
+            "persisting a RetrievalIndex to Chroma requires an explicit non-empty string "
             "'embedder_id', 'cache_id', or 'model_name' on the embedder so distinct models "
             "never share one saved database"
         )
@@ -271,7 +270,7 @@ def build_corpus_index(
 
     chunk_tuple = tuple(chunks)
     bm25_pairs = tuple((c.chunk_id, c.text) for c in chunk_tuple)
-    return CorpusIndex(
+    return RetrievalIndex(
         corpus_dir=root,
         fingerprint=fingerprint,
         embedder_id=emb_id,
@@ -284,7 +283,6 @@ def build_corpus_index(
         settings=cfg,
         strict_frontmatter=strict_frontmatter,
         built_from_settings=built_from_settings,
-        configured_embedder=configured_embedder_id(cfg),
         max_tokens=max_tokens,
         overlap_tokens=overlap_tokens,
     )
