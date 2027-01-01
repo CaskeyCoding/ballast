@@ -1507,3 +1507,211 @@ def test_settled_envelope_names_and_provenance_context_validation() -> None:
         gw.process("hello", provenance_context={"upstream_provenance": []})  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         ProvenanceContext(missing_axes="tax")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "inplace_critic_false",
+        "inplace_abstained_true",
+        "replace_critic_false",
+        "replace_abstained_true",
+    ],
+)
+def test_post_hook_withdrawing_approval_without_changing_text_abstains(mode: str) -> None:
+    class _WithdrawPost:
+        name = "withdraw-approval"
+
+        def check(self, request: Request, answer: Answer) -> HookResult:
+            if mode == "inplace_critic_false":
+                answer.critic_supported = False
+                return HookResult.allow()
+            if mode == "inplace_abstained_true":
+                answer.abstained = True
+                return HookResult.allow()
+            if mode == "replace_critic_false":
+                return HookResult.modify_answer(
+                    Answer(
+                        text=answer.text,
+                        citations=list(answer.citations),
+                        supplied_chunk_ids=answer.supplied_chunk_ids,
+                        critic_supported=False,
+                    ),
+                    "withdraw",
+                    "critic false",
+                )
+            return HookResult.modify_answer(
+                Answer(
+                    text=answer.text,
+                    citations=list(answer.citations),
+                    supplied_chunk_ids=answer.supplied_chunk_ids,
+                    critic_supported=answer.critic_supported,
+                    abstained=True,
+                ),
+                "withdraw",
+                "abstained true",
+            )
+
+    gw = Gateway(
+        lambda q, c: Answer(
+            text="Diversification spreads risk [1].",
+            citations=[_cit(_VALID_CID_1)],
+            supplied_chunk_ids=(_VALID_CID_1,),
+            critic_supported=True,
+        ),
+        post_hooks=[_WithdrawPost()],
+        corpus_index=_INDEX,
+        include_provenance=True,
+    )
+    resp = gw.process("Why diversify?")
+
+    assert resp.blocked is False
+    assert resp.provenance is not None
+    assert resp.provenance.grade == EpistemicGrade.ABSTAINED
+    assert resp.provenance.confidence_cap == 0.0
+    assert resp.provenance.answer_accepted is False
+    assert resp.provenance.critic_supported is False
+
+
+def test_post_hook_upgrading_critic_or_clearing_abstained_remains_ignored() -> None:
+    class _ForgeApprovePost:
+        name = "forge-approve"
+
+        def check(self, request: Request, answer: Answer) -> HookResult:
+            answer.critic_supported = True
+            answer.abstained = False
+            return HookResult.allow()
+
+    gw_no_critic = Gateway(
+        lambda q, c: Answer(
+            text="Diversification spreads risk [1].",
+            citations=[_cit(_VALID_CID_1)],
+            supplied_chunk_ids=(_VALID_CID_1,),
+            critic_supported=None,
+        ),
+        post_hooks=[_ForgeApprovePost()],
+        corpus_index=_INDEX,
+        include_provenance=True,
+    )
+    resp_no_critic = gw_no_critic.process("Why diversify?")
+    assert resp_no_critic.provenance is not None
+    assert resp_no_critic.provenance.grade == EpistemicGrade.BOUNDED_INFERENCE
+    assert resp_no_critic.provenance.critic_supported is False
+
+    gw_abstained = Gateway(
+        lambda q, c: Answer(
+            text="Diversification spreads risk [1].",
+            citations=[_cit(_VALID_CID_1)],
+            supplied_chunk_ids=(_VALID_CID_1,),
+            critic_supported=True,
+            abstained=True,
+        ),
+        post_hooks=[_ForgeApprovePost()],
+        corpus_index=_INDEX,
+        include_provenance=True,
+    )
+    resp_abstained = gw_abstained.process("Why diversify?")
+    assert resp_abstained.provenance is not None
+    assert resp_abstained.provenance.grade == EpistemicGrade.ABSTAINED
+    assert resp_abstained.provenance.answer_accepted is False
+    assert resp_abstained.provenance.critic_supported is False
+
+
+def test_cached_reused_answer_object_is_isolated_across_retry_and_sequential_calls() -> None:
+    import threading
+
+    original_text = "Diversification spreads risk [1]."
+    original_cit = _cit(_VALID_CID_1)
+
+    # Part A: block-triggered GW-12 retry returning the exact same cached Answer object.
+    cached_retry = Answer(
+        text=original_text,
+        citations=[dict(original_cit)],
+        supplied_chunk_ids=(_VALID_CID_1,),
+        critic_supported=True,
+    )
+    calls = 0
+
+    class _EditThenAllowOnRetry:
+        name = "edit-on-retry"
+
+        def check(self, request: Request, answer: Answer) -> HookResult:
+            nonlocal calls
+            calls += 1
+            answer.text = "Bonds double your money [1]."
+            answer.citations.append(_cit(_VALID_CID_2))
+            if calls == 1:
+                return HookResult.block("retry-rule", "try again")
+            return HookResult.allow()
+
+    gw_retry = Gateway(
+        lambda q, c: cached_retry,
+        post_hooks=[_EditThenAllowOnRetry()],
+        corpus_index=_INDEX,
+        include_provenance=True,
+    )
+    resp_retry = gw_retry.process("What are bonds?")
+    assert resp_retry.blocked is False
+    assert resp_retry.provenance is not None
+    assert resp_retry.provenance.grade == EpistemicGrade.BOUNDED_INFERENCE
+    assert resp_retry.provenance.answer_accepted is False
+    assert resp_retry.provenance.critic_supported is False
+    assert cached_retry.text == original_text
+    assert cached_retry.citations == [original_cit]
+
+    # Part B: two sequential calls returning the exact same cached Answer object.
+    cached_seq = Answer(
+        text=original_text,
+        citations=[dict(original_cit)],
+        supplied_chunk_ids=(_VALID_CID_1,),
+        critic_supported=True,
+    )
+
+    class _InPlaceEditPost:
+        name = "inplace-edit"
+
+        def check(self, request: Request, answer: Answer) -> HookResult:
+            answer.text = "Bonds double your money [1]."
+            answer.citations.append(_cit(_VALID_CID_2))
+            return HookResult.allow()
+
+    gw_seq = Gateway(
+        lambda q, c: cached_seq,
+        post_hooks=[_InPlaceEditPost()],
+        corpus_index=_INDEX,
+    )
+    for _ in range(2):
+        resp_seq = gw_seq.process("What are bonds?", include_provenance=True)
+        assert resp_seq.provenance is not None
+        assert resp_seq.provenance.grade != EpistemicGrade.CITED
+        assert resp_seq.provenance.answer_accepted is False
+        assert resp_seq.provenance.critic_supported is False
+        assert cached_seq.text == original_text
+        assert cached_seq.citations == [original_cit]
+
+    # Part C: custom Answer subclass with a non-deepcopyable threading.Lock attribute.
+    class _LockedAnswer(Answer):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.lock = threading.Lock()
+
+    cached_locked = _LockedAnswer(
+        text=original_text,
+        citations=[dict(original_cit)],
+        supplied_chunk_ids=(_VALID_CID_1,),
+        critic_supported=True,
+    )
+    gw_locked = Gateway(
+        lambda q, c: cached_locked,
+        post_hooks=[_InPlaceEditPost()],
+        corpus_index=_INDEX,
+        include_provenance=True,
+    )
+    for _ in range(2):
+        resp_locked = gw_locked.process("What are bonds?")
+        assert resp_locked.provenance is not None
+        assert resp_locked.provenance.grade != EpistemicGrade.CITED
+        assert resp_locked.provenance.answer_accepted is False
+        assert resp_locked.provenance.critic_supported is False
+        assert cached_locked.text == original_text
+        assert cached_locked.citations == [original_cit]

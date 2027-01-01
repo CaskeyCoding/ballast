@@ -281,3 +281,27 @@ def test_build_gateway_default_preserves_custom_answer_subclass_from_post_hook()
     assert resp.blocked is False
     assert resp.provenance is None
     assert type(resp.answer) is _CustomAnswer
+
+
+def test_provenance_off_accepts_nonstandard_handler_answers_like_main() -> None:
+    gw_none_cits = Gateway(lambda q, c: Answer("ok", None))  # type: ignore[arg-type]
+    resp_none = gw_none_cits.process("hello")
+    assert resp_none.blocked is False
+    assert resp_none.provenance is None
+    assert resp_none.answer.text == "ok"
+
+    class _MinimalAnswer:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+    gw_minimal = Gateway(lambda q, c: _MinimalAnswer("ok"))  # type: ignore[arg-type,return-value]
+    resp_minimal = gw_minimal.process("hello")
+    assert resp_minimal.blocked is False
+    assert resp_minimal.provenance is None
+    assert resp_minimal.answer.text == "ok"
+
+    gw_str = Gateway(lambda q, c: "ok")  # type: ignore[arg-type,return-value]
+    resp_str = gw_str.process("hello")
+    assert resp_str.blocked is False
+    assert resp_str.provenance is None
+    assert resp_str.answer == "ok"  # type: ignore[comparison-overlap]

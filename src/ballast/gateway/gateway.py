@@ -18,6 +18,7 @@ still be wrong.
 
 from __future__ import annotations
 
+import copy
 import logging
 import re
 from collections.abc import Callable, Iterable, Sequence
@@ -214,6 +215,17 @@ def _snapshot_supplied_ids(answer: Answer) -> tuple[str, ...]:
         for c in answer.citations
         if isinstance(c, dict) and str(c.get("chunk_id", "")).strip()
     )
+
+
+def _copy_answer_for_hooks(answer: Answer) -> Answer:
+    """Return an isolated copy of `answer` so in-place guard edits never corrupt cached objects."""
+    try:
+        return copy.deepcopy(answer)
+    except Exception:  # noqa: BLE001 - fallback for subclasses with non-deepcopyable attributes
+        copied = copy.copy(answer)
+        if isinstance(getattr(copied, "citations", None), list):
+            copied.citations = [dict(c) if isinstance(c, dict) else c for c in copied.citations]
+        return copied
 
 
 def _compact_lineage(
@@ -720,10 +732,12 @@ class Gateway:
                 request = result.request
 
         answer = self._handler(request.question, None)
-        pre_hook_text = answer.text
-        pre_hook_supplied_ids = _snapshot_supplied_ids(answer)
-        pre_hook_critic_supported = answer.critic_supported
-        pre_hook_abstained = answer.abstained
+        pre_hook_text: str | None = answer.text if want else None
+        pre_hook_supplied_ids = _snapshot_supplied_ids(answer) if want else ()
+        pre_hook_critic_supported = answer.critic_supported if want else None
+        pre_hook_abstained = answer.abstained if want else False
+        if want:
+            answer = _copy_answer_for_hooks(answer)
         answer, blocked = self._run_post(request, answer, audit)
 
         if blocked is not None:
@@ -731,10 +745,12 @@ class Gateway:
             correction = f"A prior answer was rejected ({blocked.rule}): {blocked.reason}. Fix it."
             audit.append(AuditEntry("output", "auto-retry", "retry", blocked.rule, correction))
             answer = self._handler(request.question, correction)
-            pre_hook_text = answer.text
-            pre_hook_supplied_ids = _snapshot_supplied_ids(answer)
-            pre_hook_critic_supported = answer.critic_supported
-            pre_hook_abstained = answer.abstained
+            pre_hook_text = answer.text if want else None
+            pre_hook_supplied_ids = _snapshot_supplied_ids(answer) if want else ()
+            pre_hook_critic_supported = answer.critic_supported if want else None
+            pre_hook_abstained = answer.abstained if want else False
+            if want:
+                answer = _copy_answer_for_hooks(answer)
             answer, blocked = self._run_post(request, answer, audit)
 
         if blocked is not None:
@@ -756,7 +772,12 @@ class Gateway:
                 proposed_confidence_cap=validated_conf,
             )
 
-        modified_by_post = answer.text != pre_hook_text
+        modified_by_post = want and answer.text != pre_hook_text
+        if want:
+            if getattr(answer, "critic_supported", None) is False:
+                pre_hook_critic_supported = False
+            if bool(getattr(answer, "abstained", False)):
+                pre_hook_abstained = True
         return self._finalize_response(
             answer=answer,
             blocked=False,
