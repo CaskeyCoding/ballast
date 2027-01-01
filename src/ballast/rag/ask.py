@@ -12,11 +12,14 @@ from __future__ import annotations
 import argparse
 import json
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from ballast.core.config import Settings
 from ballast.core.cost import BudgetExceeded, CostMeter
 from ballast.core.embed import get_embedder
+from ballast.core.epistemic import CorpusIndex
 from ballast.core.ingest import CORPUS_DIR, build_index, chunk_corpus
 from ballast.core.llm import LLMClient, LLMError
 from ballast.core.providers import create_client, create_registry
@@ -30,12 +33,32 @@ from ballast.obs.store import save_trace
 from ballast.rag.pipeline import build_pipeline
 
 
+def answer_from_rag_result(result: Mapping[str, Any]) -> Answer:
+    """Build a Gateway `Answer` carrying supplied source IDs and critic verdict from RAG state."""
+    docs = result.get("documents", [])
+    supplied = tuple(d.chunk.chunk_id for d in docs)
+    grounded = result.get("grounded")
+    relevant = result.get("relevant")
+    failed = bool(result.get("failed", False))
+    answer_text = str(result.get("answer", ""))
+    critic_supported = bool(grounded is True and relevant is True and not failed)
+    abstained = failed or answer_text.strip() == INSUFFICIENT or not critic_supported
+    return Answer(
+        text=answer_text,
+        citations=list(result.get("citations", [])),
+        supplied_chunk_ids=supplied,
+        critic_supported=critic_supported,
+        abstained=abstained,
+    )
+
+
 def build_gateway(
     trace: Trace,
     *,
     base_client: LLMClient | None = None,
     settings: Settings | None = None,
     corpus_dir: Path = CORPUS_DIR,
+    include_provenance: bool = False,
 ) -> Gateway:
     settings = settings or Settings()
     registry = create_registry(settings)
@@ -51,16 +74,18 @@ def build_gateway(
         bundled=str(corpus_dir.resolve()) == str(CORPUS_DIR.resolve()),
     )
     build_index(corpus_dir, embedder, store=store)
-    pairs = [(c.chunk_id, c.text) for c in chunk_corpus(corpus_dir)]
+    loaded_chunks = chunk_corpus(corpus_dir)
+    pairs = [(c.chunk_id, c.text) for c in loaded_chunks]
     if isinstance(store, ChromaStore):  # a saved database may hold edited or deleted documents
         store.keep_only([chunk_id for chunk_id, _ in pairs])
+    active_corpus_index = CorpusIndex.from_texts({c.chunk_id: c.text for c in loaded_chunks})
     graph = build_pipeline(
         settings, client, registry, trace, store=store, embedder=embedder, chunks=pairs
     )
 
     def handler(question: str, correction: str | None) -> Answer:
         result = graph.invoke({"question": question, "correction": correction or "", "retries": 0})
-        return Answer(text=result["answer"], citations=result.get("citations", []))
+        return answer_from_rag_result(result)
 
     ctx = HookContext(client, registry, settings)
     return Gateway(
@@ -68,6 +93,8 @@ def build_gateway(
         pre_hooks=compose_pre(settings.pre_hooks, ctx),
         post_hooks=compose_post(settings.post_hooks, ctx),
         trace=trace,
+        include_provenance=include_provenance,
+        corpus_index=active_corpus_index,
     )
 
 
