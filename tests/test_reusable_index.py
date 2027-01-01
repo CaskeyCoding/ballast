@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from ballast.core import index as index_mod
+from ballast.core.chunk import Chunk
 from ballast.core.config import ModelRegistry, Settings
 from ballast.core.embed import (
     CachedEmbedder,
@@ -18,7 +20,7 @@ from ballast.core.embed import (
     get_embedder,
 )
 from ballast.core.index import RetrievalIndex, build_retrieval_index, embedder_identifier
-from ballast.core.ingest import CORPUS_DIR
+from ballast.core.ingest import CORPUS_DIR, build_index
 from ballast.core.retrieve import HybridRetriever, RerankingRetriever, Retriever
 from ballast.core.store import ChromaStore, InMemoryVectorStore, VectorStore
 from ballast.core.testing import FakeLLMClient
@@ -191,6 +193,10 @@ def test_chroma_store_receives_fingerprint_isolated_subfolders(
             # Share backing items across instances opening the same database directory + collection
             backing = created.setdefault(f"{persist_dir}::{collection}", InMemoryVectorStore())
             self._items = backing._items
+
+        def keep_only(self, chunk_ids: Sequence[str]) -> None:
+            for chunk_id in set(self._items) - set(chunk_ids):
+                del self._items[chunk_id]
 
     monkeypatch.setattr(index_mod, "ChromaStore", FakeChromaStore)
     chroma_dir = tmp_path / "chroma"
@@ -780,6 +786,14 @@ def test_a_store_with_text_from_another_folder_is_refused(tmp_path: Path, kind: 
     assert store.count() == 1
     assert [store.get(c.chunk_id) for c in first.chunks] == list(first.chunks)
 
+    # This folder's own text is all there, but so is one more document.
+    extra = Chunk("Zorbium is stored in a cellar.", "local", "local:x.txt", "X", "X", "x#0")
+    store.upsert([(extra, HashingEmbedder().embed(extra.text))])
+    with pytest.raises(ValueError, match="store already holds text that does not match"):
+        build_retrieval_index(first_dir, settings=_settings(), store=store)
+    with pytest.raises(ValueError, match="no longer holds exactly the text"):
+        first.as_retriever()
+
 
 @pytest.mark.parametrize("kind", ["memory", "chroma"])
 def test_the_same_folder_can_be_built_again_into_its_own_store(tmp_path: Path, kind: str) -> None:
@@ -796,6 +810,44 @@ def test_the_same_folder_can_be_built_again_into_its_own_store(tmp_path: Path, k
     assert store.count() == first.chunk_count
     hits = second.as_retriever().retrieve("How is zorbium stored?", k=1)
     assert hits[0].chunk.text == "Zorbium is stored in a vault."
+
+
+@pytest.mark.parametrize("kind", ["memory", "chroma"])
+def test_an_index_is_refused_after_its_store_was_changed(tmp_path: Path, kind: str) -> None:
+    folder = _write_note(tmp_path / "docs", "Zorbium is ours.", name="diversification.md")
+    store = _new_store(kind, tmp_path)
+    settings = _settings(vector_store=kind, chroma_dir=tmp_path / "chroma")
+    index = build_retrieval_index(folder, settings=settings, store=store)
+    index.as_retriever()
+
+    def gateway(**kwargs: Any) -> None:
+        build_gateway(Trace("s"), base_client=FakeLLMClient([]), settings=settings, **kwargs)
+
+    if kind == "chroma":
+        gateway()  # the bundled documents are saved directly in CHROMA_DIR, the same database
+    else:
+        build_index(CORPUS_DIR, HashingEmbedder(), store=store)
+
+    with pytest.raises(ValueError, match="no longer holds exactly the text"):
+        index.as_retriever()
+    with pytest.raises(ValueError, match="no longer holds exactly the text"):
+        gateway(retrieval_index=index)
+
+
+def test_an_outdated_saved_index_is_repaired(tmp_path: Path) -> None:
+    pytest.importorskip("chromadb")
+    folder = _write_note(tmp_path / "docs", "Zorbium is ours.")
+    settings = _settings(vector_store="chroma", chroma_dir=tmp_path / "chroma")
+    index = build_retrieval_index(folder, settings=settings)
+    [chunk] = index.chunks
+    # As if an earlier version had read the same file differently.
+    old = [replace(chunk, title="Old title"), replace(chunk, chunk_id="old#0")]
+    index.store.upsert([(c, HashingEmbedder().embed(c.text)) for c in old])
+
+    again = build_retrieval_index(folder, settings=settings)
+
+    hits = again.as_retriever().retrieve("zorbium", k=4)
+    assert [hit.chunk for hit in hits] == [chunk]
 
 
 @pytest.mark.parametrize("kind", ["memory", "chroma"])

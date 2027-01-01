@@ -120,17 +120,18 @@ def _embed_texts(embedder: Embedder, texts: Sequence[str]) -> list[Vector]:
     return [embedder.embed(t) for t in texts]
 
 
+def _holds_exactly(store: VectorStore, chunks: Sequence[Chunk]) -> bool:
+    own = {c.chunk_id: c for c in chunks}
+    return store.count() == len(own) and all(store.get(cid) == c for cid, c in own.items())
+
+
 def _require_matching_store(store: VectorStore, chunks: Sequence[Chunk], root: Path) -> None:
     """Refuse a store unless it is empty or holds exactly `chunks`.
 
     Accepting a store that holds only some of them is not safe: an index built earlier on that
     store would then also answer from the text added here.
     """
-    saved = store.count()
-    if saved == 0:
-        return
-    own = {c.chunk_id: c for c in chunks}
-    if saved == len(own) and all(store.get(cid) == chunk for cid, chunk in own.items()):
+    if store.count() == 0 or _holds_exactly(store, chunks):
         return
     raise ValueError(
         f"the given store already holds text that does not match the documents in {root}. It may "
@@ -169,7 +170,16 @@ class RetrievalIndex:
         budget_tokens: int | None = None,
         pool: int | None = None,
     ) -> RetrieverLike:
-        """Build a retriever over this warm index without re-reading or re-embedding documents."""
+        """Build a retriever over this warm index without re-reading or re-embedding documents.
+
+        Raises a `ValueError` if something else changed the store after the index was built.
+        """
+        if not _holds_exactly(self.store, self.chunks):
+            raise ValueError(
+                f"the store of this retrieval_index no longer holds exactly the text of "
+                f"{self.corpus_dir}. Something else wrote to it. Build the index again, without "
+                "store= or with an empty store that nothing else uses"
+            )
         cfg = settings or self.settings
         retrieval_mode = mode or cfg.retrieval
         return build_retriever(
@@ -287,20 +297,13 @@ def build_retrieval_index(
         vec_store = get_store(cfg.vector_store, chroma_dir=cfg.chroma_dir)
 
     already_populated = (
-        store is None
-        and cfg.vector_store == "chroma"
-        and vec_store.count() == len(chunks)
-        and (
-            not chunks
-            or (
-                vec_store.get(chunks[0].chunk_id) is not None
-                and vec_store.get(chunks[-1].chunk_id) is not None
-            )
-        )
+        store is None and cfg.vector_store == "chroma" and _holds_exactly(vec_store, chunks)
     )
     if not already_populated and chunks:
         vectors = _embed_texts(emb, [c.text for c in chunks])
         vec_store.upsert(list(zip(chunks, vectors, strict=True)))
+        if store is None and isinstance(vec_store, ChromaStore):
+            vec_store.keep_only([c.chunk_id for c in chunks])  # drop text an older version saved
 
     chunk_tuple = tuple(chunks)
     bm25_pairs = tuple((c.chunk_id, c.text) for c in chunk_tuple)

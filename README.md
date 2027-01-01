@@ -333,7 +333,8 @@ An empty or missing folder raises `ValueError: no corpus documents found under m
 To reuse one warm index across many queries without re-reading or re-embedding, build it once with
 `ballast.core.index.build_retrieval_index(Path("my_docs"))` and pass `retrieval_index=...` to
 `build_gateway`. If you also pass `store=...`, use a separate store for each folder: a store that
-holds any other text, including an older version of the same folder, raises a `ValueError`.
+holds any other text, including an older version of the same folder, raises a `ValueError`. So does
+using an index after something else changed its store.
 
 Pass `policy_path=...` to `build_gateway` to use your own YAML rules. They replace all the default
 rules, including the one that requires a citation, so copy the rules you want to keep from
