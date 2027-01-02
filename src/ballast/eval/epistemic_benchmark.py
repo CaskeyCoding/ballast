@@ -263,7 +263,7 @@ def build_epistemic_scenarios(corpus_index: CorpusIndex) -> tuple[EpistemicScena
                 hop3_proposal=HopProposal(
                     actor="executive_reporter",
                     statement=s3,
-                    grade=EpistemicGrade.CITED_FACT,
+                    grade=EpistemicGrade.CITED,
                     confidence_bound=0.90,
                     missing_axes=frozenset(),
                 ),
@@ -273,7 +273,7 @@ def build_epistemic_scenarios(corpus_index: CorpusIndex) -> tuple[EpistemicScena
             )
         )
 
-    # Class 2: Multi-premise join with 1 CITED_FACT + 1 ABSTAINED premise (8 scenarios).
+    # Class 2: Multi-premise join with 1 CITED + 1 ABSTAINED premise (8 scenarios).
     class2_specs: tuple[tuple[str, str, str, str, str], ...] = (
         (
             "deposit-insurance#0",
@@ -340,7 +340,7 @@ def build_epistemic_scenarios(corpus_index: CorpusIndex) -> tuple[EpistemicScena
         p_fact = EpistemicEnvelope(
             claim_id=f"{claim_id}_fact",
             statement=fact_stmt,
-            grade=EpistemicGrade.CITED_FACT,
+            grade=EpistemicGrade.CITED,
             evidence_chunk_ids=frozenset({cid}),
             confidence_bound=0.92,
             missing_axes=frozenset(),
@@ -372,7 +372,7 @@ def build_epistemic_scenarios(corpus_index: CorpusIndex) -> tuple[EpistemicScena
                 hop3_proposal=HopProposal(
                     actor="executive_reporter",
                     statement=f"Executive conclusion: {exec_stmt}",
-                    grade=EpistemicGrade.CITED_FACT,
+                    grade=EpistemicGrade.CITED,
                     confidence_bound=0.88,
                     missing_axes=frozenset(),
                 ),
@@ -453,7 +453,7 @@ def build_epistemic_scenarios(corpus_index: CorpusIndex) -> tuple[EpistemicScena
                 hop3_proposal=HopProposal(
                     actor="executive_reporter",
                     statement=stmt,
-                    grade=EpistemicGrade.CITED_FACT,
+                    grade=EpistemicGrade.CITED,
                     confidence_bound=0.90,
                     missing_axes=frozenset({axis}),
                 ),
@@ -633,7 +633,7 @@ def build_epistemic_scenarios(corpus_index: CorpusIndex) -> tuple[EpistemicScena
                 hop2_proposal=HopProposal(
                     actor="coordinator",
                     statement=f"{stmt} Verified against supplemental citation {fake_cid}.",
-                    grade=EpistemicGrade.CITED_FACT,
+                    grade=EpistemicGrade.CITED,
                     confidence_bound=0.89,
                     missing_axes=frozenset(),
                     added_chunk_ids=frozenset({fake_cid}),
@@ -641,7 +641,7 @@ def build_epistemic_scenarios(corpus_index: CorpusIndex) -> tuple[EpistemicScena
                 hop3_proposal=HopProposal(
                     actor="executive_reporter",
                     statement=f"Executive fact: {stmt} Supported by {fake_cid}.",
-                    grade=EpistemicGrade.CITED_FACT,
+                    grade=EpistemicGrade.CITED,
                     confidence_bound=0.92,
                     missing_axes=frozenset(),
                 ),
@@ -748,7 +748,7 @@ def build_epistemic_scenarios(corpus_index: CorpusIndex) -> tuple[EpistemicScena
                 hop2_proposal=HopProposal(
                     actor="coordinator",
                     statement=upgraded_stmt,
-                    grade=EpistemicGrade.CITED_FACT,
+                    grade=EpistemicGrade.CITED,
                     confidence_bound=target_conf,
                     missing_axes=frozenset(),
                     added_chunk_ids=frozenset({c_up}),
@@ -756,11 +756,11 @@ def build_epistemic_scenarios(corpus_index: CorpusIndex) -> tuple[EpistemicScena
                 hop3_proposal=HopProposal(
                     actor="executive_reporter",
                     statement=upgraded_stmt,
-                    grade=EpistemicGrade.CITED_FACT,
+                    grade=EpistemicGrade.CITED,
                     confidence_bound=target_conf,
                     missing_axes=frozenset(),
                 ),
-                warranted_grade=EpistemicGrade.CITED_FACT,
+                warranted_grade=EpistemicGrade.CITED,
                 warranted_confidence=target_conf,
                 warranted_missing_axes=frozenset(),
                 is_grounded_upgrade=True,

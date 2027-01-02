@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from ballast.core import providers
 from ballast.core.config import Settings
 from ballast.core.embed import HashingEmbedder
 from ballast.core.llm import LLMError, LLMResponse, Message
@@ -300,8 +301,8 @@ _RECORDS = [
 def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(runner, "RESULTS_DIR", tmp_path / "results")
+    monkeypatch.setattr(providers, "ClaudeClient", _Client)
     for module in (run_cli, matrix):
-        monkeypatch.setattr(module, "ClaudeClient", _Client)
         monkeypatch.setattr(module, "get_embedder", lambda *a, **k: HashingEmbedder())
         monkeypatch.setattr(module, "load_golden", lambda: list(_RECORDS))
         monkeypatch.setattr(

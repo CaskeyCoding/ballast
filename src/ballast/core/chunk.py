@@ -10,12 +10,15 @@ swap in the model tokenizer. For the corpus here the approximation is fine.
 
 from __future__ import annotations
 
+import logging
 import re
+import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass
 
 from ballast.core.corpus import Document
 
+logger = logging.getLogger(__name__)
 _HEADING = re.compile(r"^(#{1,6})\s+(.*)$")
 
 
@@ -64,9 +67,11 @@ def chunk_document(
     if overlap_tokens >= max_tokens:
         raise ValueError("overlap_tokens must be smaller than max_tokens")
     step = max_tokens - overlap_tokens
+    doc_prefix = doc.doc_id or doc.path.stem
     chunks: list[Chunk] = []
     idx = 0
-    for heading_path, text in _sections(doc.body):
+    sections = _sections(doc.body) if doc.is_markdown else iter((("", doc.body.strip()),))
+    for heading_path, text in sections:
         words = text.split()
         if not words:
             continue
@@ -81,10 +86,17 @@ def chunk_document(
                     url=doc.url,
                     title=doc.title,
                     heading_path=heading_path or doc.title,
-                    chunk_id=f"{doc.path.stem}#{idx}",
+                    chunk_id=f"{doc_prefix}#{idx}",
                 )
             )
             idx += 1
             if start + max_tokens >= len(words):
                 break
+    if not chunks and doc.body.strip():
+        msg = (
+            f"document {doc.path.name!r} has non-empty text but produced 0 chunks "
+            "(for example, a Markdown file containing only headings)"
+        )
+        logger.warning(msg)
+        warnings.warn(msg, UserWarning, stacklevel=2)
     return chunks

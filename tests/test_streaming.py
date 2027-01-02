@@ -36,7 +36,9 @@ class _StreamCM:
 
     def get_final_message(self) -> SimpleNamespace:
         return SimpleNamespace(
-            content=[], model="m", usage=SimpleNamespace(input_tokens=3, output_tokens=2)
+            content=[SimpleNamespace(text="Hello")],
+            model="m",
+            usage=SimpleNamespace(input_tokens=3, output_tokens=2),
         )
 
 

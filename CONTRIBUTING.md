@@ -50,11 +50,22 @@ A normal test run checks the lockfile without requiring your installed versions 
 To compare installed versions too, set `BALLAST_STRICT_LOCK=1` before running pytest.
 `scripts/local_ci.py` enables this check for its pytest step.
 
+To run all the contributor checks with one command, use:
+
+```bash
+python scripts/local_ci.py --contributor
+```
+
+Contributor mode prints every check it relaxes or skips: the leak scan runs with
+`--builtin-only` (private `.leak_scan_terms` patterns skipped), pytest does not require
+`BALLAST_STRICT_LOCK=1`, and the eval gate is skipped because it checks a paid evaluation. That
+evaluation goes out of date after a few commits, and contributors never need to refresh it. It
+passes on a fresh clone without the private terms file.
+
 Do not expect `python scripts/local_ci.py` to pass on your clone. Its leak scan needs a private
-terms file, its eval gate expects a ledger entry from the maintainer's own history, and its strict
-pytest step fails after a normal install because its package versions differ
-from `requirements.lock`. The maintainer runs these checks separately and never runs outside code in a
-folder that holds the private terms file.
+terms file, and its strict pytest step fails after a normal install because its package versions
+differ from `requirements.lock`. The maintainer runs these checks separately and never runs outside
+code in a folder that holds the private terms file.
 
 ### Review and merge
 
@@ -133,10 +144,10 @@ private `.leak_scan_terms` file in place. Use it only on your own changes, never
 request.
 
 The eval gate also fails when the newest `eval/history.jsonl` entry is stale: more than 3 commits
-behind HEAD, or recorded at a commit that is not in this history. The entry on `main` today is the
-second kind, so the gate stays red until the next live evaluation is recorded, unless the stale
-setting above applies. Squash merging gives a change a new commit ID, so record an evaluation after
-the merge, in its own pull request.
+behind HEAD, or recorded at a commit that is not in this history. The stale setting above waives
+this when it applies. Every commit on `main` counts, including the one that records the entry, so
+the entry goes stale again after a few merges. Squash merging gives a change a new commit ID, so
+record an evaluation after the merge, in its own pull request.
 
 The line-length limit is 100. Fix lint with `python -m ruff format src tests` and
 `python -m ruff check --fix src tests`. The same surface is available through the Makefile; run

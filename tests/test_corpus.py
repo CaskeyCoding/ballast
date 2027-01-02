@@ -12,7 +12,7 @@ CORPUS_DIR = Path(__file__).resolve().parents[1] / "corpus"
 
 
 def test_seed_corpus_loads_at_least_eight_docs() -> None:
-    docs = load_corpus(CORPUS_DIR)
+    docs = load_corpus(CORPUS_DIR, strict_frontmatter=True)
     assert len(docs) >= 8
     for doc in docs:
         for field in REQUIRED_FIELDS:
@@ -29,4 +29,4 @@ def test_missing_frontmatter_raises(tmp_path: Path) -> None:
     bad = tmp_path / "bad.md"
     bad.write_text("---\ntitle: No Source\n---\nbody", encoding="utf-8")
     with pytest.raises(ValueError, match="missing required frontmatter"):
-        load_document(bad)
+        load_document(bad, strict_frontmatter=True)

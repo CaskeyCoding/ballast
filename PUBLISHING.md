@@ -113,7 +113,8 @@ There is no CI, so checking a pull request means running someone else's code on 
 4. If the change needs a live evaluation, run it last, after you have read the diff and every other
    check passes. It runs the pull request's code with an API key, so:
    - Use the isolated environment from step 2, with no AWS login and no `.leak_scan_terms`.
-   - Pass only a separate, low-limit Anthropic key, through `ANTHROPIC_API_KEY`. Revoke it afterwards.
+   - Pass only a separate, low-limit key for the provider being tested, through `ANTHROPIC_API_KEY` or
+     `OPENAI_API_KEY`. Revoke it afterwards.
 
 Never run `scripts/local_ci.py` on an outside pull request in a folder that holds `.leak_scan_terms`.
 It runs the pull request's code next to the private terms.
