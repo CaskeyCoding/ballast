@@ -230,22 +230,33 @@ def test_package_version_matches_pyproject_and_is_not_0_0_1() -> None:
 def test_publish_workflow_requires_matching_version_tag_before_build() -> None:
     raw_text = PUBLISH_WORKFLOW.read_text(encoding="utf-8")
     data: dict[str, Any] = yaml.safe_load(raw_text)
-    steps: list[dict[str, Any]] = data["jobs"]["build"]["steps"]
+    build_job: dict[str, Any] = data["jobs"]["build"]
+    steps: list[dict[str, Any]] = build_job["steps"]
+
+    assert "continue-on-error" not in build_job
+    assert "if" not in build_job
 
     tag_idx: int | None = None
     build_idx: int | None = None
+    tag_step: dict[str, Any] | None = None
     tag_run = ""
     for idx, step in enumerate(steps):
         if step.get("name") == "Require a tag that matches the package version":
             tag_idx = idx
+            tag_step = step
             tag_run = str(step.get("run", ""))
         run_cmd = str(step.get("run", ""))
         if "python -m build" in run_cmd:
             build_idx = idx
 
-    assert tag_idx is not None, "publish workflow is missing a tag-matches-version check step"
+    assert (
+        tag_idx is not None and tag_step is not None
+    ), "publish workflow is missing a tag-matches-version check step"
     assert build_idx is not None
     assert tag_idx < build_idx, "tag-matches-version step must run before build"
+    assert "continue-on-error" not in tag_step
+    assert "if" not in tag_step
+    assert set(tag_step.keys()) == {"name", "run"}
 
     expected_lines = [
         (
