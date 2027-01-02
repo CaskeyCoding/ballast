@@ -78,8 +78,8 @@ risk.
 
 1. Read the whole diff first, especially `scripts/`, `tests/`, `pyproject.toml`, `.githooks/` and
    `.github/workflows/`. Do not run a pull request that adds a program or other binary file you cannot
-   read. A workflow file added by a pull request may run on GitHub, for a returning contributor
-   without your approval.
+   read. A workflow file added by a pull request may run on GitHub, and depending on the
+   repository's approval setting, without your approval.
 2. Run the checks in a separate clone with no credentials and no `.leak_scan_terms`. A clone is not a
    sandbox: for code from someone you do not know, use a container, a virtual machine or a separate
    user account.

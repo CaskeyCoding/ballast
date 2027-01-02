@@ -3,7 +3,7 @@ from __future__ import annotations
 import copy
 import re
 from collections.abc import Callable, Mapping
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
 import pytest
@@ -17,8 +17,8 @@ _INSTALL_LINES = [
     "python -m pip install --no-deps --no-build-isolation -e .",
 ]
 _EXPECTED_GROUP = "contributor-checks-${{ github.event.pull_request.number }}"
-_ALLOWED_RUNNERS = {"ubuntu-latest", "ubuntu-22.04", "ubuntu-24.04"}
-_PIN_RE = re.compile(r"[^@\s/]+/[^@\s]+(?:/[^@\s]+)?@[0-9a-f]{40}")
+_ALLOWED_RUNNERS = {"ubuntu-latest", "ubuntu-22.04", "ubuntu-24.04", "ubuntu-26.04"}
+_PIN_RE = re.compile(r"[^@\s]+@[0-9a-f]{40}")
 _PY_VERSION_RE = re.compile(r"\d+\.\d+(\.\d+)?")
 _SECRETS_RE = re.compile(r"\bsecrets\s*[.\[]", re.I)
 _FORBIDDEN_KEY_CODES = {
@@ -28,8 +28,21 @@ _FORBIDDEN_KEY_CODES = {
     "continue-on-error": "forbidden-key-continue-on-error",
 }
 
+_ALLOWED_ACTION_REPOS = ("actions/checkout", "actions/setup-python")
+_ALLOWED_TOP_KEYS: frozenset[Any] = frozenset(
+    {"name", "on", True, "permissions", "concurrency", "jobs"}
+)
+_ALLOWED_JOB_KEYS: frozenset[str] = frozenset(
+    {"name", "runs-on", "timeout-minutes", "permissions", "steps"}
+)
+_ALLOWED_STEP_KEYS: frozenset[str] = frozenset({"name", "uses", "with", "run"})
+_CHECKOUT_WITH_KEYS: frozenset[str] = frozenset({"persist-credentials", "fetch-depth"})
+_SETUP_WITH_KEYS: frozenset[str] = frozenset({"python-version"})
+
 Mutator = Callable[[dict[str, Any]], None]
 ApplyFn = Callable[[dict[str, Any], str], tuple[dict[str, Any], str]]
+WorkflowFiles = dict[str, tuple[dict[str, Any], str]]
+FilesApplyFn = Callable[[WorkflowFiles], WorkflowFiles]
 
 
 def _on_block(workflow: Mapping[Any, Any]) -> Any:
@@ -111,17 +124,11 @@ def _action_name(step: Mapping[str, Any]) -> str:
 
 
 def _is_checkout_step(step: Mapping[str, Any]) -> bool:
-    uses = step.get("uses")
-    if not isinstance(uses, str):
-        return False
-    return _action_name(step) == "actions/checkout" or uses.startswith("actions/checkout@")
+    return _action_name(step) == "actions/checkout"
 
 
 def _is_setup_python_step(step: Mapping[str, Any]) -> bool:
-    uses = step.get("uses")
-    if not isinstance(uses, str):
-        return False
-    return _action_name(step) == "actions/setup-python" or uses.startswith("actions/setup-python@")
+    return _action_name(step) == "actions/setup-python"
 
 
 def _run_command_rules(steps: list[dict[str, Any]], codes: set[str]) -> None:
@@ -160,17 +167,28 @@ def _run_command_rules(steps: list[dict[str, Any]], codes: set[str]) -> None:
             codes.add("check-command-mismatch")
 
 
+def _trigger_names(workflow: Mapping[Any, Any]) -> set[str]:
+    tr = _on_block(workflow)
+    if isinstance(tr, dict):
+        return {str(k) for k in tr.keys() if not isinstance(k, bool)}
+    if isinstance(tr, list):
+        return {str(x) for x in tr if isinstance(x, str)}
+    if isinstance(tr, str):
+        return {tr}
+    return set()
+
+
 def check_workflow_rules(workflow: Mapping[str, Any], raw_text: str) -> list[str]:
     try:
         if not isinstance(workflow, Mapping) or not isinstance(raw_text, str):
             return ["workflow-structure-invalid"]
         codes: set[str] = set()
         low_raw = raw_text.lower()
-        triggers = _on_block(workflow)
+        wf_any = cast("Mapping[Any, Any]", workflow)
+        triggers = _on_block(wf_any)
+        trig_names = _trigger_names(wf_any)
 
-        if "pull_request_target" in low_raw or (
-            isinstance(triggers, dict) and "pull_request_target" in triggers
-        ):
+        if "pull_request_target" in low_raw or "pull_request_target" in trig_names:
             codes.add("pull-request-target-present")
 
         if (
@@ -180,14 +198,34 @@ def check_workflow_rules(workflow: Mapping[str, Any], raw_text: str) -> list[str
         ):
             codes.add("trigger-not-pull-request-only")
 
-        jobs = _iter_jobs(workflow)
-        steps = _iter_steps(workflow)
+        top_keys: set[Any] = set(wf_any.keys())
+        for tk in sorted(top_keys - _ALLOWED_TOP_KEYS, key=str):
+            codes.add(f"top-key-not-allowed:{tk}")
+        if "defaults" in _collect_keys(wf_any):
+            codes.add("defaults-key-present")
+
+        jobs_map_raw = wf_any.get("jobs")
+        if not isinstance(jobs_map_raw, dict) or set(jobs_map_raw.keys()) != {"contributor-checks"}:
+            codes.add("job-set-not-exact")
+        if isinstance(jobs_map_raw, dict):
+            for extra_job in sorted(set(jobs_map_raw.keys()) - {"contributor-checks"}, key=str):
+                codes.add(f"job-name-not-allowed:{extra_job}")
+
+        jobs = _iter_jobs(wf_any)
+        steps = _iter_steps(wf_any)
 
         perms_bad = workflow.get("permissions") != {"contents": "read"} or any(
             job.get("permissions") != {"contents": "read"} for job in jobs
         )
         if perms_bad or any(_contains_write_value(p) for p in _iter_permissions_values(workflow)):
             codes.add("permissions-not-read-only")
+
+        for job in jobs:
+            jkeys = set(job.keys())
+            for k in sorted(jkeys - _ALLOWED_JOB_KEYS, key=str):
+                codes.add(f"job-key-not-allowed:{k}")
+            for mk in sorted(_ALLOWED_JOB_KEYS - jkeys, key=str):
+                codes.add(f"job-key-missing:{mk}")
 
         checkout_steps = [s for s in steps if _is_checkout_step(s)]
         setup_steps = [s for s in steps if _is_setup_python_step(s)]
@@ -205,6 +243,9 @@ def check_workflow_rules(workflow: Mapping[str, Any], raw_text: str) -> list[str
                 codes.add("fetch-depth-not-zero")
             if isinstance(w_raw, dict) and "ref" in w_raw:
                 codes.add("checkout-ref-overridden")
+            if isinstance(w_raw, dict):
+                for wk in sorted(set(w_raw.keys()) - _CHECKOUT_WITH_KEYS, key=str):
+                    codes.add(f"with-key-not-allowed:{wk}")
 
         for step in steps:
             action = _action_name(step).lower()
@@ -216,8 +257,26 @@ def check_workflow_rules(workflow: Mapping[str, Any], raw_text: str) -> list[str
                 codes.add("cache-present")
             if "uses" in step:
                 uses = step.get("uses")
-                if not isinstance(uses, str) or _PIN_RE.fullmatch(uses) is None:
+                uses_s = uses.strip() if isinstance(uses, str) else ""
+                if not uses_s or _PIN_RE.fullmatch(uses_s) is None:
                     codes.add("action-not-full-sha")
+                action_repo = uses_s.split("@", 1)[0] if uses_s else ""
+                if action_repo not in _ALLOWED_ACTION_REPOS:
+                    codes.add("action-not-allowed")
+                    codes.add(f"action-not-allowed:{action_repo}")
+            skeys = set(step.keys())
+            for sk in sorted(skeys - _ALLOWED_STEP_KEYS, key=str):
+                codes.add(f"step-key-not-allowed:{sk}")
+            if isinstance(w_raw, dict):
+                for wval in w_raw.values():
+                    if isinstance(wval, str):
+                        if "${{" in wval:
+                            codes.add("expression-in-run-or-with")
+                        if "github.token" in wval.lower():
+                            codes.add("github-token-reference")
+            run_val = step.get("run")
+            if isinstance(run_val, str) and "${{" in run_val:
+                codes.add("expression-in-run-or-with")
 
         if not setup_steps:
             codes.add("setup-python-not-present")
@@ -226,6 +285,12 @@ def check_workflow_rules(workflow: Mapping[str, Any], raw_text: str) -> list[str
             ver = w_raw.get("python-version") if isinstance(w_raw, dict) else None
             if not (isinstance(ver, str) and _PY_VERSION_RE.fullmatch(ver)):
                 codes.add("python-version-invalid")
+            if isinstance(w_raw, dict):
+                for wk in sorted(set(w_raw.keys()) - _SETUP_WITH_KEYS, key=str):
+                    codes.add(f"with-key-not-allowed:{wk}")
+
+        if len(steps) != 4 or len(checkout_steps) != 1 or len(setup_steps) != 1:
+            codes.add("step-roles-not-exact")
 
         if not jobs:
             codes.add("timeout-out-of-bounds")
@@ -253,13 +318,56 @@ def check_workflow_rules(workflow: Mapping[str, Any], raw_text: str) -> list[str
             w_raw = step.get("with")
             if isinstance(w_raw, dict) and ("token" in w_raw or "password" in w_raw):
                 codes.add("secrets-reference")
-        if _SECRETS_RE.search(raw_text) or "github_token" in low_raw:
+        if "secrets" in low_raw or _SECRETS_RE.search(raw_text) or "github_token" in low_raw:
             codes.add("secrets-reference")
+        if "github.token" in low_raw:
+            codes.add("github-token-reference")
 
         _run_command_rules(steps, codes)
         return sorted(codes)
     except Exception:
         return ["workflow-structure-invalid"]
+
+
+def check_all_workflows_rules(
+    files: Mapping[str, tuple[Mapping[str, Any], str]],
+) -> list[str]:
+    try:
+        if not isinstance(files, Mapping):
+            return ["workflows-structure-invalid"]
+        codes: set[str] = set()
+        basenames: set[str] = set()
+        for fname in files.keys():
+            basenames.add(PurePosixPath(str(fname).replace("\\", "/")).name)
+        if "contributor-checks.yml" not in basenames:
+            codes.add("contributor-workflow-missing")
+
+        for fname in sorted(files.keys(), key=str):
+            pair = files[fname]
+            wf, raw = pair
+            if not isinstance(wf, Mapping) or not isinstance(raw, str):
+                codes.add("workflows-structure-invalid")
+                continue
+            base = PurePosixPath(str(fname).replace("\\", "/")).name
+            if not (base.endswith(".yml") or base.endswith(".yaml")):
+                continue
+            is_contrib = base == "contributor-checks.yml"
+            trig_names = _trigger_names(cast("Mapping[Any, Any]", wf))
+            low_raw = raw.lower()
+            if "pull_request_target" in low_raw or "pull_request_target" in trig_names:
+                codes.add("pull-request-target-present")
+            if not is_contrib:
+                if "pull_request" in trig_names:
+                    codes.add("pull-request-outside-contributor")
+                if "workflow_run" in trig_names:
+                    codes.add("workflow-run-outside-contributor")
+            if is_contrib:
+                codes.update(check_workflow_rules(wf, raw))
+            elif base == "publish-pypi.yml":
+                codes.update(check_publish_workflow_rules(wf, raw))
+        return sorted(codes)
+    except Exception:
+        return ["workflows-structure-invalid"]
 
 
 def check_publish_workflow_rules(workflow: Mapping[str, Any], raw_text: str) -> list[str]:
@@ -438,7 +546,7 @@ def _update_py312_and_name(wf: dict[str, Any]) -> None:
     setup.update({"name": "Set up Python 3.12"})
 
 
-FAULT_CASES: list[dict[str, Any]] = [
+_BASE_FAULT_CASES: list[dict[str, Any]] = [
     {
         "faultName": "pull_request_target_trigger",
         "violationCode": "pull-request-target-present",
@@ -752,7 +860,7 @@ FAULT_CASES: list[dict[str, Any]] = [
     },
 ]
 
-REASONABLE_EDITS: list[dict[str, Any]] = [
+_BASE_REASONABLE_EDITS: list[dict[str, Any]] = [
     {
         "editName": "checkout_action_sha_updated",
         "apply": _mutate_dict(
@@ -810,6 +918,313 @@ REASONABLE_EDITS: list[dict[str, Any]] = [
 ]
 
 
+def _wrap_files_single(target_name: str, apply_fn: ApplyFn) -> FilesApplyFn:
+    def apply_files(files: WorkflowFiles) -> WorkflowFiles:
+        mut = copy.deepcopy(files)
+        assert target_name in mut, f"missing {target_name} in workflow files"
+        base_wf, base_raw = mut[target_name]
+        mut_wf, mut_raw = apply_fn(base_wf, base_raw)
+        mut[target_name] = (mut_wf, mut_raw)
+        return mut
+
+    return apply_files
+
+
+def _mutate_files_dict(fn: Mutator) -> FilesApplyFn:
+    return _wrap_files_single("contributor-checks.yml", _mutate_dict(fn))
+
+
+def _add_virtual_workflow(filename: str, doc: dict[str, Any]) -> FilesApplyFn:
+    def apply_files(files: WorkflowFiles) -> WorkflowFiles:
+        mut = copy.deepcopy(files)
+        raw = yaml.safe_dump(doc, sort_keys=False)
+        parsed = _load_yaml_dict(raw)
+        assert filename not in mut, f"virtual filename already present: {filename}"
+        mut[filename] = (parsed, raw)
+        return mut
+
+    return apply_files
+
+
+def _extra_prt_doc() -> dict[str, Any]:
+    return {
+        "name": "extra pull request target",
+        "on": {"pull_request_target": {"types": ["opened"]}},
+        "permissions": {"contents": "write"},
+        "jobs": {
+            "run-fork": {
+                "runs-on": "ubuntu-latest",
+                "steps": [{"name": "Run fork script", "run": "echo run"}],
+            }
+        },
+    }
+
+
+def _simple_other_job() -> dict[str, Any]:
+    return {
+        "runs-on": "ubuntu-latest",
+        "steps": [{"name": "Echo hello", "run": "echo hello"}],
+    }
+
+
+def _harmless_second_doc() -> dict[str, Any]:
+    return {
+        "name": "extra-safe",
+        "on": {"push": {"branches": ["main"]}},
+        "permissions": {"contents": "read"},
+        "jobs": {"check": _simple_other_job()},
+    }
+
+
+def _set_outside_second_job(wf: dict[str, Any]) -> None:
+    _sub_dict(wf, "jobs")["outside-extra"] = {
+        "name": "outside extra",
+        "runs-on": "ubuntu-latest",
+        "steps": [
+            {
+                "name": "Outside action",
+                "uses": "unknown-org/unknown-action@" + "e" * 40,
+            }
+        ],
+    }
+
+
+def _set_outside_extra_step(wf: dict[str, Any]) -> None:
+    _steps_list(wf).append(
+        {
+            "name": "Outside extra step",
+            "uses": "unknown-org/unknown-action@" + "e" * 40,
+        }
+    )
+
+
+def _set_upload_artifact_step(wf: dict[str, Any]) -> None:
+    _steps_list(wf).append(
+        {
+            "name": "Upload artifact",
+            "uses": "actions/upload-artifact@" + "f" * 40,
+            "with": {"name": "artifact-out", "path": "dist/"},
+        }
+    )
+
+
+def _set_capitalized_checkout(wf: dict[str, Any]) -> None:
+    _checkout_with(wf).update({"persist-credentials": True})
+    _checkout_step(wf).update({"uses": "Actions/Checkout@" + "c" * 40})
+
+
+def _set_shell_expr_step(wf: dict[str, Any]) -> None:
+    _check_step(wf).update({"shell": "${{ matrix.shell }}"})
+
+
+def _set_shell_hide_step(wf: dict[str, Any]) -> None:
+    _find_step(wf, "pip install").update({"shell": "bash -c"})
+
+
+def _set_working_dir_step(wf: dict[str, Any]) -> None:
+    _check_step(wf).update({"working-directory": "subdir"})
+
+
+def _set_job_defaults(wf: dict[str, Any]) -> None:
+    _first_job(wf).update({"defaults": {"run": {"shell": "bash -e {0}"}}})
+
+
+def _set_top_defaults(wf: dict[str, Any]) -> None:
+    wf.update({"defaults": {"run": {"shell": "bash"}}})
+
+
+def _set_job_container(wf: dict[str, Any]) -> None:
+    _first_job(wf).update({"container": {"image": "node:20"}})
+
+
+def _set_whole_secrets_input(wf: dict[str, Any]) -> None:
+    _setup_with(wf).update({"python-version": "${{ secrets }}"})
+
+
+def _set_token_github_token(wf: dict[str, Any]) -> None:
+    _checkout_with(wf).update({"token": "${{ github.token }}"})
+
+
+def _reorder_mapping_keys(wf: dict[str, Any]) -> None:
+    top_items = list(wf.items())
+    wf.clear()
+    wf.update(reversed(top_items))
+    job = _first_job(wf)
+    j_items = list(job.items())
+    job.clear()
+    job.update(reversed(j_items))
+    for step in _steps_list(wf):
+        s_items = list(step.items())
+        step.clear()
+        step.update(reversed(s_items))
+        w = step.get("with")
+        if isinstance(w, dict):
+            w_items = list(w.items())
+            w.clear()
+            w.update(reversed(w_items))
+
+
+_NEW_FAULT_DEFS: list[dict[str, Any]] = [
+    {
+        "faultName": "second_file_pull_request_target_yml",
+        "violationCode": "pull-request-target-present",
+        "applyFiles": _add_virtual_workflow("extra-prt.yml", _extra_prt_doc()),
+    },
+    {
+        "faultName": "second_file_pull_request_target_yaml",
+        "violationCode": "pull-request-target-present",
+        "applyFiles": _add_virtual_workflow("extra-prt.yaml", _extra_prt_doc()),
+    },
+    {
+        "faultName": "outside_action_in_second_job",
+        "violationCode": "action-not-allowed:unknown-org/unknown-action",
+        "applyFiles": _mutate_files_dict(_set_outside_second_job),
+    },
+    {
+        "faultName": "outside_action_extra_step",
+        "violationCode": "action-not-allowed:unknown-org/unknown-action",
+        "applyFiles": _mutate_files_dict(_set_outside_extra_step),
+    },
+    {
+        "faultName": "upload_artifact_extra_step",
+        "violationCode": "action-not-allowed:actions/upload-artifact",
+        "applyFiles": _mutate_files_dict(_set_upload_artifact_step),
+    },
+    {
+        "faultName": "capitalized_actions_checkout",
+        "violationCode": "action-not-allowed:Actions/Checkout",
+        "applyFiles": _mutate_files_dict(_set_capitalized_checkout),
+    },
+    {
+        "faultName": "github_token_in_action_input",
+        "violationCode": "github-token-reference",
+        "applyFiles": _mutate_files_dict(_set_token_github_token),
+    },
+    {
+        "faultName": "step_shell_expression",
+        "violationCode": "step-key-not-allowed:shell",
+        "applyFiles": _mutate_files_dict(_set_shell_expr_step),
+    },
+    {
+        "faultName": "step_shell_hides_failures",
+        "violationCode": "step-key-not-allowed:shell",
+        "applyFiles": _mutate_files_dict(_set_shell_hide_step),
+    },
+    {
+        "faultName": "step_working_directory_changed",
+        "violationCode": "step-key-not-allowed:working-directory",
+        "applyFiles": _mutate_files_dict(_set_working_dir_step),
+    },
+    {
+        "faultName": "second_file_workflow_run",
+        "violationCode": "workflow-run-outside-contributor",
+        "applyFiles": _add_virtual_workflow(
+            "extra-wfr.yml",
+            {
+                "name": "extra wfr",
+                "on": {"workflow_run": {"types": ["completed"]}},
+                "jobs": {"mirror": _simple_other_job()},
+            },
+        ),
+    },
+    {
+        "faultName": "second_file_pull_request_with_write",
+        "violationCode": "pull-request-outside-contributor",
+        "applyFiles": _add_virtual_workflow(
+            "extra-pr-write.yml",
+            {
+                "name": "extra pr write",
+                "on": {"pull_request": {"types": ["opened"]}},
+                "permissions": {"contents": "write"},
+                "jobs": {"prjob": _simple_other_job()},
+            },
+        ),
+    },
+    {
+        "faultName": "second_file_pull_request_plain",
+        "violationCode": "pull-request-outside-contributor",
+        "applyFiles": _add_virtual_workflow(
+            "extra-pr-plain.yml",
+            {
+                "name": "extra pr plain",
+                "on": ["pull_request"],
+                "jobs": {"prplain": _simple_other_job()},
+            },
+        ),
+    },
+    {
+        "faultName": "job_defaults_hides_failures",
+        "violationCode": "defaults-key-present",
+        "applyFiles": _mutate_files_dict(_set_job_defaults),
+    },
+    {
+        "faultName": "top_level_defaults",
+        "violationCode": "defaults-key-present",
+        "applyFiles": _mutate_files_dict(_set_top_defaults),
+    },
+    {
+        "faultName": "job_outside_container",
+        "violationCode": "job-key-not-allowed:container",
+        "applyFiles": _mutate_files_dict(_set_job_container),
+    },
+    {
+        "faultName": "whole_secrets_object_to_input",
+        "violationCode": "secrets-reference",
+        "applyFiles": _mutate_files_dict(_set_whole_secrets_input),
+    },
+]
+
+FAULT_CASES: list[dict[str, Any]] = []
+for _base_fault in _BASE_FAULT_CASES:
+    _b_target = str(_base_fault["target"])
+    _b_file = "publish-pypi.yml" if _b_target == "publish" else "contributor-checks.yml"
+    FAULT_CASES.append(
+        {
+            "faultName": str(_base_fault["faultName"]),
+            "violationCode": str(_base_fault["violationCode"]),
+            "target": "workflows",
+            "applyFiles": _wrap_files_single(_b_file, cast("ApplyFn", _base_fault["apply"])),
+        }
+    )
+FAULT_CASES.extend(_NEW_FAULT_DEFS)
+
+_NEW_EDIT_DEFS: list[dict[str, Any]] = [
+    {
+        "editName": "timeout_minutes_10",
+        "applyFiles": _mutate_files_dict(lambda wf: _first_job(wf).update({"timeout-minutes": 10})),
+    },
+    {
+        "editName": "runner_ubuntu_26_04",
+        "applyFiles": _mutate_files_dict(
+            lambda wf: _first_job(wf).update({"runs-on": "ubuntu-26.04"})
+        ),
+    },
+    {
+        "editName": "settings_order_reordered",
+        "applyFiles": _mutate_files_dict(_reorder_mapping_keys),
+    },
+    {
+        "editName": "harmless_second_workflow",
+        "applyFiles": _add_virtual_workflow("extra-safe.yml", _harmless_second_doc()),
+    },
+    {
+        "editName": "harmless_second_workflow_yaml",
+        "applyFiles": _add_virtual_workflow("extra-safe.yaml", _harmless_second_doc()),
+    },
+]
+
+REASONABLE_EDITS: list[dict[str, Any]] = [
+    {
+        "editName": str(_base_edit["editName"]),
+        "applyFiles": _wrap_files_single(
+            "contributor-checks.yml", cast("ApplyFn", _base_edit["apply"])
+        ),
+    }
+    for _base_edit in _BASE_REASONABLE_EDITS
+]
+REASONABLE_EDITS.extend(_NEW_EDIT_DEFS)
+
+
 def _load_yaml_dict(text: str) -> dict[str, Any]:
     loaded = yaml.safe_load(text)
     assert isinstance(loaded, dict)
@@ -830,9 +1245,34 @@ def _read_contributing() -> str:
     return (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
 
 
+def _read_all_workflow_files() -> WorkflowFiles:
+    wf_dir = ROOT / ".github" / "workflows"
+    yml_paths = list(wf_dir.glob("*.yml"))
+    yaml_paths = list(wf_dir.glob("*.yaml"))
+    paths = sorted({*yml_paths, *yaml_paths}, key=lambda p: p.name)
+    out: WorkflowFiles = {}
+    for p in paths:
+        raw = p.read_text(encoding="utf-8")
+        out[p.name] = (_load_yaml_dict(raw), raw)
+    return out
+
+
 def test_real_contributor_workflow_passes_rules() -> None:
     wf, raw = _read_contributor_base()
     assert check_workflow_rules(wf, raw) == []
+
+
+def test_real_workflows_all_files_pass_combined_rules() -> None:
+    wf_dir = ROOT / ".github" / "workflows"
+    expected_names = {p.name for p in list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml"))}
+    files = _read_all_workflow_files()
+    assert set(files.keys()) == expected_names
+    assert {"contributor-checks.yml", "publish-pypi.yml"} <= set(files.keys())
+    assert check_all_workflows_rules(files) == []
+    c_wf, c_raw = _read_contributor_base()
+    p_wf, p_raw = _read_publish_base()
+    assert check_workflow_rules(c_wf, c_raw) == []
+    assert check_publish_workflow_rules(p_wf, p_raw) == []
 
 
 def test_on_block_handles_all_key_forms() -> None:
@@ -841,6 +1281,9 @@ def test_on_block_handles_all_key_forms() -> None:
     assert _on_block({True: expected}) == expected
     assert _on_block({"true": expected}) == expected
     assert _on_block({}) is None
+    assert _trigger_names({"on": "pull_request"}) == {"pull_request"}
+    assert _trigger_names({"on": ["push", "pull_request"]}) == {"push", "pull_request"}
+    assert _trigger_names({True: {"pull_request_target": None}}) == {"pull_request_target"}
 
     wf, raw = _read_contributor_base()
     wf_any = cast("dict[Any, Any]", wf)
@@ -895,6 +1338,12 @@ def test_publish_workflow_run_fault_reports_both_publish_codes() -> None:
     violations = check_publish_workflow_rules(mut_wf, mut_raw)
     assert "publish-unexpected-trigger" in violations
     assert "publish-workflow-run-present" in violations
+
+    files = _read_all_workflow_files()
+    files["publish-pypi.yml"] = (mut_wf, mut_raw)
+    combined = check_all_workflows_rules(files)
+    assert "workflow-run-outside-contributor" in combined
+    assert "publish-unexpected-trigger" in combined
 
 
 def test_contributing_md_passes_rules() -> None:
@@ -1000,20 +1449,43 @@ def test_workflow_malformed_inputs_return_lists_without_raising() -> None:
     codes = check_workflow_rules(malformed, "jobs:\n  bad:\n    steps: not-a-list\n")
     assert isinstance(codes, list) and codes
 
+    empty_all = check_all_workflows_rules({})
+    assert isinstance(empty_all, list) and empty_all == ["contributor-workflow-missing"]
+
+
+def test_publishing_approval_setting_wording_is_universal() -> None:
+    pub_text = (ROOT / "PUBLISHING.md").read_text(encoding="utf-8")
+    norm = " ".join(pub_text.split())
+    clause = (
+        "may run on GitHub, and depending on the repository's approval setting, "
+        "without your approval"
+    )
+    assert clause in norm
+    assert "returning contributor" not in pub_text.lower()
+
+
+def test_workflow_rules_use_exact_case_action_identity() -> None:
+    wf, raw = _read_contributor_base()
+    assert _is_checkout_step({"uses": "actions/checkout@" + "a" * 40}) is True
+    assert _is_checkout_step({"uses": "Actions/Checkout@" + "a" * 40}) is False
+
+    cap_wf, cap_raw = _mutate_dict(_set_capitalized_checkout)(wf, raw)
+    codes = check_workflow_rules(cap_wf, cap_raw)
+    assert "action-not-allowed:Actions/Checkout" in codes
+    assert "checkout-not-present" in codes
+
+    pin_sha_wf, pin_sha_raw = _mutate_dict(
+        lambda m: _checkout_step(m).update({"uses": "other-org/checkout@" + "a" * 40})
+    )(wf, raw)
+    assert "action-not-allowed:other-org/checkout" in check_workflow_rules(pin_sha_wf, pin_sha_raw)
+
 
 @pytest.mark.parametrize("case", FAULT_CASES, ids=[c["faultName"] for c in FAULT_CASES])
 def test_workflow_fault_caught_by_rule(case: dict[str, Any]) -> None:
-    if case["target"] == "publish":
-        base_wf, base_raw = _read_publish_base()
-    else:
-        base_wf, base_raw = _read_contributor_base()
-    apply_fn = cast("ApplyFn", case["apply"])
-    mut_wf, mut_raw = apply_fn(base_wf, base_raw)
-    violations = (
-        check_publish_workflow_rules(mut_wf, mut_raw)
-        if case["target"] == "publish"
-        else check_workflow_rules(mut_wf, mut_raw)
-    )
+    files = _read_all_workflow_files()
+    apply_fn = cast("FilesApplyFn", case["applyFiles"])
+    mut_files = apply_fn(files)
+    violations = check_all_workflows_rules(mut_files)
     expected = case["violationCode"]
     assert isinstance(expected, str) and expected
     assert isinstance(violations, list) and len(violations) > 0
@@ -1025,8 +1497,8 @@ def test_workflow_fault_caught_by_rule(case: dict[str, Any]) -> None:
 
 @pytest.mark.parametrize("edit", REASONABLE_EDITS, ids=[e["editName"] for e in REASONABLE_EDITS])
 def test_reasonable_edits_pass_rules(edit: dict[str, Any]) -> None:
-    base_wf, base_raw = _read_contributor_base()
-    apply_fn = cast("ApplyFn", edit["apply"])
-    mut_wf, mut_raw = apply_fn(base_wf, base_raw)
-    violations = check_workflow_rules(mut_wf, mut_raw)
+    files = _read_all_workflow_files()
+    apply_fn = cast("FilesApplyFn", edit["applyFiles"])
+    mut_files = apply_fn(files)
+    violations = check_all_workflows_rules(mut_files)
     assert violations == [], f"reasonable edit {edit['editName']} failed rules: {violations}"
