@@ -16,7 +16,7 @@ evaluation inputs), a formatting-only or blank-line edit in a non-answer module 
 `src/ballast/eval/dashboard.py` or `src/ballast/obs/viewer.py` flags a baseline stale even when model
 answers are unchanged. That false-stale direction is intentional and safe; the fingerprint never
 claims that two different hashes imply answers changed. Conversely, the documented provenance and
-dependency limits below (M2/M3) are stated explicitly rather than assumed away.
+dependency limits below are stated explicitly rather than assumed away.
 
 Corpus file selection is owned by `ballast.core.corpus.iter_corpus_paths` (`src/ballast/core/corpus.py`),
 and frontmatter strictness is resolved by `ballast.core.corpus.resolve_strict_frontmatter`.
@@ -97,13 +97,39 @@ and `process` callables built by `run_cli`. The separate matrix entrypoint
 lockstep contract.
 
 `run_cli.main()` computes run metadata (and its behavior fingerprint) before `build_index` builds
-the index, and computes metadata again after the evaluation loop and calibration. It writes the
-results summary JSON file once, before judge calibration runs, so a calibration failure still
-preserves the finished paid results file, prints why the ledger was not updated, and exits nonzero
-without appending a ledger row. For a non-subset run whose end-of-run fingerprint differs from its
-start-of-run fingerprint (an input file changed while the run was executing), it keeps the results
-summary file, prints both short fingerprints and the results path with an explicit ledger row NOT
-written reason, and skips `append_entry`. Subset runs also skip the committed ledger.
+the index, and computes metadata again after the evaluation loop and calibration. Before any
+embedder, vector store, index, response cache, or model client is constructed, it validates model
+identifiers (`validate_run_model_inputs`): `embed_model`, any non-null `openai_model`, and every
+resolved role model in the active registry must pass `validate_model_identifier_value`. Invalid
+model values exit with status 1 and a static message that never echoes the raw value, before any
+indexing or model call. `run_metadata` applies the same model validators plus label/token validators
+to `answer_settings`, `models`, `judge_model`, hook names, and `provider`, and raises `ValueError`
+naming only the field (never the raw value) for local paths, backslashes, drive or UNC paths,
+dot-segment paths, URLs, or key-like strings. Values copied into legacy top-level `_CONFIG_FIELDS`
+metadata keys come from the validated `answer_settings` map, so validated strings are never written
+raw into a ledger row.
+
+Each `run_cli.main()` evaluation creates a brand-new temporary index directory
+(`tempfile.mkdtemp(prefix="ballast-eval-index-")`) outside the repository and outside any configured
+`chroma_dir`, and passes it explicitly as `get_store(settings.vector_store, chroma_dir=eval_index_dir)`.
+The run therefore never reads from or writes to a user's persisted Chroma database: stale chunks
+from deleted documents or unrelated folders in a saved `chroma_dir` cannot appear in evaluation
+retrieval, and the user database contents are never modified. The temporary directory is removed in
+`finally` (via `shutil.rmtree(..., ignore_errors=True)`) on normal completion, failed-case exit, and
+exceptions. Because `chroma_dir` is never consulted by evaluation runs, its value remains classified
+`not_answer_affecting` and its reason text in `SETTINGS_CLASSIFICATION` states this directly.
+
+`run_cli.main()` writes the results summary JSON file once, before judge calibration runs, so a
+calibration failure still preserves the finished paid results file, prints why the ledger was not
+updated, and exits with status 1 without appending a ledger row. Calibration judge agreement is
+computed into a separate `ledger_metrics` dict passed to `append_entry` and does not mutate
+`result.metrics`, so the saved results JSON `metrics` and the printed `metrics:` summary lines are
+identical (judge agreement is recorded in the ledger row). For a non-subset run whose end-of-run
+fingerprint differs from its start-of-run fingerprint (an input file changed while the run was
+executing), it keeps the results summary file, prints both short fingerprints and the results path
+with an explicit `ledger row NOT written` reason, skips `append_entry`, prints the normal summary,
+and exits with status 1 after the summary (even when zero cases failed). Subset runs also skip the
+committed ledger.
 
 Existing CLI flags (`--limit`, `--only`, `--category`) and the zero-argument `main()` signature are
 unchanged. `run_metadata(settings, registry)` records `answer_settings` and passes the supplied
@@ -128,12 +154,45 @@ for the requested provider (`--provider`, `BALLAST_EVAL_GATE_PROVIDER`, or defau
   strict, and policy overrides when any `BALLAST_EVAL_*` override environment variable is non-empty)
   against `recorded`.
 
-Only the four documented historical rows (short SHAs in `KNOWN_LEGACY_CLAUDE_PROVENANCE` matching the
-SHA field, with no `schema_version` value and no `behavior_fingerprint` key) get legacy handling. They
-use legacy commit-window staleness (`commits_behind` at most `BALLAST_EVAL_GATE_MAX_BEHIND`, default
-3) and optional legacy metrics (`check_gate` without v2 completeness requirements), and skip settings
-and model map requirements. Their provider is the explicit `provider` when present, otherwise the
-documented `anthropic` fallback.
+Only the four documented historical rows get legacy handling, and they are recognised solely by
+canonical whole-row SHA-256 hash (`KNOWN_LEGACY_ROW_SHA256` in `src/ballast/eval/gate.py`). The pure
+helper `historical_row_sha256(row)` computes SHA-256 over UTF-8 bytes of
+`json.dumps(dict(row), sort_keys=True, separators=(",", ":"), ensure_ascii=False)`. The four expected
+hashes, computed from the four rows currently carried verbatim in `eval/history.jsonl`, are:
+
+| Historical commit ref and UTC timestamp | Canonical whole-row SHA-256 |
+|---|---|
+| `7059b34` at `2026-06-27T01:47:12.499358+00:00` | `c3733fe3042abef9a97ea4c57505fbb7933c514940254b1094005eeab0e76fea` |
+| `f9a27d8` at `2026-07-02T20:21:43.744804+00:00` | `54109239b24f378c16a6c8471f6a3b749df128e05e66d2a92009a1e5fd7c3e3a` |
+| `5550495` at `2026-08-16T13:03:47.851371+00:00` | `95633fb9f55da009bdab2ad90b0d820974ea99aeefcc92fe22b720568b15f97b` |
+| `a14a51c` at `2026-12-30T21:13:47.746793+00:00` | `f72572c90051f8381b3375dfe8e89e88c4e902e043fc5da2215aaae14262049a` |
+
+The first three rows were carried verbatim from the initial public snapshot `c4229e8` (their commit
+objects are absent from public history; the runner there used only ClaudeClient and default Claude
+models), and `a14a51c` was recorded by public pull request 46 as a full default Claude evaluation.
+Matching requires every field of the parsed JSON object to match the stored row byte-for-byte after
+canonicalization: a changed commit ID (short, full, prefix-only, or case variant), an added `provider`,
+`schema_version` (including `null`), `behavior_fingerprint`, or unknown extra key, or a changed
+`timestamp`, `metrics` value, `n`, or `intervals` value produces a different hash and never matches.
+There is no fallback to commit SHA, SHA prefix, SHA plus timestamp, or missing `schema_version`.
+Explicit valid `provider` metadata still wins provider attribution for every row; only exact
+hash-matching rows without `provider` receive the documented `anthropic` fallback (`_is_known_legacy_entry`
+and `attribute_entry_provider`).
+
+Those four rows use legacy commit-window staleness (`commits_behind` at most
+`BALLAST_EVAL_GATE_MAX_BEHIND`, default 3) and optional legacy metrics (`check_gate` without v2
+completeness requirements), and skip settings and model map requirements. For every non-historical
+row, `_metadata_failures`, `_settings_and_model_failures`, and `_v2_metric_failures` add hard
+`failures` bullets, so `BALLAST_EVAL_GATE_ALLOW_STALE=1` and `BALLAST_EVAL_GATE_MAX_BEHIND` never waive
+schema, fingerprint format, settings, model, or required metric failures.
+
+Baseline comparison points (`_is_complete_baseline_entry`) are selected from prior attributable rows
+for the same provider, newest first, and must have numeric `failed_cases` equal to zero. Non-historical
+rows must additionally carry every metric in `V2_REQUIRED_METRICS` with a finite numeric value; a
+damaged intermediate row (for example missing `faithfulness_mean`) is skipped as a comparison point
+so the next complete earlier run is compared instead. The four hash-matched historical rows keep
+their existing baseline role (they predate `judge_agreement` and full metric coverage). Latest-row
+selection itself is unchanged (newest attributable row for the requested provider).
 
 Every non-historical row must satisfy all of the following (none of which is waived by
 `BALLAST_EVAL_GATE_ALLOW_STALE=1`, which waives staleness only):
@@ -144,10 +203,10 @@ Every non-historical row must satisfy all of the following (none of which is wai
   and is never defaulted). If any ledger row strictly after the selected row for the requested
   provider has unreadable provider attribution (malformed, missing, or non-object row), the gate
   fails and refuses to fall back to the older selected row.
-- `answer_settings` is present with keys exactly equal to the classified answer-affecting field set
-  and values equal to current `answer_affecting_settings`. Each differing setting adds a failure
-  bullet naming only the setting name (never its value). Missing or extra keys add bullets naming
-  the missing or extra key names.
+- `answer_settings` is present with keys exactly equal to the answer-affecting fields applicable to
+  the requested provider, and values equal to current `answer_affecting_settings` for that provider.
+  Each differing setting adds a failure bullet naming only the setting name (never its value).
+  Missing or extra keys add bullets naming the missing or extra key names.
 - `models` is present and matches the current resolved model map role for role; differences add
   bullets naming the model role.
 - Every metric in `V2_REQUIRED_METRICS` (17 names: the 14 unconditional runner metrics, both
@@ -174,10 +233,25 @@ offline flag, embedder and embedding model, vector store, retrieval strategy/bud
 transform, retries, context budget, generation prompt, max input chars, and ordered pre/post hooks)
 are `answer_affecting`.
 
+Provider applicability is tracked separately in `SETTING_PROVIDER_APPLICABILITY` (validated at import
+by `validate_provider_applicability` to cover every `Settings` field with `"all"`, `"openai"`, or
+`"anthropic"`): `openai_model` is `"openai"` only and all other fields are `"all"`.
+`answer_affecting_field_names(provider=None)` returns all 17 answer-affecting names when no provider
+argument is given and the provider-applicable subset when a provider is passed.
+`answer_affecting_settings(settings, provider=None)` defaults the effective provider to
+`settings.llm_provider` and includes only applicable fields, so a Claude row's `answer_settings` and
+preimage omit `openai_model` entirely (and a gate run with `OPENAI_MODEL` set no longer rejects a
+matching Claude row for `openai_model`), while OpenAI rows still record and compare `openai_model`.
+`behavior_preimage` and `behavior_fingerprint` accept optional `provider=None` and pass it to
+`answer_affecting_settings`; `run_metadata` passes its resolved `provider` into both
+`behavior_fingerprint` and `answer_affecting_settings`, and gate `_settings_and_model_failures` scopes
+expected settings and field names to the requested provider, keeping preimage and recorded
+`answer_settings` in lockstep.
+
 ## Behavior preimage shape
 
 `behavior_fingerprint(root=None, *, corpus_dir=None, strict_frontmatter=None,
-corpus_root_identity=None, policy_path=None, settings=None, models=None)` serializes
+corpus_root_identity=None, policy_path=None, settings=None, models=None, provider=None)` serializes
 `behavior_preimage(...)` as canonical JSON with `ensure_ascii=False`, `separators=(',', ':')`, and
 `sort_keys=True`:
 
@@ -219,10 +293,13 @@ answer-affecting fields sorted by key in canonical JSON, and `models` contains a
   or trailing whitespace, backslashes, empty/`.`/`..` segments, or `:` characters. Default identity
   is the repository-relative POSIX path when inside `root` (normally `corpus`), else the corpus
   directory base name (`corpus_root.name`).
-- `answer_settings` holds only `answer_affecting` classified settings with JSON-safe values (lists
-  preserve hook order; `Path` values use POSIX form). `models` maps each logical model role to its
-  resolved model ID string, sorted by role. Neither field contains secret values, secret IDs,
-  endpoint/region strings, or absolute host paths.
+- `answer_settings` holds only applicable `answer_affecting` classified settings for the effective
+  provider with validated, JSON-safe values (lists preserve hook order; `Path` values use POSIX form;
+  strings are restricted to safe model identifiers or short label tokens). `models` maps each logical
+  model role to its resolved model ID string, sorted by role. Neither field contains secret values,
+  secret IDs, endpoint/region strings, local filesystem model paths, key-like values, or absolute
+  host paths. `corpus_root_identity` is also checked against key-like prefixes in addition to its
+  relative-path identifier rules.
 
 Collision boundary: two different external directories that share the same folder name and are
 hashed without an explicit `corpus_root_identity` receive the same logical identity label. If their
@@ -256,6 +333,26 @@ fingerprint rather than changed in code:
   answers are unchanged. Callers and maintainers keep a stable corpus folder name and policy
   selection for a baseline. Both effects are false-stale only; neither can make stale or altered
   content pass as fresh.
+- Folder junctions and deterministic path ordering: adding a folder junction (directory link)
+  inside the document folder can change which logical paths are selected or hashed and therefore
+  changes the fingerprint even when the loaded document set and answers are unchanged. This is a
+  false-stale over-inclusion only, never a false-fresh pass. File rows in the preimage are sorted
+  deterministically by logical relative POSIX path (`_behavior_entries` sorts by logical key and
+  `corpus_only_digest` sorts rows by `rel_posix`), independent of operating system directory listing
+  order, so two machines listing the same files in different order produce identical fingerprints.
+  Ordered settings such as `pre_hooks` and `post_hooks` deliberately keep their list order because
+  hook execution order affects answers.
+- Provider SDK service address environment variables: service addresses read directly by provider
+  SDK libraries from environment variables such as `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` are
+  not recorded in run metadata or preimages and are not compared by the gate; `Settings` deliberately
+  has no base URL fields. This is excluded alongside endpoint configuration for credential and
+  endpoint hygiene. Consequence: changing a non-default SDK-read base URL override is outside
+  fingerprint coverage and does not change `behavior_fingerprint`, so operators must pin and verify
+  provider endpoint configuration explicitly whenever they change service endpoints.
+- Calibration judge agreement in result summaries: results summary JSON is saved before judge
+  calibration so paid results survive a calibration outage; `judge_agreement` is added to the
+  ledger row metrics and is absent from the results file `metrics` unless already present in runner
+  metrics. Console `metrics:` lines always print the saved results file metrics unchanged.
 
 ## Dependency lockfile and library version limit
 

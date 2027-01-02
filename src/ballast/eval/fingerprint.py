@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
@@ -83,7 +84,8 @@ SETTINGS_CLASSIFICATION: dict[str, tuple[str, str]] = {
     "cache_max_entries": ("not_answer_affecting", "local runtime cache eviction capacity only"),
     "chroma_dir": (
         "not_answer_affecting",
-        "persistent vector store directory location; corpus content is hashed separately",
+        "evaluation runs index into a fresh temporary directory per run, so persisted "
+        "chroma_dir contents and path never affect evaluation retrieval or answers",
     ),
     "run_budget_usd": (
         "not_answer_affecting",
@@ -128,7 +130,84 @@ SETTINGS_CLASSIFICATION: dict[str, tuple[str, str]] = {
     ),
 }
 
+# Provider scope of each Settings field: shared fields apply to every provider, while
+# openai_model only affects OpenAI runs and is neither recorded nor compared for other providers.
+SETTING_PROVIDER_APPLICABILITY: dict[str, str] = {
+    name: ("openai" if name == "openai_model" else "all") for name in Settings.model_fields
+}
+
 _ALLOWED_CLASSIFICATION_CATEGORIES = frozenset({"answer_affecting", "not_answer_affecting"})
+_ALLOWED_PROVIDER_SCOPES = frozenset({"all", "openai", "anthropic"})
+
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_JWT_RE = re.compile(r"^eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}")
+_HEX_TOKEN_RE = re.compile(r"^[0-9a-fA-F]{32,}$")
+_KEY_PREFIXES = ("sk-", "sk_", "pk-", "pk_", "api_key", "apikey")
+
+
+def _is_key_like(value: str) -> bool:
+    low = value.lower()
+    return (
+        low.startswith(_KEY_PREFIXES)
+        or low.startswith("bearer ")
+        or "api_key=" in low
+        or _JWT_RE.match(value) is not None
+        or _HEX_TOKEN_RE.match(value) is not None
+    )
+
+
+def validate_model_identifier_value(value: object, field_name: str = "model") -> None:
+    """Raise ValueError (naming only field_name) if value looks like a path, key, or free text."""
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ValueError(f"{field_name} must be a non-empty trimmed model identifier")
+    if len(value) > 128 or any(ch.isspace() or ord(ch) < 32 for ch in value):
+        raise ValueError(f"{field_name} must not contain whitespace or control characters")
+    if "\\" in value or ":" in value or _DRIVE_RE.match(value) or value.startswith(("/", "~")):
+        raise ValueError(f"{field_name} must not be a filesystem path or URL")
+    if (
+        value.count("/") > 1
+        or ".." in value
+        or any(part in {"", ".", ".."} for part in value.split("/"))
+    ):
+        raise ValueError(f"{field_name} must be a model ID or namespace/model, not a path")
+    if value.lower().endswith(".exe") or _is_key_like(value):
+        raise ValueError(f"{field_name} must be a model identifier, not a path or credential")
+
+
+def validate_prompt_label_value(value: object, field_name: str = "generation_prompt") -> None:
+    """Raise ValueError (naming only field_name) unless value is a short label token."""
+    if (
+        not isinstance(value, str)
+        or _SAFE_TOKEN_RE.fullmatch(value) is None
+        or ".." in value
+        or _is_key_like(value)
+    ):
+        raise ValueError(f"{field_name} must be a short identifier label without paths or keys")
+
+
+def validate_safe_setting_token(value: object, field_name: str) -> None:
+    """Raise ValueError (naming only field_name) unless value is a compact safe token."""
+    if (
+        not isinstance(value, str)
+        or _SAFE_TOKEN_RE.fullmatch(value) is None
+        or ".." in value
+        or _is_key_like(value)
+    ):
+        raise ValueError(f"{field_name} must be a short identifier token without paths or keys")
+
+
+def _validate_no_path_or_key_text(value: str, field_name: str) -> None:
+    """Reject path separators, drives, URLs, and key-like tokens without echoing value."""
+    if (
+        "\\" in value
+        or "/" in value
+        or ":" in value
+        or value.startswith("~")
+        or _DRIVE_RE.match(value) is not None
+        or _is_key_like(value)
+    ):
+        raise ValueError(f"{field_name} must not contain paths, URLs, or credential-like tokens")
 
 
 def validate_settings_classification(
@@ -158,16 +237,42 @@ def validate_settings_classification(
             raise ValueError(f"invalid classification entry for Settings field {name}")
 
 
+def validate_provider_applicability(
+    field_names: Iterable[str],
+    applicability: Mapping[str, str] | None = None,
+) -> None:
+    """Raise ValueError if applicability does not cover exactly field_names with valid scopes."""
+    app: Mapping[str, str] = (
+        SETTING_PROVIDER_APPLICABILITY if applicability is None else applicability
+    )
+    expected = set(field_names)
+    actual = set(app.keys())
+    missing = sorted(expected - actual)
+    if missing:
+        raise ValueError(f"unscoped Settings fields: {', '.join(missing)}")
+    extra = sorted(actual - expected)
+    if extra:
+        raise ValueError(f"applicability entries for unknown Settings fields: {', '.join(extra)}")
+    for name, scope in app.items():
+        if scope not in _ALLOWED_PROVIDER_SCOPES:
+            raise ValueError(f"invalid provider applicability for Settings field {name}")
+
+
 validate_settings_classification(tuple(Settings.model_fields), SETTINGS_CLASSIFICATION)
+validate_provider_applicability(tuple(Settings.model_fields), SETTING_PROVIDER_APPLICABILITY)
 
 
-def answer_affecting_field_names() -> tuple[str, ...]:
-    """Return sorted names of Settings fields classified as answer_affecting."""
+def answer_affecting_field_names(provider: str | None = None) -> tuple[str, ...]:
+    """Return sorted answer-affecting field names; scoped to provider when one is given."""
     return tuple(
         sorted(
             name
             for name, (category, _reason) in SETTINGS_CLASSIFICATION.items()
             if category == "answer_affecting"
+            and (
+                provider is None
+                or SETTING_PROVIDER_APPLICABILITY.get(name, "all") in ("all", provider)
+            )
         )
     )
 
@@ -182,12 +287,35 @@ def _json_safe_setting_value(value: object) -> object:
     return str(value)
 
 
-def answer_affecting_settings(settings: Settings) -> dict[str, object]:
-    """Return JSON-safe values for answer-affecting fields only (never secret values)."""
-    return {
-        name: _json_safe_setting_value(getattr(settings, name, None))
-        for name in answer_affecting_field_names()
-    }
+def _validate_answer_setting_value(name: str, value: object) -> None:
+    if value is None:
+        return
+    if name == "embed_model" or name == "openai_model":
+        validate_model_identifier_value(value, name)
+    elif name == "generation_prompt":
+        validate_prompt_label_value(value, name)
+    elif name == "llm_provider":
+        if not isinstance(value, str):
+            raise ValueError(f"{name} must be a string provider label")
+        _validate_no_path_or_key_text(value, name)
+    elif name in ("embedder", "vector_store", "retrieval", "query_transform"):
+        validate_safe_setting_token(value, name)
+    elif name in ("pre_hooks", "post_hooks"):
+        if not isinstance(value, list | tuple):
+            raise ValueError(f"{name} must be a list of hook name tokens")
+        for item in value:
+            validate_safe_setting_token(item, name)
+
+
+def answer_affecting_settings(settings: Settings, provider: str | None = None) -> dict[str, object]:
+    """Return JSON-safe, validated answer-affecting values applicable to the provider."""
+    effective_provider = provider or getattr(settings, "llm_provider", None) or "anthropic"
+    out: dict[str, object] = {}
+    for name in answer_affecting_field_names(effective_provider):
+        raw = getattr(settings, name, None)
+        _validate_answer_setting_value(name, raw)
+        out[name] = _json_safe_setting_value(raw)
+    return out
 
 
 def resolve_settings_and_models_for_provider(provider: str) -> tuple[Settings, dict[str, str]]:
@@ -222,6 +350,7 @@ def _validate_corpus_root_identity(identity: str) -> str:
         or identity.strip() != identity
         or identity.startswith("/")
         or "\\" in identity
+        or _is_key_like(identity)
         or any(part in {"", ".", ".."} or ":" in part for part in parts)
     ):
         raise ValueError(
@@ -335,13 +464,15 @@ def behavior_preimage(
     policy_path: Path | str | None = None,
     settings: Settings | None = None,
     models: Mapping[str, str] | None = None,
+    provider: str | None = None,
 ) -> dict[str, object]:
     """Build the canonical preimage dict hashed by behavior_fingerprint.
 
     Defaults settings to Settings() and models to create_registry(settings).models so
     zero-extra-arg callers hash ambient settings and resolved models. Corpus files are
     keyed by logical folder-relative POSIX path (no entry resolve alias collapse) and all
-    file digests hash LF-normalized text bytes.
+    file digests hash LF-normalized text bytes. answer_settings contains only fields
+    applicable to the effective provider (settings.llm_provider unless provider given).
     """
     if settings is None:
         settings = Settings()
@@ -364,7 +495,7 @@ def behavior_preimage(
         "policy_label": policy_label,
         "policy_sha256": policy_sha,
         "files": rows,
-        "answer_settings": answer_affecting_settings(settings),
+        "answer_settings": answer_affecting_settings(settings, provider=provider),
         "models": {str(k): str(v) for k, v in sorted(models.items())},
     }
 
@@ -378,6 +509,7 @@ def behavior_fingerprint(
     policy_path: Path | str | None = None,
     settings: Settings | None = None,
     models: Mapping[str, str] | None = None,
+    provider: str | None = None,
 ) -> str:
     """Hash corpus selection, source/config inputs, policy content, settings, and models.
 
@@ -395,6 +527,7 @@ def behavior_fingerprint(
             policy_path=policy_path,
             settings=settings,
             models=models,
+            provider=provider,
         )
     )
 
@@ -429,7 +562,25 @@ def run_metadata(
     policy_path: Path | str | None = None,
     root: Path | None = None,
 ) -> dict[str, object]:
-    """Describe a run; append_entry merges these schema v2 fields at the entry top level."""
+    """Describe a run; append_entry merges these schema v2 fields at the entry top level.
+
+    Only validated identifier strings are written for models, settings, hooks, and labels;
+    invalid values raise ValueError naming the field rather than being recorded raw.
+    """
+    resolved_provider = provider or getattr(settings, "llm_provider", None) or "anthropic"
+    if isinstance(resolved_provider, str):
+        _validate_no_path_or_key_text(resolved_provider, "provider")
+    answer_settings = answer_affecting_settings(settings, provider=resolved_provider)
+    for field_name in ("embed_model", "openai_model"):
+        val = getattr(settings, field_name, None)
+        if val is not None:
+            validate_model_identifier_value(val, field_name)
+    models_clean: dict[str, str] = {}
+    for role, model_id in registry.models.items():
+        validate_safe_setting_token(str(role), "models")
+        validate_model_identifier_value(model_id, "models")
+        models_clean[str(role)] = str(model_id)
+
     repo_root, corpus_root, strict, identity = _resolve_corpus_context(
         root, corpus_dir, strict_frontmatter, corpus_root_identity
     )
@@ -441,7 +592,9 @@ def run_metadata(
         and corpus_root_identity is None
         and policy_path is None
     ):
-        recorded_fp = behavior_fingerprint(settings=settings, models=registry.models)
+        recorded_fp = behavior_fingerprint(
+            settings=settings, models=registry.models, provider=resolved_provider
+        )
     else:
         recorded_fp = behavior_fingerprint(
             root=repo_root,
@@ -451,12 +604,13 @@ def run_metadata(
             policy_path=policy_path,
             settings=settings,
             models=registry.models,
+            provider=resolved_provider,
         )
     metadata: dict[str, object] = {
         "schema_version": 2,
-        "provider": provider or getattr(settings, "llm_provider", None) or "anthropic",
-        "models": dict(registry.models),
-        "answer_settings": answer_affecting_settings(settings),
+        "provider": resolved_provider,
+        "models": models_clean,
+        "answer_settings": answer_settings,
         "behavior_fingerprint": recorded_fp,
         "eval_cache_enabled": bool(getattr(settings, "eval_cache", False)),
         "corpus_root_identity": identity,
@@ -465,12 +619,13 @@ def run_metadata(
     }
     judge_model = registry.models.get("judge") or registry.models.get("grader")
     if judge_model is not None:
+        validate_model_identifier_value(judge_model, "judge_model")
         metadata["judge_model"] = judge_model
     if cached_replies is not None:
         metadata["cached_replies"] = cached_replies
     for name in _CONFIG_FIELDS:
-        if not hasattr(settings, name):
+        if not hasattr(settings, name) or name not in answer_settings:
             continue
-        value = getattr(settings, name)
-        metadata[name] = list(value) if name in {"pre_hooks", "post_hooks"} else value
+        value = answer_settings[name]
+        metadata[name] = list(value) if isinstance(value, list) else value
     return metadata

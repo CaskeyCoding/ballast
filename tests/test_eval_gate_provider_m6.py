@@ -181,27 +181,38 @@ def _wire_real_history(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     return path
 
 
-@pytest.mark.parametrize(
-    "sha",
-    ["7059b34", "f9a27d8", "5550495", "a14a51c", "7059b34" + "a" * 33],
-)
+def _real_legacy_row(short_sha: str) -> dict[str, Any]:
+    raw = (REPO_ROOT / "eval" / "history.jsonl").read_text(encoding="utf-8")
+    for line in raw.splitlines():
+        if line.strip():
+            row = json.loads(line)
+            if row.get("sha") == short_sha:
+                return row
+    raise AssertionError(f"historical row not found for short sha {short_sha}")
+
+
+@pytest.mark.parametrize("sha", ["7059b34", "f9a27d8", "5550495", "a14a51c"])
 def test_documented_legacy_rows_attribute_to_claude(sha: str) -> None:
-    provider, reason = gate.attribute_entry_provider({"sha": sha, "metrics": {}})
+    row = _real_legacy_row(sha)
+    provider, reason = gate.attribute_entry_provider(row)
 
     assert provider == "anthropic"
-    assert "documented" in reason
+    assert "documented historical Claude row attribution" in reason
 
 
 def test_provenance_map_cites_public_snapshot_and_pr46() -> None:
-    provenance = gate.KNOWN_LEGACY_CLAUDE_PROVENANCE
+    provenance = gate.KNOWN_LEGACY_ROW_SHA256
 
-    assert set(provenance) == {"7059b34", "f9a27d8", "5550495", "a14a51c"}
-    assert all(isinstance(evidence, str) and evidence for evidence in provenance.values())
-    for sha in ("7059b34", "f9a27d8", "5550495"):
-        assert "c4229e8" in provenance[sha]
-        assert "ClaudeClient" in provenance[sha]
-    assert "PR #46" in provenance["a14a51c"]
-    assert "default Claude" in provenance["a14a51c"]
+    assert len(provenance) == 4
+    assert all(
+        isinstance(key, str) and len(key) == 64 and isinstance(val, str) and val
+        for key, val in provenance.items()
+    )
+    joined = "\n".join(provenance.values())
+    assert "c4229e8" in joined
+    assert "ClaudeClient" in joined
+    assert "PR #46" in joined
+    assert "default Claude" in joined
 
 
 @pytest.mark.parametrize(
@@ -227,25 +238,26 @@ def test_explicit_provider_on_legacy_row_wins_over_fallback() -> None:
 
 
 @pytest.mark.parametrize(
-    ("entry", "expected_provider"),
+    "entry",
     [
-        ({"sha": "legacy-unmapped", "metrics": {}}, None),
-        ({"sha": "7059b34", "schema_version": 2, "behavior_fingerprint": "fp"}, None),
-        ({"sha": "7059b34", "metrics": {}}, "anthropic"),
-        ({"sha": "a14a51c", "metrics": {}}, "anthropic"),
+        {"sha": "legacy-unmapped", "metrics": {}},
+        {"sha": "7059b34", "schema_version": 2, "behavior_fingerprint": "fp"},
+        {"sha": "7059b34", "metrics": {}},
+        {"sha": "a14a51c", "metrics": {}},
+        {"sha": "7059b34" + "a" * 33, "metrics": {}},
+        {"sha": "a14a51c8a81e9054178b82c93e09746303292b4e", "metrics": {}},
     ],
 )
-def test_absent_provider_uses_explicit_default_fallback(
-    entry: dict[str, object], expected_provider: str | None
-) -> None:
-    """Only the four documented historical rows get default fallback when provider is absent."""
+def test_absent_provider_uses_explicit_default_fallback(entry: dict[str, object]) -> None:
+    """Only exact hash-matched historical rows get default fallback when provider is absent."""
     provider, reason = gate.attribute_entry_provider(entry)
+    assert provider is None
+    assert "missing provider metadata" in reason
 
-    assert provider == expected_provider
-    if expected_provider is None:
-        assert "missing provider metadata" in reason
-    else:
-        assert "documented historical Claude row attribution" in reason
+    for short_sha in ("7059b34", "f9a27d8", "5550495", "a14a51c"):
+        real_provider, real_reason = gate.attribute_entry_provider(_real_legacy_row(short_sha))
+        assert real_provider == "anthropic"
+        assert "documented historical Claude row attribution" in real_reason
 
 
 @pytest.mark.parametrize(
@@ -985,9 +997,9 @@ def test_schema_v2_requires_nonempty_string_behavior_fingerprint(
 def test_legacy_entry_without_behavior_fingerprint_still_uses_legacy_staleness(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    _wire_real_history(monkeypatch, tmp_path)
-    metadata: dict[str, object] = {"provider": "anthropic"}
-    _append_row(tmp_path, _metrics(), metadata=metadata, sha="7059b34")
+    path = _wire_real_history(monkeypatch, tmp_path)
+    real_row = _real_legacy_row("7059b34")
+    path.write_text(json.dumps(real_row) + "\n", encoding="utf-8", newline="\n")
     monkeypatch.setattr(gate, "commits_behind", lambda sha: 1)
 
     assert gate.main() == 0
@@ -995,13 +1007,17 @@ def test_legacy_entry_without_behavior_fingerprint_still_uses_legacy_staleness(
     assert "behavior_fingerprint must be a non-empty string" not in out
     assert "eval gate PASSED" in out
 
-    # The same legacy-shaped row at HEAD but not one of the four historical SHAs fails closed.
-    _wire_real_history(monkeypatch, tmp_path)
-    _append_row(tmp_path, _metrics(), metadata=metadata, sha=HEAD_SHORT)
-    assert gate.main() == 1
-    out = capsys.readouterr().out
-    assert "schema_version" in out and "behavior_fingerprint" in out
-    assert "eval gate PASSED" not in out
+    # A synthetic row borrowing the same historical short SHA is non-historical and fails.
+    for bad_sha in ("7059b34", HEAD_SHORT):
+        path.write_text(
+            json.dumps({"sha": bad_sha, "metrics": _metrics(), "provider": "anthropic"}) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        assert gate.main() == 1
+        out = capsys.readouterr().out
+        assert "schema_version" in out and "behavior_fingerprint" in out
+        assert "eval gate PASSED" not in out
 
 
 def test_truncated_jsonl_ledger_fails_with_explicit_unreadable_message(

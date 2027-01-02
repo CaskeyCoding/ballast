@@ -70,7 +70,7 @@ _OVERRIDE_ENV_NAMES = (
     "BALLAST_EVAL_POLICY_PATH",
 )
 
-_B1_SETTING_CASES: tuple[tuple[str, str, str, str, str], ...] = (
+_SETTING_MISMATCH_CASES: tuple[tuple[str, str, str, str, str], ...] = (
     ("RETRIEVAL", "hybrid", "vector", "retrieval", "anthropic"),
     ("EMBEDDER", "hashing", "sentence-transformers", "embedder", "anthropic"),
     ("RERANK", "true", "false", "rerank", "anthropic"),
@@ -94,7 +94,7 @@ _B1_SETTING_CASES: tuple[tuple[str, str, str, str, str], ...] = (
     ("OPENAI_MODEL", "gpt-5.4-mini", "gpt-6.2-sol", "openai_model", "openai"),
 )
 
-_B1_MODEL_ROLES: tuple[str, ...] = (
+_MODEL_ROLE_NAMES: tuple[str, ...] = (
     "generation",
     "judge",
     "critic",
@@ -104,7 +104,7 @@ _B1_MODEL_ROLES: tuple[str, ...] = (
 
 # Damage cases chosen so the base gate returns exit 0 on each (other metrics pass floors and
 # absent or non-numeric values are skipped by base check_gate on those keys).
-_B4_RED_FAILING_DAMAGE: tuple[tuple[str, str], ...] = (
+_MISSING_METRIC_DAMAGE_CASES: tuple[tuple[str, str], ...] = (
     ("faithfulness_mean", "missing"),
     ("answer_relevancy_mean", "missing"),
     ("context_recall_mean", "missing"),
@@ -150,7 +150,7 @@ _ALL_17_METRIC_NAMES: tuple[str, ...] = (
     "judge_agreement",
 )
 
-_B5_BAD_PROVIDER_VALUES: tuple[Any, ...] = (
+_BAD_PROVIDER_VALUES: tuple[Any, ...] = (
     7,
     None,
     {},
@@ -161,7 +161,7 @@ _B5_BAD_PROVIDER_VALUES: tuple[Any, ...] = (
     "   ",
 )
 
-_B6_RED_FAILING_SCHEMA_VERSIONS: tuple[int, ...] = (1, 3)
+_BAD_SCHEMA_VERSIONS: tuple[int, ...] = (1, 3)
 
 
 @pytest.fixture(autouse=True)
@@ -256,13 +256,13 @@ def _call_gate(
 
 
 # ---------------------------------------------------------------------------
-# B1: settings and resolved models recorded and compared
+# Settings and resolved models recorded and compared
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
     ("env_name", "val_a", "val_b", "field_name", "provider"),
-    _B1_SETTING_CASES,
+    _SETTING_MISMATCH_CASES,
     ids=[
         "retrieval",
         "embedder",
@@ -281,7 +281,7 @@ def _call_gate(
         "openai-model",
     ],
 )
-def test_b1_each_answer_affecting_setting_mismatch_fails_gate(
+def test_each_answer_affecting_setting_mismatch_fails_gate(
     env_name: str,
     val_a: str,
     val_b: str,
@@ -323,14 +323,14 @@ def test_b1_each_answer_affecting_setting_mismatch_fails_gate(
     assert "answer-affecting" in out_mismatch or field_name in out_mismatch
 
 
-def test_b1_each_resolved_model_role_mismatch_fails_gate(tmp_path: Path) -> None:
+def test_each_resolved_model_role_mismatch_fails_gate(tmp_path: Path) -> None:
     md = _metadata_under_env({})
     ledger_path = tmp_path / "history.jsonl"
 
     rc_control, out_control = _call_gate([_entry(md)], ledger_path)
     assert rc_control == 0, out_control
 
-    for role in _B1_MODEL_ROLES:
+    for role in _MODEL_ROLE_NAMES:
         altered_models = dict(md["models"])
         altered_models[role] = "model-alt-fixed-id"
         bad_md = {**md, "models": altered_models}
@@ -339,7 +339,7 @@ def test_b1_each_resolved_model_role_mismatch_fails_gate(tmp_path: Path) -> None
         assert role in out
 
 
-def test_b1_openai_model_default_vs_override_and_claude_model_id_fail(tmp_path: Path) -> None:
+def test_openai_model_default_vs_override_and_claude_model_id_fail(tmp_path: Path) -> None:
     mini_md = _metadata_under_env({"LLM_PROVIDER": "openai", "OPENAI_MODEL": "gpt-5.4-mini"})
     ledger_path = tmp_path / "history.jsonl"
 
@@ -376,7 +376,7 @@ def test_b1_openai_model_default_vs_override_and_claude_model_id_fail(tmp_path: 
     assert rc_p == 1 and "no matching ledger result" in out_p
 
 
-def test_b1_classification_completeness_secret_hygiene_and_unclassified_detection(
+def test_settings_classification_completeness_and_secret_hygiene(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     classification = getattr(fingerprint, "SETTINGS_CLASSIFICATION", None)
@@ -446,7 +446,10 @@ def test_b1_classification_completeness_secret_hygiene_and_unclassified_detectio
         openai_region="region-canary-2",
     )
     values = settings_fn(s)
-    assert set(values.keys()) == expected_answer_names
+    assert set(values.keys()) == expected_answer_names - {"openai_model"}
+    assert set(settings_fn(s, provider="openai").keys()) == expected_answer_names
+    assert set(names_fn("anthropic")) == expected_answer_names - {"openai_model"}
+    assert set(names_fn("openai")) == expected_answer_names
     blob = json.dumps(values)
     for canary in (
         "canary-anthropic-key-xyz",
@@ -479,7 +482,7 @@ def test_b1_classification_completeness_secret_hygiene_and_unclassified_detectio
         validate(list(Settings.model_fields), classification)
 
 
-def test_b1_secret_and_endpoint_canaries_absent_from_preimage_metadata_ledger_and_gate(
+def test_secret_and_region_canaries_absent_from_metadata_and_gate(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     canaries = {
@@ -536,7 +539,7 @@ def test_b1_secret_and_endpoint_canaries_absent_from_preimage_metadata_ledger_an
     assert rc == 0, gate_output
 
 
-def test_b1_end_to_end_settings_and_fingerprint_freshness_without_mocks(tmp_path: Path) -> None:
+def test_end_to_end_settings_and_fingerprint_freshness_without_mocks(tmp_path: Path) -> None:
     md_hybrid = _metadata_under_env({"RETRIEVAL": "hybrid"})
     md_vector = _metadata_under_env({"RETRIEVAL": "vector"})
     ledger_path = tmp_path / "e2e-history.jsonl"
@@ -552,7 +555,7 @@ def test_b1_end_to_end_settings_and_fingerprint_freshness_without_mocks(tmp_path
     assert "retrieval" in out_changed
 
 
-def test_b1_invalid_openai_model_override_fails_gate_cleanly_without_traceback(
+def test_invalid_openai_model_override_fails_gate_cleanly(
     tmp_path: Path,
 ) -> None:
     md = _metadata_under_env({})
@@ -566,7 +569,7 @@ def test_b1_invalid_openai_model_override_fails_gate_cleanly_without_traceback(
 
 
 # ---------------------------------------------------------------------------
-# B2: LF normalization in all hash places
+# LF normalization in all hash places
 # ---------------------------------------------------------------------------
 
 
@@ -583,7 +586,7 @@ def _write_lf_variants(base_dir: Path, relative_files: dict[str, str]) -> tuple[
     return dirs[0], dirs[1], dirs[2]
 
 
-def test_b2_corpus_lf_crlf_cr_hashes_and_loader_chunks_match(tmp_path: Path) -> None:
+def test_corpus_lf_crlf_cr_hashes_and_loader_chunks_match(tmp_path: Path) -> None:
     doc = (
         "---\n"
         "source: example\n"
@@ -616,7 +619,7 @@ def test_b2_corpus_lf_crlf_cr_hashes_and_loader_chunks_match(tmp_path: Path) -> 
     assert chunks_lf == [c.text for c in chunk_corpus(d_cr)]
 
 
-def test_b2_policy_lf_crlf_cr_policy_sha_match(tmp_path: Path) -> None:
+def test_policy_lf_crlf_cr_policy_sha_match(tmp_path: Path) -> None:
     bundled = fingerprint.REPO_ROOT / "src" / "ballast" / "gateway" / "policy.yaml"
     lf_bytes = bundled.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     p_lf = tmp_path / "policy_lf.yaml"
@@ -643,7 +646,7 @@ def test_b2_policy_lf_crlf_cr_policy_sha_match(tmp_path: Path) -> None:
     assert md_crlf["policy_sha256"] == expected_sha
 
 
-def test_b2_source_repo_text_line_endings_fingerprint_match(tmp_path: Path) -> None:
+def test_source_repo_text_line_endings_fingerprint_match(tmp_path: Path) -> None:
     files = {
         "src/ballast/core/config.py": "VALUE = 1\nOTHER = 'abc'\n",
         "src/ballast/rag/prompts.py": "PROMPT = 'answer from sources'\n",
@@ -669,7 +672,7 @@ def test_b2_source_repo_text_line_endings_fingerprint_match(tmp_path: Path) -> N
 
 
 # ---------------------------------------------------------------------------
-# B3 and I2: start/end fingerprints and results written before calibration
+# Start/end fingerprints and results written before calibration
 # ---------------------------------------------------------------------------
 
 
@@ -748,15 +751,17 @@ def _setup_run_cli_harness(
     return docs, ledger_file, results_dir
 
 
-def test_b3_corpus_edit_during_run_keeps_results_writes_no_ledger_row(
+def test_corpus_edit_during_run_keeps_results_and_fails_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     docs, ledger_file, results_dir = _setup_run_cli_harness(
         tmp_path / "mutated", monkeypatch, mutate_corpus=True
     )
     before_fp = behavior_fingerprint(corpus_dir=docs)
-    run_cli.main()
+    with pytest.raises(SystemExit) as stop:
+        run_cli.main()
     out = capsys.readouterr().out
+    assert stop.value.code == 1
 
     after_fp = behavior_fingerprint(corpus_dir=docs)
     assert after_fp != before_fp, "corpus edit during run did not reach disk"
@@ -766,6 +771,7 @@ def test_b3_corpus_edit_during_run_keeps_results_writes_no_ledger_row(
     assert len(saved) == 1
     payload = json.loads(saved[0].read_text(encoding="utf-8"))
     assert isinstance(payload["metrics"], dict) and "cases" in payload
+    assert payload["metrics"] == _good_metrics()
     lowered = out.lower()
     assert "fingerprint" in lowered and "ledger" in out and "NOT written" in out
 
@@ -795,7 +801,7 @@ def test_b3_corpus_edit_during_run_keeps_results_writes_no_ledger_row(
     assert len(list(results_c.glob("*.json"))) == 1
 
 
-def test_i2_calibration_failure_saves_results_file_and_never_appends_ledger(
+def test_calibration_failure_saves_results_file_and_never_appends_ledger(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _docs, ledger_file, results_dir = _setup_run_cli_harness(
@@ -818,20 +824,20 @@ def test_i2_calibration_failure_saves_results_file_and_never_appends_ledger(
 
 
 # ---------------------------------------------------------------------------
-# B4: all v2 metrics required and finite; all-refused runs fail clearly
+# All v2 metrics required and finite; all-refused runs fail clearly
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
     ("metric", "mode"),
-    _B4_RED_FAILING_DAMAGE,
-    ids=[f"{m}-{mode}" for m, mode in _B4_RED_FAILING_DAMAGE],
+    _MISSING_METRIC_DAMAGE_CASES,
+    ids=[f"{m}-{mode}" for m, mode in _MISSING_METRIC_DAMAGE_CASES],
 )
-def test_b4_required_v2_metrics_missing_or_bad_type_fail(
+def test_required_v2_metrics_missing_or_bad_type_fail(
     metric: str, mode: str, tmp_path: Path
 ) -> None:
     md = _metadata_under_env({})
-    ledger_path = tmp_path / "b4-history.jsonl"
+    ledger_path = tmp_path / "metrics-history.jsonl"
 
     rc_control, out_control = _call_gate([_entry(md)], ledger_path)
     assert rc_control == 0, out_control
@@ -852,11 +858,11 @@ def test_b4_required_v2_metrics_missing_or_bad_type_fail(
 
 @pytest.mark.parametrize("metric", _ALL_17_METRIC_NAMES)
 @pytest.mark.parametrize("mode", ["missing", "none", "nan", "pos_inf", "neg_inf", "str", "bool"])
-def test_b4_all_seventeen_metrics_damage_matrix_fails_closed(
+def test_all_seventeen_metrics_damage_matrix_fails_closed(
     metric: str, mode: str, tmp_path: Path
 ) -> None:
     md = _metadata_under_env({})
-    ledger_path = tmp_path / "b4-matrix-history.jsonl"
+    ledger_path = tmp_path / "metrics-matrix-history.jsonl"
     damaged: dict[str, Any] = _good_metrics()
     if mode == "missing":
         damaged.pop(metric)
@@ -880,7 +886,7 @@ def test_b4_all_seventeen_metrics_damage_matrix_fails_closed(
     assert "Traceback" not in out and "KeyError" not in out
 
 
-def test_b4_required_metrics_constant_matches_runner_and_cli_keys() -> None:
+def test_required_metrics_constant_matches_runner_and_cli_keys() -> None:
     required = getattr(gate, "V2_REQUIRED_METRICS", None)
     assert isinstance(required, tuple)
     assert len(required) == 17 and len(set(required)) == 17
@@ -909,7 +915,7 @@ def test_b4_required_metrics_constant_matches_runner_and_cli_keys() -> None:
     assert set(_good_metrics()) == set(required)
 
 
-def test_b4_all_refused_run_fails_with_citation_unmeasured_message(tmp_path: Path) -> None:
+def test_all_refused_run_fails_with_citation_unmeasured_message(tmp_path: Path) -> None:
     refused_cases = [
         CaseResult(
             id="q1",
@@ -949,7 +955,7 @@ def test_b4_all_refused_run_fails_with_citation_unmeasured_message(tmp_path: Pat
     assert "Traceback" not in out and "KeyError" not in out
 
 
-def test_b4_partial_refusal_with_citation_scores_evaluates_normally(tmp_path: Path) -> None:
+def test_partial_refusal_with_citation_scores_evaluates_normally(tmp_path: Path) -> None:
     cases = [
         CaseResult(
             id="q1",
@@ -987,12 +993,12 @@ def test_b4_partial_refusal_with_citation_scores_evaluates_normally(tmp_path: Pa
 
 
 # ---------------------------------------------------------------------------
-# B5: later rows with unreadable provider attribution fail the gate
+# Later rows with unreadable provider attribution fail the gate
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("bad_provider", _B5_BAD_PROVIDER_VALUES)
-def test_b5_later_row_with_malformed_provider_fails_instead_of_skipping(
+@pytest.mark.parametrize("bad_provider", _BAD_PROVIDER_VALUES)
+def test_later_row_with_malformed_provider_fails_instead_of_skipping(
     bad_provider: Any, tmp_path: Path
 ) -> None:
     md_good = _metadata_under_env({})
@@ -1003,7 +1009,7 @@ def test_b5_later_row_with_malformed_provider_fails_instead_of_skipping(
         metrics=bad_metrics,
         sha="bad0001",
     )
-    ledger_path = tmp_path / "b5-history.jsonl"
+    ledger_path = tmp_path / "provider-history.jsonl"
     rc, out = _call_gate([good_row, later_bad], ledger_path)
     assert rc == 1
     assert "provider" in out
@@ -1013,14 +1019,14 @@ def test_b5_later_row_with_malformed_provider_fails_instead_of_skipping(
     assert "eval gate PASSED" not in out
 
 
-def test_b5_nonhistorical_missing_provider_after_good_row_fails(tmp_path: Path) -> None:
+def test_nonhistorical_missing_provider_after_good_row_fails(tmp_path: Path) -> None:
     md_good = _metadata_under_env({})
     good_row = _entry(md_good)
     missing_provider_md = dict(md_good)
     missing_provider_md.pop("provider", None)
     later_row = _entry(missing_provider_md, sha="deadbee")
 
-    ledger_path = tmp_path / "b5-missing-history.jsonl"
+    ledger_path = tmp_path / "missing-provider-history.jsonl"
     rc, out = _call_gate([good_row, later_row], ledger_path)
     assert rc == 1
     assert "missing provider metadata" in out
@@ -1029,14 +1035,14 @@ def test_b5_nonhistorical_missing_provider_after_good_row_fails(tmp_path: Path) 
 
 
 # ---------------------------------------------------------------------------
-# B6: only the four known historical rows get legacy handling
+# Only the four known historical rows get legacy handling
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("schema_version", _B6_RED_FAILING_SCHEMA_VERSIONS)
-def test_b6_nonhistorical_wrong_schema_version_fails(schema_version: int, tmp_path: Path) -> None:
+@pytest.mark.parametrize("schema_version", _BAD_SCHEMA_VERSIONS)
+def test_nonhistorical_wrong_schema_version_fails(schema_version: int, tmp_path: Path) -> None:
     md = _metadata_under_env({})
-    ledger_path = tmp_path / "b6-schema-history.jsonl"
+    ledger_path = tmp_path / "schema-history.jsonl"
 
     control = _entry(md)
     control["schema_version"] = 2
@@ -1051,7 +1057,7 @@ def test_b6_nonhistorical_wrong_schema_version_fails(schema_version: int, tmp_pa
     assert "eval gate PASSED" not in out
 
 
-def test_b6_nonhistorical_legacy_shape_at_head_does_not_use_legacy_staleness(
+def test_nonhistorical_legacy_shape_at_head_does_not_use_legacy_staleness(
     tmp_path: Path,
 ) -> None:
     row = {
@@ -1062,7 +1068,7 @@ def test_b6_nonhistorical_legacy_shape_at_head_does_not_use_legacy_staleness(
         "n": 89,
         "provider": "anthropic",
     }
-    ledger_path = tmp_path / "b6-legacy-shape-history.jsonl"
+    ledger_path = tmp_path / "legacy-shape-history.jsonl"
     rc, out = _call_gate([row], ledger_path)
     assert rc == 1
     assert "schema_version" in out and "behavior_fingerprint" in out
@@ -1070,14 +1076,15 @@ def test_b6_nonhistorical_legacy_shape_at_head_does_not_use_legacy_staleness(
 
 
 @pytest.mark.parametrize("bad_version", [True, "2", 2.0, None, 1, 3, 0])
-def test_b6_all_non_exact_int_two_versions_and_missing_fields_fail_closed(
+def test_all_non_exact_int_two_versions_and_missing_fields_fail_closed(
     bad_version: Any, tmp_path: Path
 ) -> None:
-    provenance = gate.KNOWN_LEGACY_CLAUDE_PROVENANCE
+    provenance = gate.KNOWN_LEGACY_ROW_SHA256
     assert len(provenance) == 4
+    assert all(isinstance(key, str) and len(key) == 64 for key in provenance)
 
     md = _metadata_under_env({})
-    ledger_path = tmp_path / "b6-matrix-history.jsonl"
+    ledger_path = tmp_path / "schema-matrix-history.jsonl"
     row = _entry(md)
     row["schema_version"] = bad_version
     rc, out = _call_gate([row], ledger_path)
@@ -1095,7 +1102,7 @@ def test_b6_all_non_exact_int_two_versions_and_missing_fields_fail_closed(
 
 
 # ---------------------------------------------------------------------------
-# I1, I3, M2/M3 supplementary regression tests
+# Labels, symlink aliases, and provenance supplementary regression tests
 # ---------------------------------------------------------------------------
 
 
@@ -1116,7 +1123,7 @@ def _mini_repo(root: Path, *, include_labels: bool = True) -> Path:
     return root
 
 
-def test_i1_labels_jsonl_edit_and_line_endings_in_fingerprint(tmp_path: Path) -> None:
+def test_labels_jsonl_edit_and_line_endings_in_fingerprint(tmp_path: Path) -> None:
     root = _mini_repo(tmp_path / "mini-labels")
     labels_path = root / "eval" / "labels.jsonl"
     original_lf = labels_path.read_bytes().replace(b"\r\n", b"\n")
@@ -1140,7 +1147,7 @@ def test_i1_labels_jsonl_edit_and_line_endings_in_fingerprint(tmp_path: Path) ->
     assert len(behavior_fingerprint(root=bare_root)) == 64
 
 
-def test_i3_symlink_alias_logical_paths_both_hashed_without_skip(
+def test_symlink_alias_logical_paths_both_hashed_without_skip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     d = (tmp_path / "docs").resolve()
@@ -1175,10 +1182,10 @@ def test_i3_symlink_alias_logical_paths_both_hashed_without_skip(
     assert fingerprint.corpus_only_digest(d) != d0
 
 
-def test_m2_m3_provenance_and_lockfile_limits_documented_behavior_unchanged(
+def test_provenance_and_lockfile_limits_documented_behavior_unchanged(
     tmp_path: Path,
 ) -> None:
-    # M3: lockfile is not a preimage input.
+    # Lockfile is not a preimage input.
     mroot = _mini_repo(tmp_path / "mini-lock")
     lock_path = mroot / "requirements.lock"
     lock_path.write_bytes(b"alpha==1.0\nbeta==2.0\n")
@@ -1191,7 +1198,7 @@ def test_m2_m3_provenance_and_lockfile_limits_documented_behavior_unchanged(
     ]
     assert all("requirements.lock" not in key for key in entries_keys)
 
-    # M2a: external folder base-name identity vs same base name under another parent.
+    # External folder base-name identity vs same base name under another parent.
     docs_a = tmp_path / "loc-a" / "shared-docs"
     docs_a.mkdir(parents=True)
     (docs_a / "a.md").write_bytes(b"# A\n\nbody alpha\n")
@@ -1205,7 +1212,7 @@ def test_m2_m3_provenance_and_lockfile_limits_documented_behavior_unchanged(
     (same_b / "a.md").write_bytes(b"# A\n\nbody alpha\n")
     assert behavior_fingerprint(corpus_dir=same_b) == fp_docs_a
 
-    # M2b: custom policy label for byte-identical bundled policy copy.
+    # Custom policy label for byte-identical bundled policy copy.
     bundled = fingerprint.REPO_ROOT / "src" / "ballast" / "gateway" / "policy.yaml"
     copy_policy = tmp_path / "policy-copy.yaml"
     copy_policy.write_bytes(bundled.read_bytes())

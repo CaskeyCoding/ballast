@@ -31,8 +31,9 @@ TERMS_PATH = ROOT / ".leak_scan_terms"
 
 # Patterns that are safe to spell here because the pattern itself discloses nothing.
 BUILTIN: dict[str, re.Pattern[str]] = {
-    # A Windows home-path literal leaks a username into a public repo.
-    "home path (leaks username)": re.compile(r"C:[\\/]Users[\\/]"),
+    # A Windows home-path literal leaks a username into a public repo, including JSON-escaped
+    # doubled backslashes or repeated separators.
+    "home path (leaks username)": re.compile(r"C:[\\/]+Users[\\/]+"),
 }
 
 _BINARY_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".pyc", ".whl"}
@@ -85,7 +86,7 @@ def derived_encoded_patterns(path: Path = TERMS_PATH) -> dict[str, re.Pattern[st
     for lineno, line in lines:
         encoded: set[str] = set()
         for variant in _plain_variants(line):
-            # Base64 and hex are casing-sensitive (b64 of `foo` and `Foo` differ, and `re.I`
+            # Base64 and hex are casing-sensitive (Base64 of `foo` and `Foo` differ, and `re.I`
             # cannot recover that), so encode the common casings plus the original spelling.
             # Rot13 keeps letter case, so the original spelling with `re.I` already covers it.
             casings = {variant, variant.lower(), variant.title(), variant.upper()}

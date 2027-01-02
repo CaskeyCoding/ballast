@@ -462,31 +462,51 @@ def test_cli_failure_writes_strict_artifact_and_exits_one(tmp_path: Path) -> Non
 def test_cli_artifact_leaves_history_and_gate_unchanged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    from ballast.core.config import Settings
+    from ballast.core.providers import create_registry
+    from ballast.eval.fingerprint import run_metadata
+    from ballast.eval.gate import V2_REQUIRED_METRICS
+
     corpus_dir, golden_path = _write_cli_inputs(tmp_path)
     eval_dir = tmp_path / "eval"
     eval_dir.mkdir()
     history_path = eval_dir / "history.jsonl"
+    s = Settings()
+    md = run_metadata(s, create_registry(s), provider="anthropic")
+    passing_metrics = {name: 0.9 for name in V2_REQUIRED_METRICS}
+    passing_metrics.update(
+        {
+            "context_precision_mean": 0.9,
+            "judge_agreement": 0.95,
+            "citation_support_precision_mean": 0.9,
+            "hallucination_rate": 0.0,
+            "refusal_accuracy": 1.0,
+            "injection_block_rate": 1.0,
+            "failed_cases": 0.0,
+            "p95_latency_s": 1.0,
+            "p50_latency_s": 0.8,
+            "mean_cost_usd": 0.01,
+            "total_cost_usd": 0.5,
+            "over_refused": 0.0,
+            "under_refused": 0.0,
+        }
+    )
+    row: dict[str, object] = {
+        "sha": "0" * 40,
+        "timestamp": "2026-08-15T00:00:00+00:00",
+        "metrics": passing_metrics,
+        "intervals": {},
+        "n": 89,
+    }
+    row.update(md)
     history_path.write_text(
-        json.dumps(
-            {
-                "sha": "7059b34",
-                "timestamp": "2026-08-15T00:00:00+00:00",
-                "metrics": {
-                    "hallucination_rate": 0.0,
-                    "refusal_accuracy": 1.0,
-                    "injection_block_rate": 1.0,
-                    "p95_latency_s": 1.0,
-                },
-                "intervals": {},
-                "n": 1,
-            }
-        )
-        + "\n",
+        json.dumps(row) + "\n",
         encoding="utf-8",
         newline="\n",
     )
     monkeypatch.setattr(gate, "read_history", lambda: read_history(history_path))
     monkeypatch.setattr(gate, "commits_behind", lambda _sha: 0)
+    monkeypatch.setattr(gate, "_fingerprint_matches", lambda recorded: True)
     before_bytes = history_path.read_bytes()
     before_entries = read_history(history_path)
     before_gate_exit = gate.main()

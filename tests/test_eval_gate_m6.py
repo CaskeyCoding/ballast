@@ -219,8 +219,20 @@ def test_stale_override_waives_fingerprint_mismatch(monkeypatch: pytest.MonkeyPa
 
 
 def test_legacy_entry_uses_original_staleness_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    from pathlib import Path
+
+    repo_ledger = Path(__file__).resolve().parents[1] / "eval" / "history.jsonl"
+    real_row = next(
+        json.loads(line)
+        for line in repo_ledger.read_text(encoding="utf-8").splitlines()
+        if line.strip() and json.loads(line).get("sha") == "7059b34"
+    )
     calls: list[str] = []
     monkeypatch.setattr(gate, "_check_staleness", lambda sha: calls.append(sha) or 1)
+
+    assert gate._check_entry_staleness(real_row) == 1
+    assert calls == ["7059b34"]
 
     assert gate._check_entry_staleness({"sha": "7059b34"}) == 1
     assert calls == ["7059b34"]

@@ -6,15 +6,17 @@ regresses beyond the allowed fraction versus the previous comparable run. Any ca
 run also fails it, and a run with failed cases is never the baseline for a later one.
 
 The current result and its baseline are scoped to the requested provider in ledger order. Explicit
-provider metadata wins. Only the four documented historical rows use the anthropic fallback when
-provider is absent; malformed or missing provider on any other row is unreadable and never assigned
-to a provider. Later rows after the selected row with unreadable provider attribution fail the gate
-rather than being skipped. A different provider cannot supply the current result or
-baseline. An empty ledger or a ledger without the requested provider fails closed with an explicit
-diagnostic.
+provider metadata wins. Only the four documented historical rows (identified by exact canonical
+whole-row SHA-256 hash) use the anthropic fallback when provider is absent; malformed or missing
+provider on any other row is unreadable and never assigned to a provider. Later rows after the
+selected row with unreadable provider attribution fail the gate rather than being skipped. A
+different provider cannot supply the current result or baseline. An empty ledger or a ledger
+without the requested provider fails closed with an explicit diagnostic.
 
-The gate also refuses to ride a stale or mismatched result. Only the four known historical rows get
-legacy commit-window freshness (HEAD or within BALLAST_EVAL_GATE_MAX_BEHIND commits, default 3).
+The gate also refuses to ride a stale or mismatched result. Only the four hash-matched historical
+rows get legacy commit-window freshness (HEAD or within BALLAST_EVAL_GATE_MAX_BEHIND commits,
+default 3). Baseline comparison points require zero failed cases and, for non-historical rows,
+every metric in V2_REQUIRED_METRICS present and finite.
 Every other row requires integer schema_version 2, a 64-hex behavior fingerprint matching the
 current checkout (code, corpus, policy, golden, labels, thresholds, answer-affecting settings, and
 resolved models), matching `answer_settings` and `models`, and all V2_REQUIRED_METRICS present and
@@ -26,6 +28,7 @@ completeness, settings/model match, and provider attribution checks always remai
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -84,21 +87,36 @@ _CITATION_REQUIRED_METRICS = frozenset(
 )
 _HEX64_PATTERN = re.compile(r"[0-9a-f]{64}")
 
-# The first three rows are dated 2026-06-27, 2026-07-02, and 2026-08-16. They were carried verbatim
-# in eval/history.jsonl in the initial public snapshot c4229e8aba7cb6a65d89d556a0eee049a94838a2
-# (2026-09-08, "Ballast: public release snapshot"), but their commit objects are absent from public
-# history. At c4229e8, run_cli.py imports and calls only ClaudeClient (lines 21 and 49), while
-# core/config.py lines 55-59 selects claude-sonnet-4-6 and claude-haiku-4-5-20251001 by default.
-# PR #46, merged at b1c38aae55806a354bb2795bfe495434be9b7a31, added a14a51c and explicitly records
-# "a full evaluation of main at a14a51c with the default Claude 5.5 models". At a14a51c,
-# core/config.py declares llm_provider as Literal["anthropic", "openai"] = "anthropic".
-KNOWN_LEGACY_CLAUDE_PROVENANCE: dict[str, str] = {
-    "7059b34": "pre-snapshot row in c4229e8; ClaudeClient-only runner and Claude defaults",
-    "f9a27d8": "pre-snapshot row in c4229e8; ClaudeClient-only runner and Claude defaults",
-    "5550495": "pre-snapshot row in c4229e8; ClaudeClient-only runner and Claude defaults",
-    "a14a51c": "PR #46 records a full default Claude evaluation at a14a51c",
+# Canonical full-row SHA-256 hashes of the four verbatim historical rows carried in
+# eval/history.jsonl. Each key is SHA-256 of UTF-8 canonical JSON of the entire parsed row
+# (sort_keys=True, separators=(',', ':'), ensure_ascii=False). A row is historical ONLY when
+# its whole canonical row hash matches one of these four keys; commit SHA, prefix, timestamp,
+# schema_version absence, and provider fields never grant historical treatment by themselves.
+#
+# Provenance of the four rows: the first three (short commit refs 7059b34, f9a27d8, 5550495,
+# timestamps 2026-06-27, 2026-07-02, 2026-08-16) were carried verbatim in the initial public
+# snapshot c4229e8 (2026-09-08, "Ballast: public release snapshot"), where run_cli used only
+# ClaudeClient and default Claude models, and their commit objects are absent from public
+# history. PR #46 (merge b1c38aa) added a14a51c (timestamp 2026-12-30) and explicitly records
+# "a full evaluation of main at a14a51c with the default Claude 5.5 models".
+KNOWN_LEGACY_ROW_SHA256: dict[str, str] = {
+    "c3733fe3042abef9a97ea4c57505fbb7933c514940254b1094005eeab0e76fea": (
+        "7059b34 (2026-06-27) pre-snapshot row in c4229e8; ClaudeClient-only runner and "
+        "Claude defaults"
+    ),
+    "54109239b24f378c16a6c8471f6a3b749df128e05e66d2a92009a1e5fd7c3e3a": (
+        "f9a27d8 (2026-07-02) pre-snapshot row in c4229e8; ClaudeClient-only runner and "
+        "Claude defaults"
+    ),
+    "95633fb9f55da009bdab2ad90b0d820974ea99aeefcc92fe22b720568b15f97b": (
+        "5550495 (2026-08-16) pre-snapshot row in c4229e8; ClaudeClient-only runner and "
+        "Claude defaults"
+    ),
+    "f72572c90051f8381b3375dfe8e89e88c4e902e043fc5da2215aaae14262049a": (
+        "a14a51c (2026-12-30) PR #46 records a full default Claude evaluation at a14a51c"
+    ),
 }
-assert len(KNOWN_LEGACY_CLAUDE_PROVENANCE) == 4
+assert len(KNOWN_LEGACY_ROW_SHA256) == 4
 
 _PROVIDER_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]*")
 
@@ -123,26 +141,31 @@ def is_v2_entry(entry: Mapping[str, object]) -> bool:
     return entry.get("schema_version") == 2 or "behavior_fingerprint" in entry
 
 
+def historical_row_sha256(row: Mapping[str, object]) -> str:
+    """Return canonical JSON SHA-256 of the whole row mapping (sorted keys, compact separators)."""
+    canonical = json.dumps(
+        dict(row), sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _canonical_row_hash(entry: Mapping[str, object]) -> str:
+    return historical_row_sha256(entry)
+
+
 def _known_legacy_evidence(entry: Mapping[str, object]) -> str | None:
-    sha = entry.get("sha")
-    if not isinstance(sha, str):
+    if not isinstance(entry, Mapping):
         return None
-    for short_sha, evidence in KNOWN_LEGACY_CLAUDE_PROVENANCE.items():
-        full_sha = (
-            len(sha) == 40
-            and sha.startswith(short_sha)
-            and re.fullmatch(r"[0-9a-f]{40}", sha) is not None
-        )
-        if sha == short_sha or full_sha:
-            return evidence
-    return None
+    try:
+        row_hash = _canonical_row_hash(entry)
+    except (TypeError, ValueError):
+        return None
+    return KNOWN_LEGACY_ROW_SHA256.get(row_hash)
 
 
 def _is_known_legacy_entry(entry: Mapping[str, object]) -> bool:
-    """True only for the four documented historical rows (no v2 schema or fingerprint fields)."""
+    """True only when the entire canonical row matches one of the four documented hashes."""
     if not isinstance(entry, Mapping):
-        return False
-    if entry.get("schema_version") is not None or "behavior_fingerprint" in entry:
         return False
     return _known_legacy_evidence(entry) is not None
 
@@ -194,11 +217,18 @@ def resolve_requested_provider(
 
 
 def _is_complete_baseline_entry(entry: Mapping[str, object]) -> bool:
+    """Baseline rows need zero failed cases and, if non-historical, all v2 metrics."""
+    if not isinstance(entry, Mapping):
+        return False
     metrics = entry.get("metrics")
     if not isinstance(metrics, dict):
         return False
     failed_cases = metrics.get("failed_cases", 0.0)
-    return _is_num(failed_cases) and failed_cases == 0
+    if not (_is_num(failed_cases) and failed_cases == 0):
+        return False
+    if _is_known_legacy_entry(entry):
+        return True
+    return all(k in metrics and _is_num(metrics[k]) for k in V2_REQUIRED_METRICS)
 
 
 def _metadata_failures(entry: Mapping[str, object]) -> list[str]:
@@ -243,10 +273,12 @@ def _settings_and_model_failures(
     entry: Mapping[str, object],
     cur_settings: Settings,
     cur_models: Mapping[str, str],
+    provider: str | None = None,
 ) -> list[str]:
     failures: list[str] = []
-    expected_settings = answer_affecting_settings(cur_settings)
-    expected_names = set(answer_affecting_field_names())
+    effective_provider = provider or getattr(cur_settings, "llm_provider", None) or DEFAULT_PROVIDER
+    expected_settings = answer_affecting_settings(cur_settings, provider=effective_provider)
+    expected_names = set(answer_affecting_field_names(effective_provider))
     recorded_settings = entry.get("answer_settings")
     if not isinstance(recorded_settings, dict):
         failures.append(
@@ -684,7 +716,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         failures = _metadata_failures(latest)
         if not legacy:
-            failures += _settings_and_model_failures(latest, cur_settings, cur_models)
+            failures += _settings_and_model_failures(
+                latest, cur_settings, cur_models, provider=provider
+            )
 
         metrics = latest.get("metrics")
         if not isinstance(metrics, dict):

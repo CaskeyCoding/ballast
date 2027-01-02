@@ -467,7 +467,7 @@ def test_run_metadata_and_ledger_merge_lockstep_keys_and_reject_reserved(tmp_pat
     _behavior_tree(tmp_path)
     meta = fingerprint.run_metadata(
         _settings(),
-        ModelRegistry(models={"generation": "m1"}),
+        ModelRegistry(models={"generation": "model-g1"}),
         root=tmp_path,
         strict_frontmatter=False,
         corpus_root_identity="custom-id",
