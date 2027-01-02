@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import sys
 import types
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -14,8 +13,8 @@ import pytest
 import ballast
 from ballast import cli
 from ballast.core.config import Settings
-from ballast.gateway.gateway import Gateway, GatewayResponse
-from ballast.gateway.types import Answer
+from ballast.core.epistemic import EpistemicGrade
+from ballast.gateway.types import ProvenanceEnvelope
 
 _CLOUD_ENV_VARS = (
     "ANTHROPIC_API_KEY",
@@ -26,6 +25,12 @@ _CLOUD_ENV_VARS = (
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
     "AWS_PROFILE",
+    "AWS_DEFAULT_REGION",
+    "AWS_REGION",
+    "SECRET_ID",
+    "OFFLINE",
+    "OFFLINE_MODE",
+    "OPENAI_REGION",
 )
 
 
@@ -51,6 +56,23 @@ def _write_mini_corpus(corpus_dir: Path) -> Path:
     return corpus_dir
 
 
+def _write_custom_txt_md_corpus(corpus_dir: Path) -> Path:
+    corpus_dir.mkdir(parents=True, exist_ok=True)
+    (corpus_dir / "notes.md").write_text(
+        "# Equity Diversification\n\n"
+        "Broad index funds spread company-specific equity risk across many holdings.\n",
+        encoding="utf-8",
+    )
+    nested = corpus_dir / "fixed_income"
+    nested.mkdir(parents=True, exist_ok=True)
+    (nested / "bond_ladders.txt").write_text(
+        "# Treasury Bond Ladders\n"
+        "Treasury bond ladders stagger maturity dates to reduce reinvestment risk.\n",
+        encoding="utf-8",
+    )
+    return corpus_dir
+
+
 def _write_custom_policy(path: Path) -> Path:
     path.write_text(
         "rules:\n"
@@ -65,6 +87,19 @@ def _write_custom_policy(path: Path) -> Path:
         encoding="utf-8",
     )
     return path
+
+
+def _install_provider_spy(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    import ballast.core.providers as providers_mod
+
+    calls: list[str] = []
+
+    def _fail_create_client(*args: Any, **kwargs: Any) -> Any:
+        calls.append("providers.create_client")
+        raise AssertionError("unexpected live LLM provider call")
+
+    monkeypatch.setattr(providers_mod, "create_client", _fail_create_client)
+    return calls
 
 
 def test_version_flag(capsys: pytest.CaptureFixture[str]) -> None:
@@ -124,6 +159,77 @@ def test_guard_custom_policy_and_missing_policy(
     assert "policy file not found" in capsys.readouterr().err
 
 
+def test_guard_help_documents_policy_scope(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["guard", "--help"])
+    assert excinfo.value.code == 0
+    help_text = capsys.readouterr().out.lower()
+    assert "require_citation" in help_text
+    assert "content" in help_text
+
+
+@pytest.mark.parametrize(
+    ("label", "content"),
+    [
+        ("empty", ""),
+        ("comment_only", "# only a comment\n"),
+        ("invalid_yaml", "rules: [\n"),
+        (
+            "unknown_field",
+            "rules:\n  - name: bad\n    type: require_citation\n    message: cite\n    extra: 1\n",
+        ),
+        (
+            "duplicate_key",
+            "rules:\n  - name: dup\n    type: require_citation\n    type: require_citation\n"
+            "    message: cite\n",
+        ),
+    ],
+)
+def test_strict_invalid_policy_rejected_on_guard_and_ask(
+    label: str,
+    content: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    provider_calls = _install_provider_spy(monkeypatch)
+    bad_policy = tmp_path / f"bad_{label}.yaml"
+    bad_policy.write_text(content, encoding="utf-8")
+    corpus_dir = _write_custom_txt_md_corpus(tmp_path / "docs")
+
+    rc_guard = cli.main(["guard", "hello", "--policy", str(bad_policy)])
+    assert rc_guard == 1
+    assert "error:" in capsys.readouterr().err
+
+    rc_ask_offline = cli.main(
+        [
+            "ask",
+            "What are bond ladders?",
+            "--offline",
+            "--corpus",
+            str(corpus_dir),
+            "--policy",
+            str(bad_policy),
+        ]
+    )
+    assert rc_ask_offline == 1
+    assert "error:" in capsys.readouterr().err
+
+    rc_ask_live = cli.main(
+        [
+            "ask",
+            "What are bond ladders?",
+            "--corpus",
+            str(corpus_dir),
+            "--policy",
+            str(bad_policy),
+        ]
+    )
+    assert rc_ask_live == 1
+    assert "error:" in capsys.readouterr().err
+    assert provider_calls == []
+
+
 def test_guard_text_output(capsys: pytest.CaptureFixture[str]) -> None:
     rc = cli.main(["guard", "Email pat@example.com"])
     assert rc == 0
@@ -136,50 +242,109 @@ def test_guard_text_output(capsys: pytest.CaptureFixture[str]) -> None:
 def test_ingest_offline_custom_corpus_and_missing_dir(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    corpus_dir = _write_mini_corpus(tmp_path / "corpus")
+    corpus_dir = _write_custom_txt_md_corpus(tmp_path / "corpus")
     rc = cli.main(["ingest", "--corpus", str(corpus_dir), "--offline", "--json"])
     assert rc == 0
     data = json.loads(capsys.readouterr().out)
     assert data["offline"] is True
     assert data["embedder"] == "hashing"
-    assert data["chunks"] >= 1
-    assert Path(data["corpus_dir"]) == corpus_dir
+    assert data["docs"] == 2
+    assert data["chunks"] >= 2
+    assert data["fingerprint"]
+    assert Path(data["corpus_dir"]) == corpus_dir.resolve()
+
+    empty_dir = tmp_path / "empty_corpus"
+    empty_dir.mkdir()
+    rc_empty = cli.main(["ingest", "--corpus", str(empty_dir), "--offline"])
+    assert rc_empty == 1
+    assert "no corpus documents found" in capsys.readouterr().err
 
     rc_bad = cli.main(["ingest", "--corpus", str(tmp_path / "does-not-exist"), "--offline"])
     assert rc_bad == 1
     assert "corpus directory not found" in capsys.readouterr().err
 
 
-def test_ingest_bridges_optional_corpus_index_module(
+def test_ingest_delegates_to_build_retrieval_index_without_root_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    corpus_dir = _write_mini_corpus(tmp_path / "corpus")
+    import ballast.core.index as index_mod
+    import ballast.core.ingest as ingest_mod
+    import ballast.core.store as store_mod
 
-    @dataclass(frozen=True)
-    class FakeIndex:
-        chunk_count: int = 7
-        doc_count: int = 2
-        fingerprint: str = "abc123"
-        collection_name: str = "corpus_abc123"
+    corpus_dir = _write_custom_txt_md_corpus(tmp_path / "docs")
+    seen: list[Path] = []
+    real_build = index_mod.build_retrieval_index
 
-    fake_mod = types.ModuleType("ballast.core.index")
-    seen_calls: list[dict[str, Any]] = []
+    def spy_build(path: Path | str | None = None, **kwargs: Any) -> Any:
+        assert "store" not in kwargs or kwargs["store"] is None
+        seen.append(Path(path or ""))
+        return real_build(path, **kwargs)
 
-    def fake_build_index(path: Path, *, settings: Any, embedder: Any, store: Any) -> FakeIndex:
-        seen_calls.append({"path": path, "embedder": settings.embedder})
-        return FakeIndex()
-
-    fake_mod.build_index = fake_build_index  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "ballast.core.index", fake_mod)
+    monkeypatch.setattr(index_mod, "build_retrieval_index", spy_build)
+    monkeypatch.setattr(
+        ingest_mod,
+        "build_index",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("legacy ingest.build_index called")
+        ),
+    )
+    monkeypatch.setattr(
+        store_mod,
+        "get_store",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("root get_store called")),
+    )
 
     rc = cli.main(["ingest", "--corpus", str(corpus_dir), "--offline", "--json"])
     assert rc == 0
     data = json.loads(capsys.readouterr().out)
-    assert seen_calls == [{"path": corpus_dir, "embedder": "hashing"}]
-    assert data["chunks"] == 7
+    assert seen == [corpus_dir]
     assert data["docs"] == 2
-    assert data["fingerprint"] == "abc123"
-    assert data["collection_name"] == "corpus_abc123"
+    assert data["chunks"] >= 2
+
+
+def test_ingest_chroma_isolates_custom_corpus_from_root_chroma_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pytest.importorskip("chromadb")
+    from ballast.core.store import ChromaStore
+
+    chroma_dir = tmp_path / "chroma_root"
+    custom_dir = _write_custom_txt_md_corpus(tmp_path / "custom_docs")
+    monkeypatch.setenv("VECTOR_STORE", "chroma")
+    monkeypatch.setenv("CHROMA_DIR", str(chroma_dir))
+    monkeypatch.setenv("EMBEDDER", "hashing")
+
+    rc = cli.main(["ingest", "--corpus", str(custom_dir), "--offline", "--json"])
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["vector_store"] == "chroma"
+    assert data["docs"] == 2
+    assert data["chunks"] >= 2
+
+    fp = data["fingerprint"]
+    isolated_dir = chroma_dir / f"index_{fp[:32]}"
+    assert isolated_dir.is_dir()
+    assert ChromaStore(isolated_dir).count() == data["chunks"]
+    # Root CHROMA_DIR must NOT be contaminated by custom corpus chunks.
+    assert not (chroma_dir / "chroma.sqlite3").exists()
+
+
+def test_missing_bundled_corpus_dir_errors_on_non_offline_ask_and_ingest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import ballast.core.ingest as ingest_mod
+
+    provider_calls = _install_provider_spy(monkeypatch)
+    monkeypatch.setattr(ingest_mod, "CORPUS_DIR", tmp_path / "absent_corpus")
+
+    rc_ingest = cli.main(["ingest", "--offline"])
+    assert rc_ingest == 1
+    assert "--corpus" in capsys.readouterr().err
+
+    rc_ask = cli.main(["ask", "Why does diversification reduce risk?"])
+    assert rc_ask == 1
+    assert "--corpus" in capsys.readouterr().err
+    assert provider_calls == []
 
 
 def test_ask_offline_blocks_injection_without_api_key(
@@ -193,6 +358,7 @@ def test_ask_offline_blocks_injection_without_api_key(
             "--offline",
             "--corpus",
             str(corpus_dir),
+            "--provenance",
             "--json",
         ]
     )
@@ -201,22 +367,104 @@ def test_ask_offline_blocks_injection_without_api_key(
     assert data["blocked"] is True
     assert data["offline"] is True
     assert data["totals"]["tokens"] == 0
+    prov = data["provenance"]
+    assert prov["grade"] == "abstained"
+    assert prov["confidence_cap"] == 0.0
+    assert prov["answer_accepted"] is False
+    assert prov["critic_supported"] is False
+    assert ProvenanceEnvelope.from_dict(prov).grade == EpistemicGrade.ABSTAINED
 
 
-def test_ask_offline_with_provenance_stream_and_trace(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("corpus_mode", ["bundled", "custom_txt_md"])
+@pytest.mark.parametrize("show_trace", [False, True])
+def test_ask_offline_provenance_bundled_and_custom_txt_md(
+    corpus_mode: str,
+    show_trace: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    corpus_dir = _write_mini_corpus(tmp_path / "corpus")
+    provider_calls = _install_provider_spy(monkeypatch)
+    argv = [
+        "ask",
+        "How do Treasury bond ladders and equity diversification reduce risk?",
+        "--offline",
+        "--provenance",
+        "--json",
+    ]
+    if corpus_mode == "custom_txt_md":
+        corpus_dir = _write_custom_txt_md_corpus(tmp_path / "custom_docs")
+        argv.extend(["--corpus", str(corpus_dir)])
+    if show_trace:
+        argv.append("--show-trace")
+
+    rc = cli.main(argv)
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+
+    assert data["blocked"] is False
+    assert data["offline"] is True
+    assert data["totals"]["tokens"] == 0
+    assert provider_calls == []
+    assert "stream_deltas" not in data
+    if show_trace:
+        assert "trace" in data
+        assert data["trace"]["calls"] == []
+    else:
+        assert "trace" not in data
+
+    prov = data["provenance"]
+    assert prov["grade"] == "abstained"
+    assert prov["confidence_cap"] == 0.0
+    assert prov["answer_accepted"] is False
+    assert prov["critic_supported"] is False
+    assert prov["cited_chunk_ids"] == []
+    assert prov["inherited_chunk_ids"] == []
+    assert "live_llm_provider" in prov["missing_axes"]
+    assert set(prov) == {
+        "claim_id",
+        "statement",
+        "grade",
+        "confidence_cap",
+        "cited_chunk_ids",
+        "inherited_chunk_ids",
+        "missing_axes",
+        "hop_depth",
+        "lineage",
+        "lineage_truncated",
+        "answer_sha256",
+        "answer_accepted",
+        "critic_supported",
+    }
+
+    roundtrip = ProvenanceEnvelope.from_dict(prov)
+    assert roundtrip.to_dict() == prov
+
+    citations = data["citations"]
+    assert len(citations) >= 1
+    for cite in citations:
+        for field in ("title", "source", "url", "chunk_id"):
+            assert isinstance(cite.get(field), str) and cite[field]
+    if corpus_mode == "custom_txt_md":
+        urls = [c["url"] for c in citations]
+        assert any(u == "local:fixed_income/bond_ladders.txt" for u in urls)
+        assert any(u == "local:notes.md" for u in urls)
+
+
+def test_ask_offline_empty_corpus_when_bundled_dir_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import ballast.core.ingest as ingest_mod
+
+    provider_calls = _install_provider_spy(monkeypatch)
+    monkeypatch.setattr(ingest_mod, "CORPUS_DIR", tmp_path / "absent_corpus")
+
     rc = cli.main(
         [
             "ask",
             "Why does diversification reduce risk?",
             "--offline",
-            "--corpus",
-            str(corpus_dir),
             "--provenance",
-            "--stream",
-            "--show-trace",
             "--json",
         ]
     )
@@ -224,26 +472,98 @@ def test_ask_offline_with_provenance_stream_and_trace(
     data = json.loads(capsys.readouterr().out)
     assert data["blocked"] is False
     assert data["offline"] is True
-    assert len(data["citations"]) >= 1
-    assert data["provenance"]["grade"] == "ABSTAINED"
-    assert data["provenance"]["confidence_bound"] == 0.0
-    assert data["stream_deltas"]
-    assert "trace" in data
+    assert data["citations"] == []
+    assert provider_calls == []
+    prov = data["provenance"]
+    assert prov["grade"] == "abstained"
+    assert prov["confidence_cap"] == 0.0
+    assert prov["answer_accepted"] is False
+    assert prov["critic_supported"] is False
+    assert prov["cited_chunk_ids"] == []
+    assert prov["inherited_chunk_ids"] == []
+    assert "live_llm_provider" in prov["missing_axes"]
+    assert ProvenanceEnvelope.from_dict(prov).to_dict() == prov
 
 
-def test_ask_offline_bridges_settings_offline_classmethod(
-    monkeypatch: pytest.MonkeyPatch,
+def test_ask_offline_explicit_empty_or_missing_corpus_errors(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    called: list[str] = []
+    empty_dir = tmp_path / "empty_docs"
+    empty_dir.mkdir()
+    rc_empty = cli.main(["ask", "hello", "--offline", "--corpus", str(empty_dir)])
+    assert rc_empty == 1
+    assert "error:" in capsys.readouterr().err
 
-    def fake_offline(cls: type[Settings]) -> Settings:
-        called.append("offline")
-        return cls(embedder="hashing", pre_hooks=["size", "pii", "secrets", "injection"])
+    rc_missing = cli.main(["ask", "hello", "--offline", "--corpus", str(tmp_path / "missing")])
+    assert rc_missing == 1
+    assert "error:" in capsys.readouterr().err
 
-    monkeypatch.setattr(Settings, "offline", classmethod(fake_offline), raising=False)
-    settings = cli._build_settings(offline=True)
-    assert called == ["offline"]
-    assert settings.embedder == "hashing"
+
+def test_ask_live_fake_client_custom_txt_md_cited_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from ballast.core.testing import FakeLLMClient
+
+    corpus_dir = _write_custom_txt_md_corpus(tmp_path / "custom_docs")
+    monkeypatch.chdir(tmp_path)
+
+    fake_client = FakeLLMClient(
+        scripted=[
+            json.dumps({"relevant_indices": [0, 1]}),
+            "Treasury bond ladders stagger maturities to reduce reinvestment risk [1].",
+            json.dumps({"grounded": True, "relevant": True, "reason": "Supported by source [1]"}),
+        ],
+        default="Treasury bond ladders stagger maturities to reduce reinvestment risk [1].",
+    )
+    live_settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        embedder="hashing",
+        pre_hooks=["size", "pii", "secrets", "injection"],
+        post_hooks=["schema", "policy"],
+    )
+    monkeypatch.setattr(cli, "_build_settings", lambda **_kw: live_settings)
+    monkeypatch.setattr(cli, "_build_live_client", lambda *_a, **_kw: fake_client)
+
+    rc = cli.main(
+        [
+            "ask",
+            "How do Treasury bond ladders reduce reinvestment risk?",
+            "--corpus",
+            str(corpus_dir),
+            "--provenance",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["blocked"] is False
+    assert data["offline"] is False
+    prov = data["provenance"]
+    assert prov["grade"] == "cited"
+    assert prov["confidence_cap"] == 1.0
+    assert prov["answer_accepted"] is True
+    assert prov["critic_supported"] is True
+    assert prov["cited_chunk_ids"]
+    assert any(
+        cid.startswith(("bond_ladders#", "fixed_income/bond_ladders#", "notes#"))
+        for cid in prov["cited_chunk_ids"]
+    )
+    assert set(prov) == {
+        "claim_id",
+        "statement",
+        "grade",
+        "confidence_cap",
+        "cited_chunk_ids",
+        "inherited_chunk_ids",
+        "missing_axes",
+        "hop_depth",
+        "lineage",
+        "lineage_truncated",
+        "answer_sha256",
+        "answer_accepted",
+        "critic_supported",
+    }
+    assert ProvenanceEnvelope.from_dict(prov).to_dict() == prov
 
 
 def test_offline_settings_compose_pre_uses_size_hook() -> None:
@@ -259,8 +579,11 @@ def test_offline_settings_compose_pre_uses_size_hook() -> None:
     assert [h.name for h in hooks] == ["size-limit", "pii", "secrets", "injection"]
 
 
-def test_ask_unknown_provider_fails_cleanly(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("bad_provider", ["gemini", "unsupported-provider"])
+def test_ask_unsupported_provider_fails_cleanly(
+    bad_provider: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     corpus_dir = _write_mini_corpus(tmp_path / "corpus")
     rc = cli.main(
@@ -271,135 +594,26 @@ def test_ask_unknown_provider_fails_cleanly(
             "--corpus",
             str(corpus_dir),
             "--provider",
-            "unsupported-provider",
+            bad_provider,
         ]
     )
     assert rc == 1
-    assert "not configured in this build" in capsys.readouterr().err
+    assert "error:" in capsys.readouterr().err
 
 
-def test_cli_bridges_llm_provider_field_and_provider_factories(
-    monkeypatch: pytest.MonkeyPatch,
+def test_removed_mcp_subcommand_and_stream_flag_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from typing import Literal
+    with pytest.raises(SystemExit) as mcp_exc:
+        cli.main(["mcp", "--offline"])
+    assert mcp_exc.value.code == 2
+    assert "invalid choice" in capsys.readouterr().err
 
-    import ballast.core.llm as llm_mod
-    from ballast.core.config import ModelRegistry
-    from ballast.core.testing import FakeLLMClient
-
-    class MultiProviderSettings(Settings):
-        llm_provider: Literal["anthropic", "openai", "gemini"] = "anthropic"
-
-    base = MultiProviderSettings(_env_file=None, embedder="hashing")  # type: ignore[call-arg]
-    updated = cli._apply_provider(base, "gemini")
-    assert updated.model_dump()["llm_provider"] == "gemini"
-
-    with pytest.raises(ValueError, match="not configured in this build"):
-        cli._apply_provider(base, "unknown-provider")
-
-    fake_gemini = FakeLLMClient(default="gemini-reply")
-    fake_openai = FakeLLMClient(default="openai-reply")
-    fake_registry = ModelRegistry(models={"generation": "gemini-2.5-flash"})
-
-    monkeypatch.setattr(llm_mod, "create_client", lambda s: fake_gemini, raising=False)
-    monkeypatch.setattr(llm_mod, "create_registry", lambda s: fake_registry, raising=False)
-
-    fake_providers = types.ModuleType("ballast.core.providers")
-    fake_providers.create_client = lambda s: fake_openai  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "ballast.core.providers", fake_providers)
-
-    assert cli._build_live_client(updated, provider="gemini") is fake_gemini
-    assert cli._build_model_registry(updated) is fake_registry
-    assert cli._build_live_client(base, provider="openai") is fake_openai
-
-
-def test_invoke_gateway_bridges_stream_method() -> None:
-    @dataclass
-    class FakeEvent:
-        kind: str
-        text: str = ""
-        response: GatewayResponse | None = None
-
-    gw = Gateway(lambda q, _c: Answer(text=f"ans:{q}"))
-    final_resp = GatewayResponse(answer=Answer(text="hello world"), blocked=False, audit=[])
-
-    def fake_stream(question: str, *, include_provenance: bool = False) -> list[FakeEvent]:
-        assert question == "hi"
-        assert include_provenance is True
-        return [
-            FakeEvent(kind="delta", text="hello "),
-            FakeEvent(kind="delta", text="world"),
-            FakeEvent(kind="complete", response=final_resp),
-        ]
-
-    gw.stream = fake_stream  # type: ignore[attr-defined]
-    seen_deltas: list[str] = []
-    resp, deltas = cli._invoke_gateway(
-        gw,
-        "hi",
-        include_provenance=True,
-        stream=True,
-        emit_delta=seen_deltas.append,
-    )
-    assert resp is final_resp
-    assert deltas == ["hello ", "world"]
-    assert seen_deltas == ["hello ", "world"]
-
-
-def test_mcp_delegates_to_fake_module_with_tools_list(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    captured_argv: list[list[str]] = []
-    fake_mcp_pkg = types.ModuleType("ballast.mcp")
-    fake_mcp_server = types.ModuleType("ballast.mcp.server")
-
-    def fake_main(argv: list[str] | None = None) -> int:
-        captured_argv.append(list(argv or []))
-        print(
-            json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "result": {
-                        "tools": [
-                            {"name": "ballast_guard"},
-                            {"name": "ballast_search"},
-                            {"name": "ballast_ask"},
-                        ]
-                    },
-                }
-            )
-        )
-        return 0
-
-    fake_mcp_server.main = fake_main  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "ballast.mcp", fake_mcp_pkg)
-    monkeypatch.setitem(sys.modules, "ballast.mcp.server", fake_mcp_server)
-
-    corpus_dir = tmp_path / "corpus"
-    policy_path = tmp_path / "policy.yaml"
-    rc = cli.main(["mcp", "--corpus", str(corpus_dir), "--policy", str(policy_path), "--offline"])
-    assert rc == 0
-    assert captured_argv == [
-        ["--corpus", str(corpus_dir), "--policy", str(policy_path), "--offline"]
-    ]
-    payload = json.loads(capsys.readouterr().out)
-    assert [t["name"] for t in payload["result"]["tools"]] == [
-        "ballast_guard",
-        "ballast_search",
-        "ballast_ask",
-    ]
-
-
-def test_mcp_missing_module_errors_cleanly(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setitem(sys.modules, "ballast.mcp", None)  # type: ignore[arg-type]
-    monkeypatch.setitem(sys.modules, "ballast.mcp.server", None)  # type: ignore[arg-type]
-    rc = cli.main(["mcp", "--offline"])
-    assert rc == 1
-    err = capsys.readouterr().err
-    assert "ballast.mcp.server is not available" in err
+    corpus_dir = _write_mini_corpus(tmp_path / "corpus")
+    with pytest.raises(SystemExit) as stream_exc:
+        cli.main(["ask", "hello", "--offline", "--corpus", str(corpus_dir), "--stream"])
+    assert stream_exc.value.code == 2
+    assert "unrecognized arguments" in capsys.readouterr().err
 
 
 def test_eval_lazy_delegation_forwards_argv(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -444,191 +658,3 @@ def test_guardrail_report_delegates_to_real_analytics(
     report = json.loads(out_json.read_text(encoding="utf-8"))
     assert report["runs"] == 0
     assert "wrote" in capsys.readouterr().out
-
-
-def _make_fake_provenance_module() -> types.ModuleType:
-    """Build a synthetic `ballast.provenance` module exposing `CorpusIndex.from_texts`."""
-    prov_mod = types.ModuleType("ballast.provenance")
-
-    class FakeProvenanceCorpusIndex:
-        def __init__(self, texts: dict[str, str]) -> None:
-            self.texts = dict(texts)
-
-        @classmethod
-        def from_texts(cls, texts: dict[str, str]) -> FakeProvenanceCorpusIndex:
-            return cls(texts)
-
-        def validate_chunk_ids(self, chunk_ids: list[str] | set[str]) -> frozenset[str]:
-            return frozenset(cid for cid in chunk_ids if cid not in self.texts)
-
-    prov_mod.CorpusIndex = FakeProvenanceCorpusIndex  # type: ignore[attr-defined]
-    return prov_mod
-
-
-def test_build_live_ask_gateway_wires_custom_corpus_provenance_and_txt_bridge(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import ballast.gateway.gateway as gw_mod
-    from ballast.core.testing import FakeLLMClient
-    from ballast.core.trace import Trace
-
-    corpus_dir = _write_mini_corpus(tmp_path / "custom_corpus")
-    (corpus_dir / "ops").mkdir()
-    (corpus_dir / "ops" / "runbook.txt").write_text(
-        "Pager runbook: fail over to warm standby when p95 latency exceeds 500ms.\n",
-        encoding="utf-8",
-    )
-
-    md_cid = "index_basics.md#0"
-    txt_cid = "ops/runbook.txt#0"
-    fake_index_mod = types.ModuleType("ballast.core.index")
-
-    @dataclass(frozen=True)
-    class FakeBuiltIndex:
-        bm25_chunks: tuple[tuple[str, str], ...] = (
-            (md_cid, "Diversification spreads investment risk across many holdings."),
-            (txt_cid, "Pager runbook: fail over to warm standby."),
-        )
-
-    def fake_build_index(path: Path, *, settings: Any, embedder: Any, store: Any) -> FakeBuiltIndex:
-        assert path == corpus_dir
-        return FakeBuiltIndex()
-
-    fake_index_mod.build_index = fake_build_index  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "ballast.core.index", fake_index_mod)
-    monkeypatch.setitem(sys.modules, "ballast.provenance", _make_fake_provenance_module())
-
-    captured: dict[str, Any] = {}
-
-    class ProvenanceAwareGateway(Gateway):
-        def __init__(
-            self,
-            handler: Any,
-            *,
-            pre_hooks: Any = (),
-            post_hooks: Any = (),
-            trace: Any = None,
-            corpus_index: Any = None,
-            include_provenance: bool = False,
-        ) -> None:
-            captured["corpus_index"] = corpus_index
-            captured["include_provenance"] = include_provenance
-            super().__init__(handler, pre_hooks=pre_hooks, post_hooks=post_hooks, trace=trace)
-
-    monkeypatch.setattr(gw_mod, "Gateway", ProvenanceAwareGateway)
-
-    settings = cli._build_settings(offline=True)
-    gw = cli._build_live_ask_gateway(
-        Trace(run_id="live-prov"),
-        settings,
-        base_client=FakeLLMClient(default="grounded"),
-        corpus_dir=corpus_dir,
-        policy_path=None,
-        include_provenance=True,
-    )
-    assert isinstance(gw, ProvenanceAwareGateway)
-    assert captured["include_provenance"] is True
-    assert captured["corpus_index"] is not None
-    assert captured["corpus_index"].validate_chunk_ids([md_cid, txt_cid]) == frozenset()
-    assert captured["corpus_index"].validate_chunk_ids([md_cid, txt_cid, "missing#9"]) == {
-        "missing#9"
-    }
-
-
-def test_build_live_ask_gateway_wires_custom_corpus_provenance_standalone_fallback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import ballast.gateway.gateway as gw_mod
-    from ballast.core.ingest import chunk_corpus
-    from ballast.core.testing import FakeLLMClient
-    from ballast.core.trace import Trace
-
-    corpus_dir = _write_mini_corpus(tmp_path / "standalone_corpus")
-    expected_ids = {c.chunk_id for c in chunk_corpus(corpus_dir)}
-    assert expected_ids
-
-    monkeypatch.setitem(sys.modules, "ballast.core.index", None)  # type: ignore[arg-type]
-    monkeypatch.setitem(sys.modules, "ballast.provenance", None)  # type: ignore[arg-type]
-
-    captured: dict[str, Any] = {}
-
-    class ProvenanceAwareGateway(Gateway):
-        def __init__(
-            self,
-            handler: Any,
-            *,
-            pre_hooks: Any = (),
-            post_hooks: Any = (),
-            trace: Any = None,
-            corpus_index: Any = None,
-            include_provenance: bool = False,
-        ) -> None:
-            captured["corpus_index"] = corpus_index
-            captured["include_provenance"] = include_provenance
-            super().__init__(handler, pre_hooks=pre_hooks, post_hooks=post_hooks, trace=trace)
-
-    monkeypatch.setattr(gw_mod, "Gateway", ProvenanceAwareGateway)
-
-    settings = cli._build_settings(offline=True)
-    cli._build_live_ask_gateway(
-        Trace(run_id="standalone-prov"),
-        settings,
-        base_client=FakeLLMClient(default="grounded"),
-        corpus_dir=corpus_dir,
-        policy_path=None,
-        include_provenance=True,
-    )
-    assert captured["include_provenance"] is True
-    assert captured["corpus_index"] is not None
-    assert captured["corpus_index"].validate_chunk_ids(expected_ids) == frozenset()
-    assert captured["corpus_index"].validate_chunk_ids([*expected_ids, "bogus#0"]) == {"bogus#0"}
-
-
-def test_ask_offline_wires_custom_corpus_index_when_gateway_supports_provenance(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    import ballast.gateway.gateway as gw_mod
-    from ballast.core.ingest import chunk_corpus
-
-    corpus_dir = _write_mini_corpus(tmp_path / "offline_prov_corpus")
-    expected_ids = {c.chunk_id for c in chunk_corpus(corpus_dir)}
-    assert expected_ids
-
-    monkeypatch.setitem(sys.modules, "ballast.provenance", _make_fake_provenance_module())
-    captured: dict[str, Any] = {}
-
-    class ProvenanceAwareGateway(Gateway):
-        def __init__(
-            self,
-            handler: Any,
-            *,
-            pre_hooks: Any = (),
-            post_hooks: Any = (),
-            trace: Any = None,
-            corpus_index: Any = None,
-            include_provenance: bool = False,
-        ) -> None:
-            captured["corpus_index"] = corpus_index
-            captured["include_provenance"] = include_provenance
-            super().__init__(handler, pre_hooks=pre_hooks, post_hooks=post_hooks, trace=trace)
-
-    monkeypatch.setattr(gw_mod, "Gateway", ProvenanceAwareGateway)
-
-    rc = cli.main(
-        [
-            "ask",
-            "Why does diversification reduce risk?",
-            "--offline",
-            "--corpus",
-            str(corpus_dir),
-            "--provenance",
-            "--json",
-        ]
-    )
-    assert rc == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["blocked"] is False
-    assert captured["include_provenance"] is True
-    assert captured["corpus_index"] is not None
-    assert captured["corpus_index"].validate_chunk_ids(expected_ids) == frozenset()
-    assert captured["corpus_index"].validate_chunk_ids([*expected_ids, "bogus#0"]) == {"bogus#0"}
