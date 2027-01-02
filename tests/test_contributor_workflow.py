@@ -18,6 +18,10 @@ _INSTALL_LINES = [
 ]
 _EXPECTED_GROUP = "contributor-checks-${{ github.event.pull_request.number }}"
 _ALLOWED_RUNNERS = {"ubuntu-latest", "ubuntu-22.04", "ubuntu-24.04", "ubuntu-26.04"}
+ALLOWED_OTHER_WORKFLOW_TRIGGERS: frozenset[str] = frozenset(
+    {"push", "release", "schedule", "workflow_dispatch"}
+)
+UNKNOWN_TRIGGER_VALUE = "unknown_trigger_probe_xyz"
 _PIN_RE = re.compile(r"[^@\s]+@[0-9a-f]{40}")
 _PY_VERSION_RE = re.compile(r"\d+\.\d+(\.\d+)?")
 _SECRETS_RE = re.compile(r"\bsecrets\s*[.\[]", re.I)
@@ -349,7 +353,7 @@ def check_all_workflows_rules(
                 codes.add("workflows-structure-invalid")
                 continue
             base = PurePosixPath(str(fname).replace("\\", "/")).name
-            if not (base.endswith(".yml") or base.endswith(".yaml")):
+            if PurePosixPath(base).suffix.lower() not in (".yml", ".yaml"):
                 continue
             is_contrib = base == "contributor-checks.yml"
             trig_names = _trigger_names(cast("Mapping[Any, Any]", wf))
@@ -361,6 +365,11 @@ def check_all_workflows_rules(
                     codes.add("pull-request-outside-contributor")
                 if "workflow_run" in trig_names:
                     codes.add("workflow-run-outside-contributor")
+                for trig in sorted(trig_names):
+                    if trig not in ALLOWED_OTHER_WORKFLOW_TRIGGERS:
+                        codes.add(f"other-file-trigger-not-allowed:{trig}")
+                if not trig_names:
+                    codes.add("other-file-trigger-not-allowed:<empty>")
             if is_contrib:
                 codes.update(check_workflow_rules(wf, raw))
             elif base == "publish-pypi.yml":
@@ -946,6 +955,41 @@ def _add_virtual_workflow(filename: str, doc: dict[str, Any]) -> FilesApplyFn:
     return apply_files
 
 
+def _add_virtual_workflow_raw(filename: str, raw: str) -> FilesApplyFn:
+    def apply_files(files: WorkflowFiles) -> WorkflowFiles:
+        mut = copy.deepcopy(files)
+        parsed = _load_yaml_dict(raw)
+        assert filename not in mut, f"virtual filename already present: {filename}"
+        mut[filename] = (parsed, raw)
+        return mut
+
+    return apply_files
+
+
+_TRIGGER_PROBE_BODY = (
+    "permissions:\n"
+    "  contents: write\n"
+    "jobs:\n"
+    "  probe:\n"
+    "    runs-on: ubuntu-latest\n"
+    "    steps:\n"
+    "      - name: Probe\n"
+    "        run: echo probe\n"
+)
+
+
+def _trigger_probe_raw(trigger: str, form: str) -> str:
+    if form == "word":
+        on_part = f"on: {trigger}\n"
+    elif form == "list":
+        on_part = f"on: [{trigger}]\n"
+    elif form == "mapping":
+        on_part = f"on:\n  {trigger}: {{}}\n"
+    else:
+        raise ValueError(f"unexpected trigger form: {form}")
+    return on_part + _TRIGGER_PROBE_BODY
+
+
 def _extra_prt_doc() -> dict[str, Any]:
     return {
         "name": "extra pull request target",
@@ -1188,6 +1232,52 @@ for _base_fault in _BASE_FAULT_CASES:
     )
 FAULT_CASES.extend(_NEW_FAULT_DEFS)
 
+
+_TRIGGER_FAULT_SPECS: list[tuple[str, str, str]] = [
+    (f"{trig}_{form}", trig, form)
+    for trig in (
+        "issue_comment",
+        "issues",
+        "pull_request_review",
+        "pull_request_review_comment",
+    )
+    for form in ("word", "list", "mapping")
+] + [
+    (f"unknown_trigger_{form}", UNKNOWN_TRIGGER_VALUE, form) for form in ("word", "list", "mapping")
+]
+
+_TRIGGER_FAULT_DEFS: list[dict[str, Any]] = [
+    {
+        "faultName": fault_name,
+        "violationCode": f"other-file-trigger-not-allowed:{trigger}",
+        "applyFiles": _add_virtual_workflow_raw(
+            "extra-trigger-probe.yml", _trigger_probe_raw(trigger, form)
+        ),
+    }
+    for fault_name, trigger, form in _TRIGGER_FAULT_SPECS
+]
+
+_EXTENSION_FAULT_DEFS: list[dict[str, Any]] = [
+    {
+        "faultName": "second_file_pull_request_target_upper_yml",
+        "violationCode": "pull-request-target-present",
+        "applyFiles": _add_virtual_workflow_raw(
+            "extra-upper.YML",
+            "on:\n  pull_request_target:\n    types: [opened]\n" + _TRIGGER_PROBE_BODY,
+        ),
+    },
+    {
+        "faultName": "second_file_issue_comment_mixed_yaml",
+        "violationCode": "other-file-trigger-not-allowed:issue_comment",
+        "applyFiles": _add_virtual_workflow_raw(
+            "extra-mixed.YaMl", _trigger_probe_raw("issue_comment", "word")
+        ),
+    },
+]
+
+FAULT_CASES.extend(_TRIGGER_FAULT_DEFS)
+FAULT_CASES.extend(_EXTENSION_FAULT_DEFS)
+
 _NEW_EDIT_DEFS: list[dict[str, Any]] = [
     {
         "editName": "timeout_minutes_10",
@@ -1223,6 +1313,29 @@ REASONABLE_EDITS: list[dict[str, Any]] = [
     for _base_edit in _BASE_REASONABLE_EDITS
 ]
 REASONABLE_EDITS.extend(_NEW_EDIT_DEFS)
+REASONABLE_EDITS.extend(
+    [
+        {
+            "editName": "harmless_second_workflow_schedule",
+            "applyFiles": _add_virtual_workflow_raw(
+                "extra-schedule.yml",
+                'on:\n  schedule:\n    - cron: "0 0 * * *"\n'
+                "permissions:\n  contents: read\n"
+                "jobs:\n  sched:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - name: Echo schedule\n        run: echo schedule\n",
+            ),
+        },
+        {
+            "editName": "harmless_second_workflow_upper_yml",
+            "applyFiles": _add_virtual_workflow_raw(
+                "harmless-extra.YML",
+                "on: push\npermissions:\n  contents: read\n"
+                "jobs:\n  pushjob:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - name: Echo push\n        run: echo push\n",
+            ),
+        },
+    ]
+)
 
 
 def _load_yaml_dict(text: str) -> dict[str, Any]:
@@ -1247,9 +1360,10 @@ def _read_contributing() -> str:
 
 def _read_all_workflow_files() -> WorkflowFiles:
     wf_dir = ROOT / ".github" / "workflows"
-    yml_paths = list(wf_dir.glob("*.yml"))
-    yaml_paths = list(wf_dir.glob("*.yaml"))
-    paths = sorted({*yml_paths, *yaml_paths}, key=lambda p: p.name)
+    paths = sorted(
+        [p for p in wf_dir.iterdir() if p.is_file() and p.suffix.lower() in (".yml", ".yaml")],
+        key=lambda p: p.name,
+    )
     out: WorkflowFiles = {}
     for p in paths:
         raw = p.read_text(encoding="utf-8")
@@ -1264,7 +1378,9 @@ def test_real_contributor_workflow_passes_rules() -> None:
 
 def test_real_workflows_all_files_pass_combined_rules() -> None:
     wf_dir = ROOT / ".github" / "workflows"
-    expected_names = {p.name for p in list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml"))}
+    expected_names = {
+        p.name for p in wf_dir.iterdir() if p.is_file() and p.suffix.lower() in (".yml", ".yaml")
+    }
     files = _read_all_workflow_files()
     assert set(files.keys()) == expected_names
     assert {"contributor-checks.yml", "publish-pypi.yml"} <= set(files.keys())
