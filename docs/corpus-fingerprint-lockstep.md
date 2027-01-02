@@ -105,9 +105,9 @@ model values exit with status 1 and a static message that never echoes the raw v
 indexing or model call. `run_metadata` applies the same model validators plus label/token validators
 to `answer_settings`, `models`, `judge_model`, hook names, and `provider`, and raises `ValueError`
 naming only the field (never the raw value) for local paths, backslashes, drive or UNC paths,
-dot-segment paths, URLs, or key-like strings. Values copied into legacy top-level `_CONFIG_FIELDS`
-metadata keys come from the validated `answer_settings` map, so validated strings are never written
-raw into a ledger row.
+dot-segment paths, URLs, or common key-like shapes. Legacy `_CONFIG_FIELDS` values come from that
+validated `answer_settings` map: common path and key shapes are rejected, while `home/someone` and
+`ghp_...` still pass validation and can be written into a ledger row if supplied.
 
 Each `run_cli.main()` evaluation creates a brand-new temporary index directory
 (`tempfile.mkdtemp(prefix="ballast-eval-index-")`) outside the repository and outside any configured
@@ -298,17 +298,19 @@ answer-affecting fields sorted by key in canonical JSON, and `models` contains a
 - `answer_settings` holds only applicable `answer_affecting` classified settings for the effective
   provider with validated, JSON-safe values (lists preserve hook order; `Path` values use POSIX form;
   strings are restricted to safe model identifiers or short label tokens). `models` maps each logical
-  model role to its resolved model ID string, sorted by role. Neither field contains secret values,
-  secret IDs, endpoint/region strings, local filesystem model paths, key-like values, or absolute
-  host paths. `corpus_root_identity` is also checked against key-like prefixes in addition to its
-  relative-path identifier rules.
+  model role to its resolved model ID string, sorted by role. Secret and secret-ID values are
+  classified `not_answer_affecting` and excluded from these maps. Common path and key shapes are
+  rejected by validation, but values such as `home/someone` or `ghp_...` still pass and can appear
+  in recorded metadata if supplied; `scripts/secret_scan.py` separately scans committed files for
+  common key patterns. `corpus_root_identity` is also checked against key-like prefixes in addition
+  to its relative-path identifier rules.
 
 Collision boundary: two different external directories that share the same folder name and are
 hashed without an explicit `corpus_root_identity` receive the same logical identity label. If their
 file contents also match, their fingerprints intentionally match (identical logical corpus
 content); if their file contents differ, their content hashes differ and fingerprints differ.
-Absolute host paths never enter the preimage, and ledger metadata values never embed local checkout
-or custom-file absolute paths.
+Absolute host paths never enter the preimage, and common absolute path shapes are rejected by
+metadata validation.
 
 Ledger `run_metadata` fields on schema v2 rows include `corpus_root_identity` (string),
 `strict_frontmatter` (boolean), `policy_sha256` (hex digest of LF-normalized policy text bytes),

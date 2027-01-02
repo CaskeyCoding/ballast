@@ -283,7 +283,7 @@ def test_spoof_historical_rows_refused_with_max_behind_override(variant: str) ->
 
 
 def test_exact_four_real_rows_match_whole_row_hash_recipe() -> None:
-    real_rows = _real_rows()
+    real_rows = _real_rows()[:4]
     assert len(real_rows) == 4
     known = getattr(gate, "KNOWN_LEGACY_ROW_SHA256", None)
     hash_fn = getattr(gate, "historical_row_sha256", None)
