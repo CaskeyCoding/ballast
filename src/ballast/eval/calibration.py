@@ -51,16 +51,16 @@ def agreement(labels: Sequence[LabeledExample], judge: JudgeFn) -> float:
 
 
 def main() -> None:
-    from ballast.core.config import ModelRegistry, Settings, load_thresholds
+    from ballast.core.config import Settings, load_thresholds
     from ballast.core.cost import CostMeter
-    from ballast.core.llm import ClaudeClient
+    from ballast.core.providers import create_client, create_registry
     from ballast.core.trace import MeteredClient, Trace
     from ballast.eval.metrics.faithfulness import faithfulness_score
 
-    settings = Settings()
-    registry = ModelRegistry()
+    settings = Settings().model_copy(update={"cache_enabled": False})
+    registry = create_registry(settings)
     judge_client = MeteredClient(
-        ClaudeClient(settings.resolve_api_key()), CostMeter(settings.run_budget_usd), Trace("cal")
+        create_client(settings), CostMeter(settings.run_budget_usd), Trace("cal")
     )
     labels = load_labels()
     acc = agreement(

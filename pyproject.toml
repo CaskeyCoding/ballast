@@ -1,13 +1,16 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "ballast"
-version = "0.0.1"
+name = "ballast-llm"
+version = "0.1.0"
 description = "Self-healing RAG + guardrails gateway + eval CI/CD over one shared core"
 requires-python = ">=3.11"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "CaskeyCoding" }]
 dependencies = [
   "pydantic>=2.7",
   "pydantic-settings>=2.3",
@@ -17,6 +20,11 @@ dependencies = [
   "numpy>=1.26",
   "langgraph>=0.2",
 ]
+
+[project.urls]
+Homepage = "https://github.com/CaskeyCoding/ballast"
+Repository = "https://github.com/CaskeyCoding/ballast"
+Issues = "https://github.com/CaskeyCoding/ballast/issues"
 
 # Runtime dependencies are added per backlog item as each subsystem lands, so a
 # fresh clone installs fast and local-ci stays green before the heavy ML stack
@@ -32,11 +40,16 @@ dev = [
 ]
 embeddings = ["sentence-transformers>=5.0"]
 
+[project.scripts]
+ballast = "ballast.cli:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["ballast*"]
 
 [tool.setuptools.package-data]
 ballast = ["py.typed"]
+"ballast.gateway" = ["policy.yaml"]
 
 [tool.ruff]
 line-length = 100

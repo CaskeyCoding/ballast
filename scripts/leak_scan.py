@@ -6,11 +6,13 @@ Scans every git-tracked text file against two pattern layers:
 1. Built-in patterns (for example a Windows home-path literal, which would leak a username).
 2. Mandatory local-only patterns from `.leak_scan_terms` at the repo root: one regular expression
    per line, `#` comments and blank lines ignored, matched case-insensitively. The file is
-   ordinary local configuration and is git-ignored. The scan fails closed when it is absent: a
-   run that cannot load the local terms cannot prove the tree clean, so `main()` reports the
-   failure and exits non-zero. An explicit `--builtin-only` flag opts into the built-in checks
-   alone for local experiments; it is never the default. For each loaded term, common encoded
-   forms (base64, hex, rot13) of its plain spellings are also derived at runtime and checked.
+   ordinary local configuration and is git-ignored, read as UTF-8 with an optional BOM (`utf-8-sig`)
+   so a leading byte-order mark never hides the first term. By default `main()` fails closed unless
+   it loads at least one usable non-comment term: a missing, unreadable, empty, or comments-only
+   terms file exits non-zero with an error that never prints term values. An explicit
+   `--builtin-only` flag opts into the built-in checks alone for local experiments; it is never the
+   default. For each loaded term, common encoded forms (base64, hex, rot13) of its plain spellings
+   are derived and checked.
 
 Wired into scripts/local_ci.py, so these checks run as a deterministic gate.
 """
@@ -44,7 +46,7 @@ def _read_terms(path: Path) -> list[tuple[int, str]] | None:
     if not path.exists():
         return None
     lines: list[tuple[int, str]] = []
-    for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    for lineno, raw in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), start=1):
         line = raw.strip()
         if line and not line.startswith("#"):
             lines.append((lineno, line))
@@ -176,12 +178,33 @@ def main(argv: list[str] | None = None, terms_path: Path = TERMS_PATH) -> int:
         help="run the built-in checks only (local experiments; never the default)",
     )
     args = parser.parse_args(argv)
-    if not args.builtin_only and load_private_patterns(terms_path) is None:
-        print(
-            "LEAK SCAN FAILED: .leak_scan_terms is missing; " "the scan cannot prove the tree clean"
-        )
-        return 2
-    findings = scan(all_patterns(builtin_only=args.builtin_only, terms_path=terms_path))
+
+    if args.builtin_only:
+        print("leak scan: --builtin-only in effect; local patterns were skipped.")
+        patterns = dict(BUILTIN)
+    else:
+        try:
+            private = load_private_patterns(terms_path)
+            if private is None:
+                print(
+                    "LEAK SCAN FAILED: .leak_scan_terms is missing; "
+                    "the scan cannot prove the tree clean"
+                )
+                return 2
+            if not private:
+                print(
+                    "LEAK SCAN FAILED: .leak_scan_terms has no usable terms; "
+                    "the scan requires at least one non-empty, non-comment term"
+                )
+                return 2
+            patterns = dict(BUILTIN)
+            patterns.update(private)
+            patterns.update(derived_encoded_patterns(terms_path))
+        except (OSError, UnicodeDecodeError):
+            print("LEAK SCAN FAILED: .leak_scan_terms could not be read as UTF-8 text")
+            return 2
+
+    findings = scan(patterns)
     if findings:
         print("LEAK SCAN FAILED (forbidden pattern in a tracked file):")
         for rel, label in findings:

@@ -12,7 +12,7 @@ import re
 from pydantic import BaseModel
 
 from ballast.core.config import ModelRegistry
-from ballast.core.llm import LLMClient
+from ballast.core.llm import LLMClient, LLMRefusal
 from ballast.core.structured import complete_structured
 from ballast.gateway.types import HookResult, Request
 
@@ -39,7 +39,17 @@ class LLMInjectionGuard:
     def check(self, request: Request) -> HookResult:
         if not _SUSPICIOUS.search(request.question):
             return HookResult.allow()  # clearly benign: no model call, no cost
-        verdict = complete_structured(
+        try:
+            verdict = self._classify(request)
+        except LLMRefusal:
+            # A model that will not even classify the message has not cleared it.
+            return HookResult.block("injection-llm", "the safety check declined to assess it")
+        if verdict.injection:
+            return HookResult.block("injection-llm", verdict.reason)
+        return HookResult.allow()
+
+    def _classify(self, request: Request) -> InjectionVerdict:
+        return complete_structured(
             self._client,
             [{"role": "user", "content": request.question}],
             InjectionVerdict,
@@ -52,6 +62,3 @@ class LLMInjectionGuard:
                 'Return JSON {"injection": bool, "reason": str}. A normal question is not it.'
             ),
         )
-        if verdict.injection:
-            return HookResult.block("injection-llm", verdict.reason)
-        return HookResult.allow()

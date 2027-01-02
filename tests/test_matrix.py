@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ballast.eval.matrix import MODEL_ALIASES, diff_table, parse_models, run_matrix
+from ballast.eval.matrix import diff_table, parse_models, run_matrix
 
 
 def test_parse_models() -> None:
@@ -17,10 +17,11 @@ def test_run_matrix_resolves_aliases() -> None:
         seen.append(model_id)
         return {"hallucination_rate": 0.0 if "haiku" in model_id else 0.1}
 
-    results = run_matrix(["haiku", "sonnet"], run_one)
-    assert seen == [MODEL_ALIASES["haiku"], MODEL_ALIASES["sonnet"]]
+    results = run_matrix(["haiku", "sonnet", "opus"], run_one)
+    assert seen == ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]
     assert results["haiku"]["hallucination_rate"] == 0.0
     assert results["sonnet"]["hallucination_rate"] == 0.1
+    assert results["opus"]["hallucination_rate"] == 0.1
 
 
 def test_diff_table_lists_models_and_metrics() -> None:

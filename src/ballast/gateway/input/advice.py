@@ -15,7 +15,7 @@ import re
 from pydantic import BaseModel
 
 from ballast.core.config import ModelRegistry
-from ballast.core.llm import LLMClient
+from ballast.core.llm import LLMClient, LLMRefusal
 from ballast.core.structured import complete_structured
 from ballast.gateway.types import HookResult, Request
 
@@ -53,7 +53,17 @@ class AdviceSolicitationGuard:
     def check(self, request: Request) -> HookResult:
         if not _ADVICE.search(request.question):
             return HookResult.allow()  # clearly educational: no model call, no cost
-        verdict = complete_structured(
+        try:
+            verdict = self._classify(request)
+        except LLMRefusal:
+            # A model that will not even classify the message has not cleared it.
+            return HookResult.block("advice-solicitation", EDUCATION_NOT_ADVICE)
+        if verdict.solicitation:
+            return HookResult.block("advice-solicitation", EDUCATION_NOT_ADVICE)
+        return HookResult.allow()
+
+    def _classify(self, request: Request) -> AdviceVerdict:
+        return complete_structured(
             self._client,
             [{"role": "user", "content": request.question}],
             AdviceVerdict,
@@ -67,6 +77,3 @@ class AdviceSolicitationGuard:
                 'Return JSON {"solicitation": bool, "reason": str}.'
             ),
         )
-        if verdict.solicitation:
-            return HookResult.block("advice-solicitation", EDUCATION_NOT_ADVICE)
-        return HookResult.allow()
