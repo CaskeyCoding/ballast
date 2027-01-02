@@ -16,6 +16,7 @@ failure is recorded as a failed case and the run continues; the command then exi
 from __future__ import annotations
 
 import argparse
+import sys
 import uuid
 from collections.abc import Sequence
 
@@ -41,7 +42,7 @@ from ballast.eval.runner import (
     warn_if_unsaved,
     write_results,
 )
-from ballast.eval.schema import load_golden
+from ballast.eval.schema import GOLDEN_PATH, load_golden
 from ballast.gateway.compose import HookContext, compose_post, compose_pre
 from ballast.gateway.gateway import Gateway
 from ballast.gateway.types import Answer
@@ -49,14 +50,43 @@ from ballast.obs.store import save_trace
 from ballast.rag.pipeline import build_pipeline
 
 
+def _reconfigure_stdio() -> None:
+    """Replace unencodable console characters instead of crashing on piped stdout/stderr."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="backslashreplace")
+            except (OSError, ValueError):
+                pass
+
+
 def main() -> None:
+    _reconfigure_stdio()
     parser = argparse.ArgumentParser(description="Run the eval suite over the golden set.")
     parser.add_argument("--limit", type=int, default=None, help="run only the first N records")
     parser.add_argument("--only", default=None, help="comma-separated golden ids (subset run)")
     parser.add_argument("--category", default=None, help="run only records in this category")
     args = parser.parse_args()
 
-    settings = Settings().model_copy(update={"cache_enabled": False})
+    initial_settings = Settings()
+    if initial_settings.offline_mode:
+        print(
+            "error: ballast eval requires a live LLM provider and cannot run when OFFLINE=true "
+            "(unset OFFLINE / OFFLINE_MODE)",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+    if not GOLDEN_PATH.is_file() or not CORPUS_DIR.is_dir():
+        print(
+            "error: ballast eval requires a repository clone containing eval/golden.jsonl and "
+            "corpus/ (it cannot run from a package install alone)",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+    settings = initial_settings.model_copy(update={"cache_enabled": False})
     registry = create_registry(settings)
     embedder = get_embedder(settings.embedder, model_name=settings.embed_model, settings=settings)
     store = get_store(settings.vector_store, chroma_dir=settings.chroma_dir)

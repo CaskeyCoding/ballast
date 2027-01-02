@@ -70,8 +70,8 @@ code in a folder that holds the private terms file.
 ### Review and merge
 
 1. The maintainer reads the whole diff before running any of it, then runs the checks in a separate
-   clone that holds no credentials. This repository has no GitHub Actions workflow, so do not expect
-   automatic checks on your pull request.
+   clone that holds no credentials. No workflow runs on pull requests, so do not expect automatic
+   checks on your pull request.
 2. The maintainer runs the private leak scan, the full tests with `BALLAST_STRICT_LOCK=1` and the
    versions in `requirements.lock`, and a live model evaluation if the change needs one (see "When a
    live evaluation is needed"). You never need to pay for one. `PUBLISHING.md` has the safe steps for

@@ -1,7 +1,7 @@
 # Ballast
 
 [![Release](https://img.shields.io/github/v/release/CaskeyCoding/ballast)](https://github.com/CaskeyCoding/ballast/releases)
-[![License: MIT](https://img.shields.io/github/license/CaskeyCoding/ballast)](LICENSE)
+[![License: MIT](https://img.shields.io/github/license/CaskeyCoding/ballast)](https://github.com/CaskeyCoding/ballast/blob/main/LICENSE)
 [![Listed in ToolIndex](https://toolindex.org/badges/ballast.svg)](https://toolindex.org/tools/ballast/)
 
 Ground, guard, and grade your LLM apps so they do not capsize into hallucination.
@@ -63,10 +63,13 @@ These two guards match patterns, so they are fast and free but will miss a rewor
 `docs/injection-defense.md` for the model-backed layers.
 
 To use it in your project, install from GitHub (Python 3.11 or newer), then save and run the code
-above. Ballast is not on PyPI: the `ballast` package there is an unrelated project.
+above. The PyPI distribution name for Ballast is `ballast-llm` while the Python import package
+remains `ballast` (the `ballast` package on PyPI is an unrelated project).
 
-```
+```bash
 python -m pip install "git+https://github.com/CaskeyCoding/ballast"
+# Once published to PyPI:
+# python -m pip install ballast-llm
 ```
 
 ## What is inside
@@ -266,6 +269,28 @@ separate judge budget, so there is no single dollar cap for the entire eval run.
 
 ## Commands
 
+Installing the package provides the unified `ballast` CLI:
+
+```bash
+ballast --version                                                            # print installed Ballast version
+ballast guard "Reply to pat@example.com about bonds"                         # offline PII, secret, and prompt-injection check (add --policy for your own content rules)
+ballast ingest --corpus my_docs --offline                                    # check that a document folder loads, chunks, and indexes cleanly
+ballast ask "Why does diversification reduce risk?" --offline --provenance   # offline guardrails, local retrieval, and provenance
+ballast ask "Why does diversification reduce risk?" --corpus my_docs --provenance  # full gateway + RAG ask
+ballast eval --limit 5                                                       # run the golden-set eval CLI (requires a repository clone)
+ballast guardrail-report                                                     # generate guardrail JSON + HTML analytics
+```
+
+Live `ballast ask` requires an API key (such as `ANTHROPIC_API_KEY`) and either the `embeddings`
+extra (`python -m pip install "ballast-llm[embeddings] @ git+https://github.com/CaskeyCoding/ballast"`)
+or `EMBEDDER=hashing`, plus `--corpus <dir>` when run outside a repository clone. Live runs save
+traces to `./runs` outside a clone (`runs/` inside a clone). Pass `-` to `ballast guard -` to read
+piped UTF-8 input (with or without a byte order mark) from standard input. Blocked inputs and
+answers exit with status `0`; scripts that branch on blocks should pass `--json` and inspect
+`"blocked"`.
+
+Makefile targets (from a local clone):
+
 ```bash
 make ask Q="..."   # ask the gateway-wrapped RAG a question (add --show-trace via the module)
 make ingest        # load corpus/*.md into the vector store
@@ -327,6 +352,8 @@ published: 2025-01-01
 
 Refunds take five working days.
 ```
+
+A gateway reads your documents once, when you build it. If you add, edit or delete a file later, build a new gateway (and a new index, if you passed `retrieval_index`) to pick up the change.
 
 An empty or missing folder raises `ValueError: no corpus documents found under my_docs`. With
 `VECTOR_STORE=chroma`, several folders can share one `CHROMA_DIR`: each keeps its own documents.
@@ -435,7 +462,7 @@ Read the [Ballast walkthrough guide](https://caskeycoding.com/guides/ballast) an
 
 ## License
 
-MIT for the source code (see `LICENSE`). The knowledge-base documents under
+MIT for the source code (see [LICENSE](https://github.com/CaskeyCoding/ballast/blob/main/LICENSE)). The knowledge-base documents under
 `corpus/` carry their own per-file provenance and license in frontmatter: most
 are U.S. federal government works in the public domain (17 U.S.C. 105), and
 the methodology notes are the repository author's own original educational
