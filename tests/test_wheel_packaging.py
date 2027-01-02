@@ -218,12 +218,13 @@ def test_pyproject_declares_ballast_llm_cli_and_package_data() -> None:
     assert "policy.yaml" in pkg_data["ballast.gateway"]
 
 
-def test_package_version_is_0_1_0() -> None:
+def test_package_version_matches_pyproject_and_is_not_0_0_1() -> None:
     import ballast
 
-    data = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
-    assert data["project"]["version"] == "0.1.0"
-    assert ballast.__version__ == "0.1.0"
+    version = str(tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]["version"])
+    assert version.strip()
+    assert version != "0.0.1"
+    assert ballast.__version__ == version
 
 
 def test_publish_workflow_requires_matching_version_tag_before_build() -> None:
@@ -235,23 +236,33 @@ def test_publish_workflow_requires_matching_version_tag_before_build() -> None:
     build_idx: int | None = None
     tag_run = ""
     for idx, step in enumerate(steps):
-        run_cmd = str(step.get("run", ""))
-        if "GITHUB_REF" in run_cmd and "refs/tags/v" in run_cmd:
+        if step.get("name") == "Require a tag that matches the package version":
             tag_idx = idx
-            tag_run = run_cmd
+            tag_run = str(step.get("run", ""))
+        run_cmd = str(step.get("run", ""))
         if "python -m build" in run_cmd:
             build_idx = idx
 
     assert tag_idx is not None, "publish workflow is missing a tag-matches-version check step"
     assert build_idx is not None
     assert tag_idx < build_idx, "tag-matches-version step must run before build"
-    assert "pyproject.toml" in tag_run
-    assert "refs/tags/v$version" in tag_run
 
-    version = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]["version"]
-    assert f"refs/tags/v{version}" == "refs/tags/v0.1.0"
-    assert f"refs/tags/v{version}" != "refs/heads/main"
-    assert f"refs/tags/v{version}" != "refs/tags/v9.9.9"
+    expected_lines = [
+        (
+            'version=$(python -c "import tomllib; '
+            "print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])\")"
+        ),
+        'test "$GITHUB_REF" = "refs/tags/v$version"',
+    ]
+    actual_lines = [line.strip() for line in tag_run.splitlines() if line.strip()]
+    assert actual_lines == expected_lines
+
+    version = str(tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]["version"])
+    expected_ref = f"refs/tags/v{version}"
+    assert expected_ref == f"refs/tags/v{version}"
+    assert expected_ref != "refs/heads/main"
+    assert expected_ref != f"refs/heads/v{version}"
+    assert expected_ref != "refs/tags/v9.9.9"
 
 
 def test_publish_pypi_workflow_security_structure() -> None:

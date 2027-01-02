@@ -241,7 +241,18 @@ def _cmd_guard(args: argparse.Namespace) -> int:
                     require_effective_rules=True,
                 )
             )
-        input_text = sys.stdin.read() if args.text == "-" else args.text
+        if args.text == "-":
+            reconfigure = getattr(sys.stdin, "reconfigure", None)
+            if callable(reconfigure):
+                reconfigure(encoding="utf-8-sig", errors="strict")
+            try:
+                input_text = sys.stdin.read()
+            except UnicodeDecodeError as exc:
+                raise ValueError(
+                    "piped standard input for 'ballast guard -' must be valid UTF-8"
+                ) from exc
+        else:
+            input_text = args.text
     except (OSError, ValueError, RuntimeError, ImportError) as exc:
         return _fail_cli(exc, settings=settings)
 
@@ -296,12 +307,18 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
 
     settings: Settings | None = None
     try:
-        initial_settings = _build_settings(offline=False)
-        offline = bool(args.offline or initial_settings.offline_mode)
-        settings = _build_settings(offline=True) if offline else initial_settings
+        if args.offline:
+            offline = True
+            settings = _build_settings(offline=True)
+        else:
+            initial_settings = _build_settings(offline=False)
+            offline = bool(initial_settings.offline_mode)
+            settings = _build_settings(offline=True) if offline else initial_settings
         corpus_dir = _resolve_corpus_dir(args.corpus, required=True)
         assert corpus_dir is not None
         index_obj = build_retrieval_index(corpus_dir, settings=settings)
+        if index_obj.chunk_count == 0:
+            raise ValueError(f"no corpus chunks produced under {corpus_dir}")
     except (OSError, ValueError, RuntimeError, ImportError) as exc:
         return _fail_cli(exc, settings=settings)
 
@@ -341,14 +358,24 @@ def _cmd_ask(args: argparse.Namespace) -> int:
     settings: Settings | None = None
     offline = bool(args.offline)
     try:
-        initial_settings = _build_settings(offline=False, provider=args.provider)
-        offline = bool(args.offline or initial_settings.offline_mode)
-        settings = (
-            _build_settings(offline=True, provider=args.provider) if offline else initial_settings
-        )
+        if args.offline:
+            offline = True
+            settings = _build_settings(offline=True, provider=args.provider)
+            policy_hook_enabled = "policy" in settings.post_hooks
+        else:
+            initial_settings = _build_settings(offline=False, provider=args.provider)
+            offline = bool(initial_settings.offline_mode)
+            settings = (
+                _build_settings(offline=True, provider=args.provider)
+                if offline
+                else initial_settings
+            )
+            policy_hook_enabled = (
+                "policy" in initial_settings.post_hooks and "policy" in settings.post_hooks
+            )
         corpus_dir = _resolve_corpus_dir(args.corpus, required=not offline)
         if args.policy is not None:
-            if "policy" not in initial_settings.post_hooks or "policy" not in settings.post_hooks:
+            if not policy_hook_enabled:
                 raise ValueError(
                     "--policy cannot be enforced because 'policy' is not enabled in post_hooks"
                 )
@@ -437,8 +464,9 @@ def _cmd_ask(args: argparse.Namespace) -> int:
 
         try:
             save_trace(trace)
-        except OSError:
-            pass
+        except OSError as exc:
+            detail = _scrub_cli_text(str(exc), settings=settings)
+            print(f"warning: could not save run trace ({detail})", file=sys.stderr)
 
         node_errors = [
             f"{d.outcome}: {d.reason}" for d in trace.decisions if d.kind == "node_error"
@@ -667,7 +695,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     guard_p.add_argument(
         "text",
-        help="Input text to evaluate, or '-' to read from standard input.",
+        help=(
+            "Input text to evaluate, or '-' to read UTF-8 text "
+            "(with or without a BOM) from standard input."
+        ),
     )
     guard_p.add_argument(
         "--policy",

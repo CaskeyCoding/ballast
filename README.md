@@ -282,10 +282,12 @@ ballast guardrail-report                                                     # g
 ```
 
 Live `ballast ask` requires an API key (such as `ANTHROPIC_API_KEY`) and either the `embeddings`
-extra (`python -m pip install "ballast-llm[embeddings]"`) or `EMBEDDER=hashing`, plus
-`--corpus <dir>` when run outside a repository clone. Live runs save traces to `./runs` outside a
-clone (`runs/` inside a clone). Blocked inputs and answers exit with status `0`; scripts that
-branch on blocks should pass `--json` and inspect `"blocked"`.
+extra (`python -m pip install "ballast-llm[embeddings] @ git+https://github.com/CaskeyCoding/ballast"`)
+or `EMBEDDER=hashing`, plus `--corpus <dir>` when run outside a repository clone. Live runs save
+traces to `./runs` outside a clone (`runs/` inside a clone). Pass `-` to `ballast guard -` to read
+piped UTF-8 input (with or without a byte order mark) from standard input. Blocked inputs and
+answers exit with status `0`; scripts that branch on blocks should pass `--json` and inspect
+`"blocked"`.
 
 Makefile targets (from a local clone):
 

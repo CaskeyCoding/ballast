@@ -103,8 +103,10 @@ class SentenceTransformerEmbedder:
             except ImportError as exc:
                 raise ImportError(
                     "sentence-transformers is required for SentenceTransformerEmbedder; "
-                    'install it with: python -m pip install "ballast-llm[embeddings]" '
-                    '(or from the repository root: python -m pip install -e ".[embeddings]"), '
+                    "install it with: python -m pip install "
+                    '"ballast-llm[embeddings] @ git+https://github.com/CaskeyCoding/ballast" '
+                    '(or once published: python -m pip install "ballast-llm[embeddings]", '
+                    'or from the repository root: python -m pip install -e ".[embeddings]"), '
                     "or set EMBEDDER=hashing to run without it"
                 ) from exc
 

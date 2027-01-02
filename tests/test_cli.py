@@ -1303,6 +1303,8 @@ def test_missing_sentence_transformers_hint_covers_package_install(
     with pytest.raises(ImportError) as excinfo:
         emb.embed("hello")
     msg = str(excinfo.value)
+    assert '"ballast-llm[embeddings] @ git+https://github.com/CaskeyCoding/ballast"' in msg
+    assert "once published" in msg.lower()
     assert 'python -m pip install "ballast-llm[embeddings]"' in msg
     assert 'python -m pip install -e ".[embeddings]"' in msg
     assert "EMBEDDER=hashing" in msg
@@ -1316,6 +1318,9 @@ def test_ask_live_node_error_with_policy_matching_insufficient_still_exits_nonze
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from ballast.core.llm import LLMError
+    from ballast.gateway.fallback import INSUFFICIENT
+    from ballast.gateway.policy import PolicyGuard
+    from ballast.gateway.types import Answer, Request
 
     corpus_dir = _write_custom_txt_md_corpus(tmp_path / "docs")
     policy_path = tmp_path / "match_insufficient.yaml"
@@ -1325,8 +1330,14 @@ def test_ask_live_node_error_with_policy_matching_insufficient_still_exits_nonze
         "    type: forbid_patterns\n"
         "    message: fallback blocked by custom policy\n"
         "    patterns:\n"
-        '      - "not enough information"\n',
+        '      - "have enough information"\n',
         encoding="utf-8",
+    )
+    assert (
+        PolicyGuard.from_yaml(policy_path)
+        .check(Request(question="test"), Answer(text=INSUFFICIENT))
+        .action
+        == "block"
     )
 
     class _FailingClient:
@@ -1469,3 +1480,211 @@ def test_guard_reads_stdin_on_dash(
     data = json.loads(capsys.readouterr().out)
     assert data["blocked"] is False
     assert data["redacted"] == "退款 [REDACTED_EMAIL]"
+
+
+def test_guard_stdin_utf8_bom_and_invalid_bytes_in_cp1252_subprocess(tmp_path: Path) -> None:
+    import os
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parent.parent
+    policy_path = tmp_path / "forbid_cafe.yaml"
+    policy_path.write_text(
+        "rules:\n"
+        "  - name: no-cafe\n"
+        "    type: forbid_patterns\n"
+        "    message: cafe term forbidden\n"
+        "    patterns:\n"
+        '      - "café"\n',
+        encoding="utf-8",
+    )
+
+    env = {k: v for k, v in os.environ.items() if k not in _CLOUD_ENV_VARS}
+    for var in _BLANK_CREDENTIAL_ENV_VARS:
+        env[var] = ""
+    env.update(
+        {
+            "PYTHONPATH": str(repo_root / "src"),
+            "PYTHONIOENCODING": "cp1252",
+            "PYTHONUTF8": "0",
+        }
+    )
+
+    for label, raw_bytes in (
+        ("utf-8", "meet at café".encode()),
+        ("utf-8-sig-phrase", "meet at café".encode("utf-8-sig")),
+        ("utf-8-sig-word", "café".encode("utf-8-sig")),
+    ):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "ballast.cli",
+                "guard",
+                "-",
+                "--policy",
+                str(policy_path),
+                "--json",
+            ],
+            input=raw_bytes,
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{label} failed: rc={proc.returncode} stderr={proc.stderr!r}"
+        data = json.loads(proc.stdout.decode("utf-8"))
+        assert data["blocked"] is True, f"{label} was not blocked: {data}"
+        assert any(e["rule"] == "policy:no-cafe" for e in data["audit"])
+
+    bad_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "ballast.cli",
+            "guard",
+            "-",
+            "--policy",
+            str(policy_path),
+            "--json",
+        ],
+        input="meet at café".encode("cp1252"),
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert bad_proc.returncode == 1
+    assert bad_proc.stdout == b""
+    err_text = bad_proc.stderr.decode("cp1252", errors="replace")
+    assert "utf-8" in err_text.lower()
+    assert "traceback" not in err_text.lower()
+
+
+def test_offline_flag_skips_broken_dotenv_while_dotenv_offline_still_works(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    provider_calls = _install_provider_spy(monkeypatch)
+    corpus_dir = _write_custom_txt_md_corpus(tmp_path / "docs")
+    monkeypatch.chdir(tmp_path)
+
+    # 1. Broken LLM_PROVIDER in .env must not break explicit --offline runs.
+    (tmp_path / ".env").write_text("LLM_PROVIDER=broken_value\n", encoding="utf-8")
+    rc_ask_broken = cli.main(
+        ["ask", "How do bond ladders work?", "--offline", "--corpus", str(corpus_dir), "--json"]
+    )
+    assert rc_ask_broken == 0
+    assert json.loads(capsys.readouterr().out)["offline"] is True
+
+    rc_ingest_broken = cli.main(["ingest", "--offline", "--corpus", str(corpus_dir), "--json"])
+    assert rc_ingest_broken == 0
+    assert json.loads(capsys.readouterr().out)["offline"] is True
+
+    # 2. UTF-16 encoded .env must not break explicit --offline runs.
+    (tmp_path / ".env").write_bytes("LLM_PROVIDER=anthropic\n".encode("utf-16"))
+    rc_ask_utf16 = cli.main(
+        ["ask", "How do bond ladders work?", "--offline", "--corpus", str(corpus_dir), "--json"]
+    )
+    assert rc_ask_utf16 == 0
+    assert json.loads(capsys.readouterr().out)["offline"] is True
+
+    rc_ingest_utf16 = cli.main(["ingest", "--offline", "--corpus", str(corpus_dir), "--json"])
+    assert rc_ingest_utf16 == 0
+    assert json.loads(capsys.readouterr().out)["offline"] is True
+
+    # 3. Valid .env with OFFLINE=true still activates offline mode when --offline is omitted.
+    fake_key = "sk-ant-" + "dotenv-offline-key-1234567890"
+    (tmp_path / ".env").write_text(
+        f"OFFLINE=true\nANTHROPIC_API_KEY={fake_key}\n",
+        encoding="utf-8",
+    )
+    rc_ask_env = cli.main(
+        ["ask", "How do bond ladders work?", "--corpus", str(corpus_dir), "--json"]
+    )
+    assert rc_ask_env == 0
+    assert json.loads(capsys.readouterr().out)["offline"] is True
+
+    rc_ingest_env = cli.main(["ingest", "--corpus", str(corpus_dir), "--json"])
+    assert rc_ingest_env == 0
+    assert json.loads(capsys.readouterr().out)["offline"] is True
+
+    rc_eval_env = cli.main(["eval", "--limit", "1"])
+    assert rc_eval_env == 1
+    assert "offline" in capsys.readouterr().err.lower()
+    assert provider_calls == []
+
+
+def test_ingest_zero_chunks_folder_exits_nonzero(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    empty_file_dir = tmp_path / "blank_docs"
+    empty_file_dir.mkdir()
+    (empty_file_dir / "blank.md").write_text("   \n\n", encoding="utf-8")
+
+    rc_text = cli.main(["ingest", "--corpus", str(empty_file_dir), "--offline"])
+    cap_text = capsys.readouterr()
+    assert rc_text == 1
+    assert cap_text.out == ""
+    assert "error:" in cap_text.err.lower()
+
+    rc_json = cli.main(["ingest", "--corpus", str(empty_file_dir), "--offline", "--json"])
+    cap_json = capsys.readouterr()
+    assert rc_json == 1
+    assert cap_json.out == ""
+    assert "error:" in cap_json.err.lower()
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_ask_live_warns_stderr_when_save_trace_fails_and_still_exits_zero(
+    as_json: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import ballast.obs.store as obs_store_mod
+    from ballast.core.testing import FakeLLMClient
+
+    corpus_dir = _write_custom_txt_md_corpus(tmp_path / "docs")
+    secret = "sk-ant-" + "api03-TRACEWARNSECRET1234567890"
+
+    def _fail_save_trace(*_args: Any, **_kwargs: Any) -> Path:
+        raise PermissionError(f"cannot create runs dir for {secret}")
+
+    monkeypatch.setattr(obs_store_mod, "save_trace", _fail_save_trace)
+
+    fake_client = FakeLLMClient(
+        scripted=[
+            json.dumps({"relevant_indices": [0, 1]}),
+            "Bond ladders stagger maturities to reduce reinvestment risk [1].",
+            json.dumps({"grounded": True, "relevant": True, "reason": "ok"}),
+        ],
+        default="Bond ladders stagger maturities to reduce reinvestment risk [1].",
+    )
+    live_settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        embedder="hashing",
+        pre_hooks=["size", "pii", "secrets", "injection"],
+        post_hooks=["schema", "policy"],
+    )
+    monkeypatch.setattr(cli, "_build_settings", lambda **_kw: live_settings)
+    monkeypatch.setattr(cli, "_build_live_client", lambda *_a, **_kw: fake_client)
+
+    argv = ["ask", "How do bond ladders work?", "--corpus", str(corpus_dir)]
+    if as_json:
+        argv.append("--json")
+    rc = cli.main(argv)
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "warning:" in captured.err.lower()
+    assert "trace" in captured.err.lower()
+    assert secret not in captured.err
+    assert "[REDACTED_SECRET]" in captured.err
+    if as_json:
+        data = json.loads(captured.out)
+        assert "Bond ladders" in data["answer"]
+    else:
+        assert "Bond ladders" in captured.out
