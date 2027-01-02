@@ -29,7 +29,12 @@ from collections.abc import Mapping, Sequence
 from typing import TypeGuard, cast
 
 from ballast.core.config import load_thresholds
-from ballast.eval.fingerprint import behavior_fingerprint
+from ballast.eval.fingerprint import (
+    EVAL_CORPUS_DIR_ENV,
+    EVAL_POLICY_PATH_ENV,
+    EVAL_STRICT_FRONTMATTER_ENV,
+    behavior_fingerprint,
+)
 from ballast.eval.ledger import REPO_ROOT, read_history
 from ballast.eval.regression import detect_regressions
 
@@ -347,7 +352,25 @@ def _check_staleness(entry_sha: str) -> int:
 
 
 def _fingerprint_matches(recorded: str) -> bool:
-    return behavior_fingerprint() == recorded
+    has_override = any(
+        os.environ.get(name, "").strip()
+        for name in (
+            EVAL_CORPUS_DIR_ENV,
+            EVAL_STRICT_FRONTMATTER_ENV,
+            EVAL_POLICY_PATH_ENV,
+        )
+    )
+    if not has_override:
+        return behavior_fingerprint() == recorded
+    from ballast.eval import run_cli
+
+    corpus_option, strict_option = run_cli.eval_corpus_from_env()
+    corpus_dir, strict = run_cli.resolve_eval_corpus_options(corpus_option, strict_option)
+    policy_path = run_cli.resolve_eval_policy_options(run_cli.eval_policy_from_env())
+    current = behavior_fingerprint(
+        corpus_dir=corpus_dir, strict_frontmatter=strict, policy_path=policy_path
+    )
+    return current == recorded
 
 
 def _check_entry_staleness(entry: Mapping[str, object]) -> int:

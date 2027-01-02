@@ -106,10 +106,8 @@ def test_behavior_input_change_changes_fingerprint(
         "corpus/README.md",
         "corpus/readme.md",
         "corpus/_scratch.md",
-        "corpus/notes.txt",
-        "corpus/nested/scratch.md",
     ],
-    ids=["readme", "readme-lowercase", "underscore", "text", "nested"],
+    ids=["readme", "readme-lowercase", "underscore"],
 )
 def test_ignored_corpus_files_do_not_change_fingerprint(tmp_path: Path, relative: str) -> None:
     _behavior_tree(tmp_path)

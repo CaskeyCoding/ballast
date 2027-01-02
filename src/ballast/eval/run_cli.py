@@ -9,6 +9,14 @@ and faster for a quick check); subset runs write a results file but do NOT touch
 ledger, since their metrics are not comparable to a full-set baseline. The cache and budget guard
 keep cost bounded.
 
+`BALLAST_EVAL_CORPUS_DIR` optionally selects a corpus root, and `BALLAST_EVAL_STRICT_FRONTMATTER`
+accepts `1`/`true`/`yes` or `0`/`false`/`no` (case-insensitive); empty or unset strict mode uses
+`resolve_strict_frontmatter` (`False` default), matching the loader and index defaults.
+`BALLAST_EVAL_POLICY_PATH` optionally selects a custom policy YAML file for the gateway policy
+hook; empty or unset uses the bundled default policy. The same resolved corpus root, resolved
+strict mode, and policy path feed indexing, chunking, gateway policy hooks, behavior fingerprints,
+and ledger run metadata. Invalid override values fail before settings or client construction.
+
 Each case is appended to `eval/results/*.cases.jsonl` as it finishes. A model, guardrail or judge
 failure is recorded as a failed case and the run continues; the command then exits nonzero.
 """
@@ -16,11 +24,14 @@ failure is recorded as a failed case and the run continues; the command then exi
 from __future__ import annotations
 
 import argparse
+import os
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 
 from ballast.core.cache import CachingClient, ResponseCache
 from ballast.core.config import Settings
+from ballast.core.corpus import resolve_strict_frontmatter
 from ballast.core.cost import CostMeter
 from ballast.core.embed import get_embedder
 from ballast.core.ingest import CORPUS_DIR, build_index, chunk_corpus
@@ -28,6 +39,11 @@ from ballast.core.llm import LLMClient
 from ballast.core.providers import create_client, create_registry
 from ballast.core.store import get_store
 from ballast.core.trace import MeteredClient, Trace
+from ballast.eval.fingerprint import (
+    EVAL_CORPUS_DIR_ENV,
+    EVAL_POLICY_PATH_ENV,
+    EVAL_STRICT_FRONTMATTER_ENV,
+)
 from ballast.eval.ledger import append_entry, git_sha
 from ballast.eval.metrics.faithfulness import faithfulness_score
 from ballast.eval.metrics.relevancy import relevancy_score
@@ -44,9 +60,52 @@ from ballast.eval.runner import (
 from ballast.eval.schema import load_golden
 from ballast.gateway.compose import HookContext, compose_post, compose_pre
 from ballast.gateway.gateway import Gateway
+from ballast.gateway.policy import load_rules
 from ballast.gateway.types import Answer
 from ballast.obs.store import save_trace
 from ballast.rag.pipeline import build_pipeline
+
+
+def resolve_eval_corpus_options(
+    corpus_dir: Path | str | None = None,
+    strict_frontmatter: bool | None = None,
+) -> tuple[Path, bool]:
+    corpus_root = Path(corpus_dir) if corpus_dir is not None else CORPUS_DIR
+    return corpus_root, resolve_strict_frontmatter(corpus_root, strict_frontmatter)
+
+
+def eval_corpus_from_env(
+    environ: Mapping[str, str] | None = None,
+) -> tuple[Path, bool | None]:
+    env = os.environ if environ is None else environ
+    raw_corpus = env.get(EVAL_CORPUS_DIR_ENV, "").strip()
+    corpus_root = Path(raw_corpus) if raw_corpus else CORPUS_DIR
+    raw_strict = env.get(EVAL_STRICT_FRONTMATTER_ENV, "").strip().lower()
+    if not raw_strict:
+        strict = None
+    elif raw_strict in {"1", "true", "yes"}:
+        strict = True
+    elif raw_strict in {"0", "false", "no"}:
+        strict = False
+    else:
+        raise ValueError(
+            f"{EVAL_STRICT_FRONTMATTER_ENV} must be empty, one of 1/true/yes, or one of 0/false/no"
+        )
+    return corpus_root, strict
+
+
+def resolve_eval_policy_options(policy_path: Path | str | None = None) -> Path | None:
+    if policy_path is None:
+        return None
+    target = Path(policy_path).resolve()
+    load_rules(target)
+    return target
+
+
+def eval_policy_from_env(environ: Mapping[str, str] | None = None) -> Path | None:
+    env = os.environ if environ is None else environ
+    raw_policy = env.get(EVAL_POLICY_PATH_ENV, "").strip()
+    return Path(raw_policy) if raw_policy else None
 
 
 def main() -> None:
@@ -56,12 +115,16 @@ def main() -> None:
     parser.add_argument("--category", default=None, help="run only records in this category")
     args = parser.parse_args()
 
+    corpus_option, strict_option = eval_corpus_from_env()
+    corpus_dir, strict = resolve_eval_corpus_options(corpus_option, strict_option)
+    policy_path = resolve_eval_policy_options(eval_policy_from_env())
+
     settings = Settings().model_copy(update={"cache_enabled": False})
     registry = create_registry(settings)
     embedder = get_embedder(settings.embedder, model_name=settings.embed_model, settings=settings)
     store = get_store(settings.vector_store, chroma_dir=settings.chroma_dir)
-    build_index(CORPUS_DIR, embedder, store=store)
-    pairs = [(c.chunk_id, c.text) for c in chunk_corpus(CORPUS_DIR)]
+    build_index(corpus_dir, embedder, store=store, strict_frontmatter=strict)
+    pairs = [(c.chunk_id, c.text) for c in chunk_corpus(corpus_dir, strict_frontmatter=strict)]
     raw = create_client(settings)
     cache = ResponseCache.load(settings.eval_cache_path) if settings.eval_cache else None
     base: LLMClient = CachingClient(raw, cache) if cache else raw
@@ -71,7 +134,7 @@ def main() -> None:
     from ballast.eval.fingerprint import run_metadata
     from ballast.eval.metrics.citation_accuracy import citation_accuracy_score
 
-    ctx = HookContext(base, registry, settings)
+    ctx = HookContext(base, registry, settings, policy_path=policy_path)
     pre = compose_pre(settings.pre_hooks, ctx)
     post = compose_post(settings.post_hooks, ctx)
 
@@ -166,6 +229,9 @@ def main() -> None:
                 settings,
                 registry,
                 cached_replies=base.hits if isinstance(base, CachingClient) else None,
+                corpus_dir=corpus_dir,
+                strict_frontmatter=strict,
+                policy_path=policy_path,
             ),
         )
 
