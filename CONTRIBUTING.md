@@ -75,9 +75,10 @@ code in a folder that holds the private terms file.
 
 1. A read-only, secretless GitHub Actions workflow runs `python scripts/local_ci.py --contributor`
    automatically on every pull request (no private terms file, no paid evaluation and no secrets).
-   First-time contributors may have to wait for a maintainer to approve workflow runs before those
-   checks start on their pull request. The maintainer still reads the whole diff before running
-   any of it locally, in a separate clone that holds no credentials.
+   Checks do not run while a pull request has a merge conflict; once resolved, note that
+   outside contributors may have to wait for a maintainer to approve a run before checks start.
+   The maintainer still reads the whole diff before running any of it locally, in a separate clone
+   that holds no credentials.
 2. The maintainer runs the private leak scan, the full tests with `BALLAST_STRICT_LOCK=1` and the
    versions in `requirements.lock`, and a live model evaluation if the change needs one (see "When a
    live evaluation is needed"). You never need to pay for one. `PUBLISHING.md` has the safe steps for

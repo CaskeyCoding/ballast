@@ -2,7 +2,8 @@
 """Lightweight local secret scan (a gitleaks stand-in with no external dependency).
 
 Scans git-tracked text files for credential patterns and fails with a non-zero exit if any are found.
-Wired into scripts/local_ci.py so a committed key surfaces locally (GitHub Actions is not used here).
+Wired into scripts/local_ci.py so a committed key surfaces locally. Pull request contributor
+checks also run this scanner on GitHub Actions without secrets.
 Test fixtures are allowlisted by their exact synthetic literals (so a real key pasted into a fixture
 file still flags); this scanner's own pattern definitions are allowlisted by path.
 """
