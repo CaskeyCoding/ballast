@@ -1,8 +1,9 @@
 """EVAL-13 local CI gate: thresholds -> exit code. Project 3's "block the merge", run locally.
 
-GitHub Actions is not used here, so `make local-ci` calls this gate. It fails the build when the
-hallucination rate exceeds its ceiling, refusal correctness drops below its floor, or p95 latency
-regresses beyond the allowed fraction versus the previous comparable run. Any case that failed to
+Contributor checks run on GitHub Actions on pull requests, while `make local-ci` runs this gate
+locally as the maintainer gate. It fails the build when the hallucination rate exceeds its ceiling,
+refusal correctness drops below its floor, or p95 latency regresses beyond the allowed fraction
+versus the previous comparable run. Any case that failed to
 run also fails it, and a run with failed cases is never the baseline for a later one.
 
 The current result and its baseline are scoped to the requested provider in ledger order. Explicit

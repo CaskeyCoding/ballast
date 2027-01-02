@@ -114,9 +114,11 @@ Each `run_cli.main()` evaluation creates a brand-new temporary index directory
 `chroma_dir`, and passes it explicitly as `get_store(settings.vector_store, chroma_dir=eval_index_dir)`.
 The run therefore never reads from or writes to a user's persisted Chroma database: stale chunks
 from deleted documents or unrelated folders in a saved `chroma_dir` cannot appear in evaluation
-retrieval, and the user database contents are never modified. The temporary directory is removed in
-`finally` (via `shutil.rmtree(..., ignore_errors=True)`) on normal completion, failed-case exit, and
-exceptions. Because `chroma_dir` is never consulted by evaluation runs, its value remains classified
+retrieval, and the user database contents are never modified. The temporary directory cleanup in
+`finally` (via `shutil.rmtree(..., ignore_errors=True)`) on normal completion, failed-case exit,
+and exceptions is best-effort. On Windows the temporary directory can remain on disk until later,
+after open handles close, and is never read by later runs; user database files are never deleted.
+Because `chroma_dir` is never consulted by evaluation runs, its value remains classified
 `not_answer_affecting` and its reason text in `SETTINGS_CLASSIFICATION` states this directly.
 
 `run_cli.main()` writes the results summary JSON file once, before judge calibration runs, so a

@@ -10,9 +10,10 @@ machines without `make` (this Windows box, for one) it runs directly:
 `--contributor` relaxes or skips the checks that need maintainer-only files or a paid evaluation
 so the gate can pass on a fresh clone. Each relaxed or skipped check is printed.
 
-GitHub Actions is not used on this account; this script is the gate. The eval gate step also
-checks freshness of the newest matching-provider row in eval/history.jsonl: commit count for the
-four historical rows, or behavior fingerprint and settings/models match for schema v2 rows.
+Contributor checks now run on GitHub Actions on pull requests in contributor mode; the maintainer
+gate in this script still runs locally. The eval gate step also checks freshness of the newest
+matching-provider row in eval/history.jsonl: commit count for the four historical rows, or
+behavior fingerprint and settings/models match for schema v2 rows.
 BALLAST_EVAL_GATE_ALLOW_STALE=1 waives staleness only, never metric or settings checks.
 """
 

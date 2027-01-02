@@ -613,13 +613,12 @@ def _cmd_eval(remainder: Sequence[str]) -> int:
         except (OSError, ValueError, RuntimeError, ImportError) as exc:
             return _fail_cli(exc)
 
-        from ballast.core.ingest import CORPUS_DIR
         from ballast.eval.schema import GOLDEN_PATH
 
-        if not GOLDEN_PATH.is_file() or not CORPUS_DIR.is_dir():
+        if not GOLDEN_PATH.is_file():
             return _fail_cli(
-                "ballast eval requires a repository clone containing eval/golden.jsonl and "
-                "corpus/ (it cannot run from a package install alone)"
+                "ballast eval requires a repository clone containing eval/golden.jsonl "
+                "(it cannot run from a package install alone)"
             )
 
     return _invoke_module_main(
