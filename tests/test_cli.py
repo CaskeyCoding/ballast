@@ -1494,7 +1494,8 @@ def test_guard_stdin_utf8_bom_and_invalid_bytes_in_cp1252_subprocess(tmp_path: P
         "    type: forbid_patterns\n"
         "    message: cafe term forbidden\n"
         "    patterns:\n"
-        '      - "café"\n',
+        '      - "^meet at café"\n'
+        '      - "^café"\n',
         encoding="utf-8",
     )
 
@@ -1512,7 +1513,7 @@ def test_guard_stdin_utf8_bom_and_invalid_bytes_in_cp1252_subprocess(tmp_path: P
     for label, raw_bytes in (
         ("utf-8", "meet at café".encode()),
         ("utf-8-sig-phrase", "meet at café".encode("utf-8-sig")),
-        ("utf-8-sig-word", "café".encode("utf-8-sig")),
+        ("utf-8-sig-word", "\ufeffcafé".encode()),
     ):
         proc = subprocess.run(
             [
@@ -1537,6 +1538,34 @@ def test_guard_stdin_utf8_bom_and_invalid_bytes_in_cp1252_subprocess(tmp_path: P
         assert data["blocked"] is True, f"{label} was not blocked: {data}"
         assert any(e["rule"] == "policy:no-cafe" for e in data["audit"])
 
+    bom_unblocked = subprocess.run(
+        [sys.executable, "-m", "ballast.cli", "guard", "-", "--json"],
+        input="\ufeffEmail pat@example.com".encode(),
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert bom_unblocked.returncode == 0, f"bom unblocked failed: stderr={bom_unblocked.stderr!r}"
+    bom_data = json.loads(bom_unblocked.stdout.decode("utf-8"))
+    assert bom_data["blocked"] is False
+    assert bom_data["redacted"] == "Email [REDACTED_EMAIL]"
+
+    empty_proc = subprocess.run(
+        [sys.executable, "-m", "ballast.cli", "guard", "-", "--json"],
+        input=b"",
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert empty_proc.returncode == 0, f"empty stdin failed: stderr={empty_proc.stderr!r}"
+    empty_data = json.loads(empty_proc.stdout.decode("utf-8"))
+    assert empty_data["blocked"] is False
+    assert empty_data["redacted"] == ""
+
     bad_proc = subprocess.run(
         [
             sys.executable,
@@ -1559,6 +1588,51 @@ def test_guard_stdin_utf8_bom_and_invalid_bytes_in_cp1252_subprocess(tmp_path: P
     assert bad_proc.stdout == b""
     err_text = bad_proc.stderr.decode("cp1252", errors="replace")
     assert "utf-8" in err_text.lower()
+    assert "traceback" not in err_text.lower()
+
+
+def test_guard_dash_without_stdin_exits_nonzero_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import os
+    import subprocess
+
+    monkeypatch.setattr(sys, "stdin", None)
+    for argv in (["guard", "-"], ["guard", "-", "--json"]):
+        rc = cli.main(argv)
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert captured.out == ""
+        assert "error:" in captured.err.lower()
+        assert "standard input" in captured.err.lower()
+        assert "traceback" not in captured.err.lower()
+
+    repo_root = Path(__file__).resolve().parent.parent
+    env = {k: v for k, v in os.environ.items() if k not in _CLOUD_ENV_VARS}
+    for var in _BLANK_CREDENTIAL_ENV_VARS:
+        env[var] = ""
+    env["PYTHONPATH"] = str(repo_root / "src")
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.stdin = None; from ballast.cli import main; "
+            "raise SystemExit(main(['guard', '-']))",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 1
+    assert proc.stdout == b""
+    err_text = proc.stderr.decode("utf-8", errors="replace")
+    assert "error:" in err_text.lower()
+    assert "standard input" in err_text.lower()
     assert "traceback" not in err_text.lower()
 
 

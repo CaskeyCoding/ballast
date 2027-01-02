@@ -242,6 +242,8 @@ def _cmd_guard(args: argparse.Namespace) -> int:
                 )
             )
         if args.text == "-":
+            if sys.stdin is None:
+                raise ValueError("standard input is not available for 'ballast guard -'")
             reconfigure = getattr(sys.stdin, "reconfigure", None)
             if callable(reconfigure):
                 reconfigure(encoding="utf-8-sig", errors="strict")
