@@ -6,6 +6,7 @@ import argparse
 import html
 import json
 import math
+import sys
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
@@ -13,7 +14,7 @@ from pathlib import Path
 from statistics import fmean
 from typing import Any
 
-from ballast.obs.store import RUNS_DIR
+from ballast.obs.store import default_runs_dir
 from ballast.obs.usage import load_runs
 
 _BLOCKS = {"block", "blocked"}
@@ -247,13 +248,26 @@ def write_report(runs_dir: Path, out_json: Path, out_html: Path) -> None:
         print(f"skipped {skipped} unusable file{'s' if skipped > 1 else ''} in {runs_dir}")
 
 
+def _reconfigure_stdio() -> None:
+    """Replace unencodable console characters instead of crashing on piped stdout/stderr."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="backslashreplace")
+            except (OSError, ValueError):
+                pass
+
+
 def main() -> None:
+    _reconfigure_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--runs", type=Path, default=RUNS_DIR)
+    parser.add_argument("--runs", type=Path, default=None)
     parser.add_argument("--out-json", type=Path, default=Path("obs/guardrail_report.json"))
     parser.add_argument("--out-html", type=Path, default=Path("obs/dashboard_guardrails.html"))
     args = parser.parse_args()
-    write_report(args.runs, args.out_json, args.out_html)
+    runs_dir = default_runs_dir() if args.runs is None else args.runs
+    write_report(runs_dir, args.out_json, args.out_html)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tomllib
 import warnings
 import zipfile
@@ -23,7 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PYPROJECT = ROOT / "pyproject.toml"
 PUBLISH_WORKFLOW = ROOT / ".github" / "workflows" / "publish-pypi.yml"
 
-_CLOUD_ENV_VARS = (
+_BLANK_CREDENTIAL_ENV_VARS = (
     "ANTHROPIC_API_KEY",
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",
@@ -32,9 +33,15 @@ _CLOUD_ENV_VARS = (
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
     "AWS_PROFILE",
+    "ANTHROPIC_SECRET_ID",
+    "OPENAI_SECRET_ID",
+    "GEMINI_SECRET_ID",
+    "SECRET_ID",
+)
+
+_CLOUD_ENV_VARS = _BLANK_CREDENTIAL_ENV_VARS + (
     "AWS_DEFAULT_REGION",
     "AWS_REGION",
-    "SECRET_ID",
     "OFFLINE",
     "OFFLINE_MODE",
     "OPENAI_REGION",
@@ -73,6 +80,8 @@ _PINNED_USES_RE = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 
 def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in _CLOUD_ENV_VARS}
+    for var in _BLANK_CREDENTIAL_ENV_VARS:
+        env[var] = ""
     env.pop("PYTHONPATH", None)
     if extra:
         env.update(extra)
@@ -180,9 +189,22 @@ def _run_isolated_wheel_python(
 
 def test_pyproject_declares_ballast_llm_cli_and_package_data() -> None:
     data = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
+    assert data["build-system"]["requires"] == ["setuptools>=77"]
+
     project = data["project"]
     assert project["name"] == "ballast-llm"
+    assert project["license"] == "MIT"
+    assert project["license-files"] == ["LICENSE"]
+    assert project["authors"] == [{"name": "CaskeyCoding"}]
+    assert project["urls"] == {
+        "Homepage": "https://github.com/CaskeyCoding/ballast",
+        "Repository": "https://github.com/CaskeyCoding/ballast",
+        "Issues": "https://github.com/CaskeyCoding/ballast/issues",
+    }
     assert project["scripts"]["ballast"] == "ballast.cli:main"
+
+    readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "](LICENSE)" not in readme_text
 
     dev_extras = [dep.lower() for dep in project["optional-dependencies"]["dev"]]
     assert not any(dep.startswith(("setuptools", "wheel")) for dep in dev_extras)
@@ -194,6 +216,42 @@ def test_pyproject_declares_ballast_llm_cli_and_package_data() -> None:
     pkg_data = setuptools_cfg["package-data"]
     assert "py.typed" in pkg_data["ballast"]
     assert "policy.yaml" in pkg_data["ballast.gateway"]
+
+
+def test_package_version_is_0_1_0() -> None:
+    import ballast
+
+    data = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
+    assert data["project"]["version"] == "0.1.0"
+    assert ballast.__version__ == "0.1.0"
+
+
+def test_publish_workflow_requires_matching_version_tag_before_build() -> None:
+    raw_text = PUBLISH_WORKFLOW.read_text(encoding="utf-8")
+    data: dict[str, Any] = yaml.safe_load(raw_text)
+    steps: list[dict[str, Any]] = data["jobs"]["build"]["steps"]
+
+    tag_idx: int | None = None
+    build_idx: int | None = None
+    tag_run = ""
+    for idx, step in enumerate(steps):
+        run_cmd = str(step.get("run", ""))
+        if "GITHUB_REF" in run_cmd and "refs/tags/v" in run_cmd:
+            tag_idx = idx
+            tag_run = run_cmd
+        if "python -m build" in run_cmd:
+            build_idx = idx
+
+    assert tag_idx is not None, "publish workflow is missing a tag-matches-version check step"
+    assert build_idx is not None
+    assert tag_idx < build_idx, "tag-matches-version step must run before build"
+    assert "pyproject.toml" in tag_run
+    assert "refs/tags/v$version" in tag_run
+
+    version = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]["version"]
+    assert f"refs/tags/v{version}" == "refs/tags/v0.1.0"
+    assert f"refs/tags/v{version}" != "refs/heads/main"
+    assert f"refs/tags/v{version}" != "refs/tags/v9.9.9"
 
 
 def test_publish_pypi_workflow_security_structure() -> None:
@@ -261,6 +319,14 @@ def test_built_wheel_contents_and_isolated_cli_smoke(tmp_path: Path) -> None:
         entry_points = zf.read(entry_points_members[0]).decode("utf-8")
         assert "[console_scripts]" in entry_points
         assert "ballast = ballast.cli:main" in entry_points
+
+        metadata_members = [n for n in names if n.endswith(".dist-info/METADATA")]
+        assert len(metadata_members) == 1
+        metadata_text = zf.read(metadata_members[0]).decode("utf-8")
+        assert "License-Expression: MIT" in metadata_text or "License: MIT" in metadata_text
+        assert "Author: CaskeyCoding" in metadata_text
+        assert "Project-URL: Repository, https://github.com/CaskeyCoding/ballast" in metadata_text
+        assert any(n.endswith("/LICENSE") and ".dist-info/" in n for n in names)
 
         leaked = [
             n
@@ -398,6 +464,97 @@ def test_built_wheel_contents_and_isolated_cli_smoke(tmp_path: Path) -> None:
     )
     assert ask_live_missing.returncode == 1
     assert "--corpus" in ask_live_missing.stderr
+
+    # 8. ballast eval outside clone fails with clear clone message (not corpus error)
+    eval_outside = _run_isolated_wheel_python(
+        unpacked,
+        work_dir,
+        "from ballast.cli import main; raise SystemExit(main(['eval', '--limit', '1']))\n",
+    )
+    assert eval_outside.returncode == 1
+    assert "clone" in eval_outside.stderr.lower()
+    assert "no corpus documents found" not in eval_outside.stderr.lower()
+
+    # 9. Live ask outside clone writes trace to ./runs, not into extracted site-packages
+    live_trace_check = _run_isolated_wheel_python(
+        unpacked,
+        work_dir,
+        (
+            "import json\n"
+            "from ballast import cli\n"
+            "from ballast.core.config import Settings\n"
+            "from ballast.core.testing import FakeLLMClient\n"
+            "fake = FakeLLMClient(scripted=[\n"
+            '    json.dumps({"relevant_indices": [0]}),\n'
+            '    "Bond ladders reduce reinvestment risk [1].",\n'
+            '    json.dumps({"grounded": True, "relevant": True, "reason": "ok"}),\n'
+            "])\n"
+            "safe = Settings(_env_file=None, embedder='hashing', "
+            "pre_hooks=['size', 'pii', 'secrets', 'injection'], post_hooks=['schema'])\n"
+            "cli._build_settings = lambda **_kw: safe\n"
+            "cli._build_live_client = lambda *_a, **_kw: fake\n"
+            f"rc = cli.main(['ask', 'Bond ladders?', '--corpus', {str(custom_docs)!r}, '--json'])\n"
+            "raise SystemExit(rc)\n"
+        ),
+    )
+    assert live_trace_check.returncode == 0, live_trace_check.stderr
+    assert list((work_dir / "runs").glob("*.json")), "expected trace under work_dir/runs"
+    assert not (unpacked / "runs").exists()
+    assert not (unpacked.parent / "runs").exists()
+
+
+def test_built_sdist_omits_tests_and_includes_package_files(tmp_path: Path) -> None:
+    _require_wheel_build_tools()
+
+    clean_src = _copy_clean_source(ROOT, tmp_path / "clean_sdist_src")
+    sdist_dir = tmp_path / "sdist_out"
+    sdist_dir.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from setuptools import build_meta\n"
+                f"print(build_meta.build_sdist({str(sdist_dir)!r}))\n"
+            ),
+        ],
+        cwd=clean_src,
+        env=_clean_env(),
+        capture_output=True,
+        text=True,
+        timeout=_wheel_timeout_seconds(),
+        check=False,
+    )
+    assert proc.returncode == 0, f"sdist build failed:\n{proc.stdout}\n{proc.stderr}"
+    sdists = list(sdist_dir.glob("ballast_llm-*.tar.gz"))
+    assert len(sdists) == 1, f"expected one sdist, found {sdists}"
+
+    with tarfile.open(sdists[0], "r:gz") as tf:
+        rel_names = {
+            "/".join(Path(member.name).parts[1:])
+            for member in tf.getmembers()
+            if len(Path(member.name).parts) > 1
+        }
+
+    for required in (
+        "LICENSE",
+        "README.md",
+        "pyproject.toml",
+        "src/ballast/cli.py",
+        "src/ballast/py.typed",
+        "src/ballast/gateway/policy.yaml",
+    ):
+        assert required in rel_names, f"missing {required} from sdist"
+
+    leaked = sorted(
+        n
+        for n in rel_names
+        if n.startswith(_FORBIDDEN_WHEEL_PREFIXES)
+        or ".leak_scan_terms" in n
+        or Path(n).name == ".env"
+        or Path(n).name.startswith(".env.")
+    )
+    assert not leaked, f"sdist leaked forbidden files: {leaked}"
 
 
 def test_clean_copy_build_never_leaks_stale_build_directory(tmp_path: Path) -> None:

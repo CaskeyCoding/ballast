@@ -48,6 +48,17 @@ _SECRET_ENV_VARS: tuple[str, ...] = (
 _BEARER_TOKEN_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}")
 
 
+def _reconfigure_stdio() -> None:
+    """Ensure piped/redirected output replaces unencodable characters instead of crashing."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="backslashreplace")
+            except (OSError, ValueError):
+                pass
+
+
 def _scrub_cli_text(text: str, settings: Settings | None = None) -> str:
     """Redact configured secrets, bearer tokens, and known credential/PII patterns."""
     from ballast.core.redact import redact
@@ -186,12 +197,26 @@ def _build_offline_provenance(
     return envelope.to_dict()
 
 
-def _policy_post_hook(policy_path: Path, *, allow_uncited: bool = False) -> PolicyGuard:
+def _policy_post_hook(
+    policy_path: Path,
+    *,
+    allow_uncited: bool = False,
+    require_effective_rules: bool = False,
+) -> PolicyGuard:
     from ballast.gateway.policy import PolicyGuard, load_rules
 
     rules = load_rules(policy_path)
+    if not rules:
+        raise ValueError(
+            f"policy file ({policy_path}) defines no rules; CLI --policy requires at least one rule"
+        )
     if allow_uncited:
         rules = [rule for rule in rules if rule.type != "require_citation"]
+        if require_effective_rules and not rules:
+            raise ValueError(
+                f"policy file ({policy_path}) contains only require_citation rules, which do not "
+                "apply to ballast guard; add a content rule or use ballast ask"
+            )
     return PolicyGuard(rules)
 
 
@@ -209,7 +234,14 @@ def _cmd_guard(args: argparse.Namespace) -> int:
         settings = _build_settings(offline=True)
         policy_hooks: list[PostHook] = []
         if args.policy is not None:
-            policy_hooks.append(_policy_post_hook(args.policy, allow_uncited=True))
+            policy_hooks.append(
+                _policy_post_hook(
+                    args.policy,
+                    allow_uncited=True,
+                    require_effective_rules=True,
+                )
+            )
+        input_text = sys.stdin.read() if args.text == "-" else args.text
     except (OSError, ValueError, RuntimeError, ImportError) as exc:
         return _fail_cli(exc, settings=settings)
 
@@ -231,7 +263,7 @@ def _cmd_guard(args: argparse.Namespace) -> int:
         post_hooks=policy_hooks,
         trace=trace,
     )
-    response = gateway.process(args.text)
+    response = gateway.process(input_text)
     redacted = "" if response.blocked else (seen_text[-1] if seen_text else response.answer.text)
     audit = _audit_to_dicts(response.audit)
 
@@ -264,7 +296,9 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
 
     settings: Settings | None = None
     try:
-        settings = _build_settings(offline=args.offline)
+        initial_settings = _build_settings(offline=False)
+        offline = bool(args.offline or initial_settings.offline_mode)
+        settings = _build_settings(offline=True) if offline else initial_settings
         corpus_dir = _resolve_corpus_dir(args.corpus, required=True)
         assert corpus_dir is not None
         index_obj = build_retrieval_index(corpus_dir, settings=settings)
@@ -278,7 +312,7 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
         "fingerprint": index_obj.fingerprint,
         "embedder": settings.embedder,
         "vector_store": settings.vector_store,
-        "offline": bool(args.offline),
+        "offline": offline,
     }
     if args.as_json:
         print(json.dumps(summary, indent=2))
@@ -305,17 +339,31 @@ def _cmd_ask(args: argparse.Namespace) -> int:
     from ballast.obs.store import save_trace
 
     settings: Settings | None = None
+    offline = bool(args.offline)
     try:
-        settings = _build_settings(offline=args.offline, provider=args.provider)
-        corpus_dir = _resolve_corpus_dir(args.corpus, required=not args.offline)
+        initial_settings = _build_settings(offline=False, provider=args.provider)
+        offline = bool(args.offline or initial_settings.offline_mode)
+        settings = (
+            _build_settings(offline=True, provider=args.provider) if offline else initial_settings
+        )
+        corpus_dir = _resolve_corpus_dir(args.corpus, required=not offline)
         if args.policy is not None:
-            load_rules(args.policy)
+            if "policy" not in initial_settings.post_hooks or "policy" not in settings.post_hooks:
+                raise ValueError(
+                    "--policy cannot be enforced because 'policy' is not enabled in post_hooks"
+                )
+            rules = load_rules(args.policy)
+            if not rules:
+                raise ValueError(
+                    f"policy file ({args.policy}) defines no rules; "
+                    "CLI --policy requires at least one rule"
+                )
     except (OSError, ValueError, RuntimeError, ImportError) as exc:
         return _fail_cli(exc, settings=settings)
 
     trace = Trace(run_id=uuid.uuid4().hex[:8])
 
-    if args.offline:
+    if offline:
         ctx = HookContext(FakeLLMClient(default=""), ModelRegistry(), settings)
         post_hooks: list[PostHook] = []
         if args.policy is not None:
@@ -392,19 +440,18 @@ def _cmd_ask(args: argparse.Namespace) -> int:
         except OSError:
             pass
 
-        if response.answer.text.strip() == INSUFFICIENT:
-            node_errors = [
-                f"{d.outcome}: {d.reason}" for d in trace.decisions if d.kind == "node_error"
-            ]
-            if node_errors:
-                return _fail_cli(
-                    RuntimeError(f"a model call failed ({'; '.join(node_errors)})"),
-                    settings=settings,
-                )
+        node_errors = [
+            f"{d.outcome}: {d.reason}" for d in trace.decisions if d.kind == "node_error"
+        ]
+        if node_errors and (response.blocked or response.answer.text.strip() == INSUFFICIENT):
+            return _fail_cli(
+                RuntimeError(f"a model call failed ({'; '.join(node_errors)})"),
+                settings=settings,
+            )
 
     provenance: dict[str, Any] | None = None
     if args.provenance:
-        if args.offline:
+        if offline:
             provenance = _build_offline_provenance(response, run_id=trace.run_id)
         elif response.provenance is not None:
             provenance = response.provenance.to_dict()
@@ -415,7 +462,7 @@ def _cmd_ask(args: argparse.Namespace) -> int:
             "answer": response.answer.text,
             "citations": response.answer.citations,
             "blocked": response.blocked,
-            "offline": bool(args.offline),
+            "offline": offline,
             "audit": _audit_to_dicts(response.audit),
             "totals": {
                 "cost_usd": trace.total_cost_usd,
@@ -440,7 +487,8 @@ def _cmd_ask(args: argparse.Namespace) -> int:
     print("\nAnswer:\n" + response.answer.text)
 
     if response.answer.citations:
-        print("\nSources:")
+        heading = "Nearest documents:" if offline else "Sources:"
+        print(f"\n{heading}")
         seen: set[str] = set()
         for c in response.answer.citations:
             chunk_id = c.get("chunk_id", "")
@@ -453,7 +501,7 @@ def _cmd_ask(args: argparse.Namespace) -> int:
         print("\nProvenance:\n" + json.dumps(provenance, indent=2))
 
     print(
-        f"\n[blocked={response.blocked} · offline={args.offline} · "
+        f"\n[blocked={response.blocked} · offline={offline} · "
         f"cost ${trace.total_cost_usd:.5f} · {trace.total_tokens} tokens · "
         f"{trace.total_latency_s:.2f}s]"
     )
@@ -518,6 +566,32 @@ def _invoke_module_main(
 
 
 def _cmd_eval(remainder: Sequence[str]) -> int:
+    if "-h" not in remainder and "--help" not in remainder:
+        if "--offline" in remainder:
+            return _fail_cli(
+                "ballast eval requires a live LLM provider and cannot run in offline mode "
+                "(omit --offline and unset OFFLINE / OFFLINE_MODE)"
+            )
+        try:
+            from ballast.core.config import Settings
+
+            if Settings().offline_mode:
+                return _fail_cli(
+                    "ballast eval requires a live LLM provider and cannot run when OFFLINE=true "
+                    "(unset OFFLINE / OFFLINE_MODE)"
+                )
+        except (OSError, ValueError, RuntimeError, ImportError) as exc:
+            return _fail_cli(exc)
+
+        from ballast.core.ingest import CORPUS_DIR
+        from ballast.eval.schema import GOLDEN_PATH
+
+        if not GOLDEN_PATH.is_file() or not CORPUS_DIR.is_dir():
+            return _fail_cli(
+                "ballast eval requires a repository clone containing eval/golden.jsonl and "
+                "corpus/ (it cannot run from a package install alone)"
+            )
+
     return _invoke_module_main(
         "ballast.eval.run_cli",
         prog="ballast eval",
@@ -547,7 +621,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command")
 
-    ask_p = sub.add_parser("ask", help="Ask the gateway-wrapped RAG pipeline a question.")
+    ask_p = sub.add_parser(
+        "ask",
+        help=(
+            "Ask the gateway-wrapped RAG pipeline a question "
+            "(a blocked message exits 0; inspect 'blocked' in --json output)."
+        ),
+    )
     ask_p.add_argument("question", help="The question to ask.")
     ask_p.add_argument(
         "--offline",
@@ -555,7 +635,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run keyless offline guardrails and hashing retrieval without LLM API calls.",
     )
     ask_p.add_argument("--corpus", type=Path, default=None, help="Path to a corpus directory.")
-    ask_p.add_argument("--policy", type=Path, default=None, help="Path to a policy YAML file.")
+    ask_p.add_argument(
+        "--policy",
+        type=Path,
+        default=None,
+        help=(
+            "Path to a policy YAML file (replaces all default policy rules; "
+            "requires at least one rule)."
+        ),
+    )
     ask_p.add_argument(
         "--provider",
         default=None,
@@ -569,20 +657,36 @@ def build_parser() -> argparse.ArgumentParser:
     ask_p.add_argument("--show-trace", action="store_true", help="Include the full run trace.")
     ask_p.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output.")
 
-    guard_p = sub.add_parser("guard", help="Run offline input/policy guardrails on text.")
-    guard_p.add_argument("text", help="Input text to evaluate.")
+    guard_p = sub.add_parser(
+        "guard",
+        help=(
+            "Run offline PII, secret, and prompt-injection checks on text "
+            "(add --policy for your own content rules; a blocked message exits 0, "
+            "so scripts should read 'blocked' from --json)."
+        ),
+    )
+    guard_p.add_argument(
+        "text",
+        help="Input text to evaluate, or '-' to read from standard input.",
+    )
     guard_p.add_argument(
         "--policy",
         type=Path,
         default=None,
         help=(
             "Path to a policy YAML file (checks input text against content rules, "
-            "excluding require_citation which applies to ballast ask answers)."
+            "excluding require_citation; requires at least one content rule)."
         ),
     )
     guard_p.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output.")
 
-    ingest_p = sub.add_parser("ingest", help="Chunk, embed, and index a corpus directory.")
+    ingest_p = sub.add_parser(
+        "ingest",
+        help=(
+            "Check that a document folder loads, chunks, and indexes cleanly "
+            "(does not pre-build ballast ask's store)."
+        ),
+    )
     ingest_p.add_argument("--corpus", type=Path, default=None, help="Path to a corpus directory.")
     ingest_p.add_argument(
         "--offline",
@@ -594,7 +698,10 @@ def build_parser() -> argparse.ArgumentParser:
     eval_p = sub.add_parser(
         "eval",
         add_help=False,
-        help="Delegate to `ballast.eval.run_cli`.",
+        help=(
+            "Delegate to `ballast.eval.run_cli` "
+            "(requires a repository clone and a live provider)."
+        ),
     )
     eval_p.add_argument("args", nargs=argparse.REMAINDER)
 
@@ -609,6 +716,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    _reconfigure_stdio()
     parser = build_parser()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if not raw_argv:

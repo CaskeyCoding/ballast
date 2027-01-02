@@ -1,0 +1,13 @@
+include LICENSE README.md pyproject.toml
+recursive-include src/ballast *.py *.yaml py.typed
+prune tests
+prune eval
+prune corpus
+prune scripts
+prune specs
+prune docs
+prune examples
+prune proposals
+prune .github
+prune .githooks
+global-exclude *.pyc __pycache__ .DS_Store .env .env.* .leak_scan_terms

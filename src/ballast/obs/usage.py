@@ -8,12 +8,13 @@ not node-tagged, so cost is attributed by model; the node view shows activity co
 from __future__ import annotations
 
 import json
+import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ballast.obs.store import RUNS_DIR
+from ballast.obs.store import default_runs_dir
 
 
 @dataclass
@@ -24,11 +25,12 @@ class Usage:
     by_node: dict[str, int] = field(default_factory=dict)
 
 
-def load_runs(runs_dir: Path = RUNS_DIR) -> list[dict[str, Any]]:
-    if not runs_dir.exists():
+def load_runs(runs_dir: Path | None = None) -> list[dict[str, Any]]:
+    target = default_runs_dir() if runs_dir is None else runs_dir
+    if not target.exists():
         return []
     out: list[dict[str, Any]] = []
-    for path in sorted(runs_dir.glob("*.json")):
+    for path in sorted(target.glob("*.json")):
         try:
             out.append(json.loads(path.read_text(encoding="utf-8")))
         except (ValueError, OSError):  # not JSON, or not UTF-8
@@ -59,9 +61,21 @@ def aggregate_usage(traces: list[dict[str, Any]]) -> Usage:
     return usage
 
 
+def _reconfigure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="backslashreplace")
+            except (OSError, ValueError):
+                pass
+
+
 def main() -> None:
-    usage = aggregate_usage(load_runs())
-    print(f"runs aggregated from {RUNS_DIR}")
+    _reconfigure_stdio()
+    runs_dir = default_runs_dir()
+    usage = aggregate_usage(load_runs(runs_dir))
+    print(f"runs aggregated from {runs_dir}")
     print(f"total: ${usage.total_cost_usd:.5f}  {usage.total_tokens} tokens")
     print("by model:")
     for model, m in sorted(usage.by_model.items()):

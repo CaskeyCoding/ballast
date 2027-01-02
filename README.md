@@ -1,7 +1,7 @@
 # Ballast
 
 [![Release](https://img.shields.io/github/v/release/CaskeyCoding/ballast)](https://github.com/CaskeyCoding/ballast/releases)
-[![License: MIT](https://img.shields.io/github/license/CaskeyCoding/ballast)](LICENSE)
+[![License: MIT](https://img.shields.io/github/license/CaskeyCoding/ballast)](https://github.com/CaskeyCoding/ballast/blob/main/LICENSE)
 [![Listed in ToolIndex](https://toolindex.org/badges/ballast.svg)](https://toolindex.org/tools/ballast/)
 
 Ground, guard, and grade your LLM apps so they do not capsize into hallucination.
@@ -273,13 +273,19 @@ Installing the package provides the unified `ballast` CLI:
 
 ```bash
 ballast --version                                                            # print installed Ballast version
-ballast guard "Reply to pat@example.com about bonds"                         # keyless offline PII/secret/injection/policy check
-ballast ingest --corpus my_docs --offline                                    # chunk, embed, and index a corpus directory
+ballast guard "Reply to pat@example.com about bonds"                         # offline PII, secret, and prompt-injection check (add --policy for your own content rules)
+ballast ingest --corpus my_docs --offline                                    # check that a document folder loads, chunks, and indexes cleanly
 ballast ask "Why does diversification reduce risk?" --offline --provenance   # offline guardrails, local retrieval, and provenance
 ballast ask "Why does diversification reduce risk?" --corpus my_docs --provenance  # full gateway + RAG ask
-ballast eval --limit 5                                                       # run the golden-set eval CLI
+ballast eval --limit 5                                                       # run the golden-set eval CLI (requires a repository clone)
 ballast guardrail-report                                                     # generate guardrail JSON + HTML analytics
 ```
+
+Live `ballast ask` requires an API key (such as `ANTHROPIC_API_KEY`) and either the `embeddings`
+extra (`python -m pip install "ballast-llm[embeddings]"`) or `EMBEDDER=hashing`, plus
+`--corpus <dir>` when run outside a repository clone. Live runs save traces to `./runs` outside a
+clone (`runs/` inside a clone). Blocked inputs and answers exit with status `0`; scripts that
+branch on blocks should pass `--json` and inspect `"blocked"`.
 
 Makefile targets (from a local clone):
 
@@ -344,6 +350,8 @@ published: 2025-01-01
 
 Refunds take five working days.
 ```
+
+A gateway reads your documents once, when you build it. If you add, edit or delete a file later, build a new gateway (and a new index, if you passed `retrieval_index`) to pick up the change.
 
 An empty or missing folder raises `ValueError: no corpus documents found under my_docs`. With
 `VECTOR_STORE=chroma`, several folders can share one `CHROMA_DIR`: each keeps its own documents.
@@ -452,7 +460,7 @@ Read the [Ballast walkthrough guide](https://caskeycoding.com/guides/ballast) an
 
 ## License
 
-MIT for the source code (see `LICENSE`). The knowledge-base documents under
+MIT for the source code (see [LICENSE](https://github.com/CaskeyCoding/ballast/blob/main/LICENSE)). The knowledge-base documents under
 `corpus/` carry their own per-file provenance and license in frontmatter: most
 are U.S. federal government works in the public domain (17 U.S.C. 105), and
 the methodology notes are the repository author's own original educational

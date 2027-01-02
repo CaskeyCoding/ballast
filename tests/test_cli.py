@@ -16,7 +16,7 @@ from ballast.core.config import Settings
 from ballast.core.epistemic import EpistemicGrade
 from ballast.gateway.types import ProvenanceEnvelope
 
-_CLOUD_ENV_VARS = (
+_BLANK_CREDENTIAL_ENV_VARS = (
     "ANTHROPIC_API_KEY",
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",
@@ -25,19 +25,39 @@ _CLOUD_ENV_VARS = (
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
     "AWS_PROFILE",
+    "ANTHROPIC_SECRET_ID",
+    "OPENAI_SECRET_ID",
+    "GEMINI_SECRET_ID",
+    "SECRET_ID",
+)
+
+_UNSET_ENV_VARS = (
     "AWS_DEFAULT_REGION",
     "AWS_REGION",
-    "SECRET_ID",
     "OFFLINE",
     "OFFLINE_MODE",
     "OPENAI_REGION",
+    "POST_HOOKS",
+    "PRE_HOOKS",
+    "VECTOR_STORE",
+    "CHROMA_DIR",
+    "EMBEDDER",
+    "CREDENTIAL_SOURCE",
+    "LLM_PROVIDER",
 )
+
+_CLOUD_ENV_VARS = _BLANK_CREDENTIAL_ENV_VARS + _UNSET_ENV_VARS
 
 
 @pytest.fixture(autouse=True)
-def _strip_cloud_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    for var in _CLOUD_ENV_VARS:
+def _strip_cloud_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import ballast.obs.store as obs_store_mod
+
+    for var in _BLANK_CREDENTIAL_ENV_VARS:
+        monkeypatch.setenv(var, "")
+    for var in _UNSET_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(obs_store_mod, "RUNS_DIR", tmp_path / "_test_runs")
 
 
 def _write_mini_corpus(corpus_dir: Path) -> Path:
@@ -824,6 +844,16 @@ def test_eval_without_api_key_exits_nonzero_without_traceback(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    import socket
+
+    import ballast.core.providers as providers_mod
+
+    def _forbid_live(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("unexpected live client or network call")
+
+    monkeypatch.setattr(providers_mod, "ClaudeClient", _forbid_live)
+    monkeypatch.setattr(providers_mod, "OpenAIClient", _forbid_live)
+    monkeypatch.setattr(socket.socket, "connect", _forbid_live)
     monkeypatch.setenv("CREDENTIAL_SOURCE", "env_only")
     monkeypatch.setenv("EMBEDDER", "hashing")
     rc = cli.main(["eval", "--limit", "1"])
@@ -881,3 +911,561 @@ def test_delegated_subcommands_and_guard_handle_oserror_cleanly(
     assert rc_guard == 1
     assert "error:" in cap_guard.err
     assert "Traceback" not in cap_guard.err
+
+
+def test_empty_rules_policy_rejected_across_cli_commands(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    provider_calls = _install_provider_spy(monkeypatch)
+    empty_policy = tmp_path / "empty_rules.yaml"
+    empty_policy.write_text("rules: []\n", encoding="utf-8")
+    corpus_dir = _write_custom_txt_md_corpus(tmp_path / "docs")
+
+    rc_guard = cli.main(["guard", "hello", "--policy", str(empty_policy)])
+    assert rc_guard == 1
+    assert "error:" in capsys.readouterr().err
+
+    rc_ask_offline = cli.main(
+        [
+            "ask",
+            "How do bond ladders work?",
+            "--offline",
+            "--corpus",
+            str(corpus_dir),
+            "--policy",
+            str(empty_policy),
+        ]
+    )
+    assert rc_ask_offline == 1
+    assert "error:" in capsys.readouterr().err
+
+    rc_ask_live = cli.main(
+        [
+            "ask",
+            "How do bond ladders work?",
+            "--corpus",
+            str(corpus_dir),
+            "--policy",
+            str(empty_policy),
+        ]
+    )
+    assert rc_ask_live == 1
+    assert "error:" in capsys.readouterr().err
+    assert provider_calls == []
+
+
+def test_citation_only_policy_rejected_on_guard_allowed_on_offline_ask(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cite_only = tmp_path / "cite_only.yaml"
+    cite_only.write_text(
+        "rules:\n"
+        "  - name: always-cite\n"
+        "    type: require_citation\n"
+        "    message: answers must cite their sources\n",
+        encoding="utf-8",
+    )
+    corpus_dir = _write_custom_txt_md_corpus(tmp_path / "docs")
+
+    rc_guard = cli.main(["guard", "hello", "--policy", str(cite_only)])
+    assert rc_guard == 1
+    assert "error:" in capsys.readouterr().err
+
+    rc_offline = cli.main(
+        [
+            "ask",
+            "How do bond ladders work?",
+            "--offline",
+            "--corpus",
+            str(corpus_dir),
+            "--policy",
+            str(cite_only),
+            "--json",
+        ]
+    )
+    assert rc_offline == 0
+    assert json.loads(capsys.readouterr().out)["blocked"] is False
+
+
+def test_ask_rejects_policy_flag_when_policy_hook_disabled_in_post_hooks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    provider_calls = _install_provider_spy(monkeypatch)
+    policy_path = _write_custom_policy(tmp_path / "policy.yaml")
+    corpus_dir = _write_custom_txt_md_corpus(tmp_path / "docs")
+
+    monkeypatch.setenv("POST_HOOKS", '["schema"]')
+    rc_live = cli.main(
+        [
+            "ask",
+            "How do bond ladders work?",
+            "--corpus",
+            str(corpus_dir),
+            "--policy",
+            str(policy_path),
+        ]
+    )
+    assert rc_live == 1
+    assert "post_hooks" in capsys.readouterr().err.lower()
+
+    rc_offline = cli.main(
+        [
+            "ask",
+            "How do bond ladders work?",
+            "--offline",
+            "--corpus",
+            str(corpus_dir),
+            "--policy",
+            str(policy_path),
+        ]
+    )
+    assert rc_offline == 1
+    assert "post_hooks" in capsys.readouterr().err.lower()
+    assert provider_calls == []
+
+
+def test_ask_policy_help_states_replaces_default_rules(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["ask", "--help"])
+    assert excinfo.value.code == 0
+    help_text = capsys.readouterr().out.lower()
+    assert "replaces" in help_text
+    assert "default" in help_text
+
+
+def test_offline_env_var_matches_offline_flag_for_ask_and_ingest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    provider_calls = _install_provider_spy(monkeypatch)
+    corpus_dir = _write_custom_txt_md_corpus(tmp_path / "docs")
+    chroma_dir = tmp_path / "chroma_off"
+
+    monkeypatch.setenv("OFFLINE", "true")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-" + "fake-key-for-offline-env-test-12345")
+    monkeypatch.setenv("VECTOR_STORE", "chroma")
+    monkeypatch.setenv("CHROMA_DIR", str(chroma_dir))
+
+    rc_ask = cli.main(
+        [
+            "ask",
+            "How do bond ladders reduce reinvestment risk?",
+            "--corpus",
+            str(corpus_dir),
+            "--provenance",
+            "--json",
+        ]
+    )
+    assert rc_ask == 0
+    ask_data = json.loads(capsys.readouterr().out)
+    assert ask_data["offline"] is True
+    assert ask_data["blocked"] is False
+    assert ask_data["provenance"]["grade"] == "abstained"
+    assert "live_llm_provider" in ask_data["provenance"]["missing_axes"]
+    assert not chroma_dir.exists()
+
+    monkeypatch.setenv("VECTOR_STORE", "memory")
+    rc_ingest = cli.main(["ingest", "--corpus", str(corpus_dir), "--json"])
+    assert rc_ingest == 0
+    ingest_data = json.loads(capsys.readouterr().out)
+    assert ingest_data["offline"] is True
+    assert ingest_data["embedder"] == "hashing"
+    assert provider_calls == []
+
+
+def test_eval_refuses_offline_mode_via_env_and_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import ballast.eval.run_cli as eval_cli_mod
+
+    provider_calls = _install_provider_spy(monkeypatch)
+    monkeypatch.setattr(
+        eval_cli_mod,
+        "create_client",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("eval called provider in offline")),
+    )
+    monkeypatch.setattr(
+        eval_cli_mod,
+        "write_results",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("eval wrote results in offline")),
+    )
+
+    rc_flag = cli.main(["eval", "--offline", "--limit", "1"])
+    cap_flag = capsys.readouterr()
+    assert rc_flag == 1
+    assert "offline" in cap_flag.err.lower()
+
+    monkeypatch.setenv("OFFLINE", "true")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-" + "fake-key-for-eval-offline-test-12345")
+    rc_env = cli.main(["eval", "--limit", "1"])
+    cap_env = capsys.readouterr()
+    assert rc_env == 1
+    assert "offline" in cap_env.err.lower()
+
+    monkeypatch.setattr(sys, "argv", ["run_cli", "--limit", "1"])
+    with pytest.raises(SystemExit) as direct_exc:
+        eval_cli_mod.main()
+    assert direct_exc.value.code == 1
+    assert "offline" in capsys.readouterr().err.lower()
+    assert provider_calls == []
+
+
+def test_module_rag_ask_honors_offline_env_without_provider_calls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import ballast.rag.ask as rag_ask_mod
+
+    provider_calls = _install_provider_spy(monkeypatch)
+    monkeypatch.setattr(
+        rag_ask_mod,
+        "create_client",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("rag.ask called provider offline")),
+    )
+    chroma_dir = tmp_path / "rag_ask_chroma"
+    monkeypatch.setenv("OFFLINE", "true")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-" + "fake-key-for-rag-ask-offline-12345")
+    monkeypatch.setenv("VECTOR_STORE", "chroma")
+    monkeypatch.setenv("CHROMA_DIR", str(chroma_dir))
+
+    ok = rag_ask_mod.run("Why does diversification reduce risk?")
+    out = capsys.readouterr().out
+    assert ok is True
+    assert "offline" in out.lower()
+    assert not chroma_dir.exists()
+    assert provider_calls == []
+
+
+def test_planted_dotenv_cannot_reach_provider_during_eval_nokey_test(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import socket
+
+    import ballast.core.providers as providers_mod
+
+    fake_anth = "sk-ant-" + "made-up-dotenv-key-1234567890"
+    fake_oai = "sk-proj-" + "made-up-dotenv-key-1234567890"
+    (tmp_path / ".env").write_text(
+        f"ANTHROPIC_API_KEY={fake_anth}\nOPENAI_API_KEY={fake_oai}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CREDENTIAL_SOURCE", "env_only")
+    monkeypatch.setenv("EMBEDDER", "hashing")
+
+    def _blocked_provider(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("blocked provider/network call")
+
+    monkeypatch.setattr(providers_mod, "ClaudeClient", _blocked_provider)
+    monkeypatch.setattr(providers_mod, "OpenAIClient", _blocked_provider)
+    monkeypatch.setattr(socket.socket, "connect", _blocked_provider)
+
+    rc = cli.main(["eval", "--limit", "1"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "no api key configured" in captured.err.lower()
+    assert fake_anth not in captured.err
+    assert fake_oai not in captured.err
+
+
+def test_cp1252_piped_non_ascii_output_does_not_crash(tmp_path: Path) -> None:
+    import os
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parent.parent
+    docs_dir = tmp_path / "dócs 日本"
+    docs_dir.mkdir(parents=True)
+    (docs_dir / "notes.txt").write_text(
+        "Refunds take five working days \u2192 see policy.\n",
+        encoding="utf-8",
+    )
+
+    env = {k: v for k, v in os.environ.items() if k not in _CLOUD_ENV_VARS}
+    for var in _BLANK_CREDENTIAL_ENV_VARS:
+        env[var] = ""
+    env.update(
+        {
+            "PYTHONPATH": str(repo_root / "src"),
+            "PYTHONIOENCODING": "cp1252",
+            "PYTHONUTF8": "0",
+        }
+    )
+
+    for argv in (
+        ["-m", "ballast.cli", "guard", "退款"],
+        ["-m", "ballast.cli", "ask", "退款?", "--offline", "--corpus", str(docs_dir)],
+        ["-m", "ballast.cli", "ingest", "--offline", "--corpus", str(docs_dir)],
+        ["-m", "ballast.rag.ask", "退款?"],
+    ):
+        run_env = dict(env)
+        if argv[1] == "ballast.rag.ask":
+            run_env["OFFLINE"] = "true"
+        proc = subprocess.run(
+            [sys.executable, *argv],
+            cwd=tmp_path,
+            env=run_env,
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+        assert proc.returncode == 0, (
+            f"cp1252 piped command failed {argv}: rc={proc.returncode}\n"
+            f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
+        )
+
+    # Live ask with arrow character in answer (isolated runs dir)
+    runs_dir = tmp_path / "live_runs"
+    live_script = (
+        "import json\n"
+        "from pathlib import Path\n"
+        "import ballast.obs.store as store_mod\n"
+        "from ballast import cli\n"
+        "from ballast.core.config import Settings\n"
+        "from ballast.core.testing import FakeLLMClient\n"
+        f"store_mod.RUNS_DIR = Path({str(runs_dir)!r})\n"
+        "fake = FakeLLMClient(scripted=[\n"
+        '    json.dumps({"relevant_indices": [0]}),\n'
+        '    "Refunds take five days \\u2192 credited to card [1].",\n'
+        '    json.dumps({"grounded": True, "relevant": True, "reason": "ok"}),\n'
+        "])\n"
+        "safe = Settings(_env_file=None, embedder='hashing', "
+        "pre_hooks=['size','pii','secrets','injection'], post_hooks=['schema'])\n"
+        "cli._build_settings = lambda **_kw: safe\n"
+        "cli._build_live_client = lambda *_a, **_kw: fake\n"
+        f"rc = cli.main(['ask', 'Refunds?', '--corpus', {str(docs_dir)!r}])\n"
+        "raise SystemExit(rc)\n"
+    )
+    proc_live = subprocess.run(
+        [sys.executable, "-c", live_script],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc_live.returncode == 0, f"live arrow failed: {proc_live.stderr!r}"
+
+    # Error stderr with non-ASCII path
+    proc_err = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "ballast.cli",
+            "ingest",
+            "--offline",
+            "--corpus",
+            str(tmp_path / "missing_退款"),
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc_err.returncode == 1
+    assert b"UnicodeEncodeError" not in proc_err.stderr
+
+
+def test_eval_missing_clone_files_gives_clone_error_message(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import ballast.eval.schema as schema_mod
+
+    monkeypatch.setattr(schema_mod, "GOLDEN_PATH", tmp_path / "absent_golden.jsonl")
+    rc = cli.main(["eval", "--limit", "1"])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "clone" in err.lower()
+    assert "no corpus documents found" not in err.lower()
+
+
+def test_missing_sentence_transformers_hint_covers_package_install(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ballast.core.embed import SentenceTransformerEmbedder
+
+    monkeypatch.setitem(sys.modules, "sentence_transformers", None)  # type: ignore[arg-type]
+    emb = SentenceTransformerEmbedder()
+    with pytest.raises(ImportError) as excinfo:
+        emb.embed("hello")
+    msg = str(excinfo.value)
+    assert 'python -m pip install "ballast-llm[embeddings]"' in msg
+    assert 'python -m pip install -e ".[embeddings]"' in msg
+    assert "EMBEDDER=hashing" in msg
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_ask_live_node_error_with_policy_matching_insufficient_still_exits_nonzero(
+    as_json: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from ballast.core.llm import LLMError
+
+    corpus_dir = _write_custom_txt_md_corpus(tmp_path / "docs")
+    policy_path = tmp_path / "match_insufficient.yaml"
+    policy_path.write_text(
+        "rules:\n"
+        "  - name: forbid-insufficient\n"
+        "    type: forbid_patterns\n"
+        "    message: fallback blocked by custom policy\n"
+        "    patterns:\n"
+        '      - "not enough information"\n',
+        encoding="utf-8",
+    )
+
+    class _FailingClient:
+        def complete(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise LLMError("Error code: 401 - unauthorized")
+
+    live_settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        embedder="hashing",
+        pre_hooks=["size", "pii", "secrets", "injection"],
+        post_hooks=["schema", "policy"],
+    )
+    monkeypatch.setattr(cli, "_build_settings", lambda **_kw: live_settings)
+    monkeypatch.setattr(cli, "_build_live_client", lambda *_a, **_kw: _FailingClient())
+
+    argv = [
+        "ask",
+        "How do Treasury bond ladders work?",
+        "--corpus",
+        str(corpus_dir),
+        "--policy",
+        str(policy_path),
+    ]
+    if as_json:
+        argv.append("--json")
+    rc = cli.main(argv)
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""
+    assert "error: a model call failed" in captured.err
+
+
+def test_ask_live_custom_policy_blocks_answer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from ballast.core.testing import FakeLLMClient
+
+    corpus_dir = _write_custom_txt_md_corpus(tmp_path / "docs")
+    policy_path = tmp_path / "custom_live.yaml"
+    policy_path.write_text(
+        "rules:\n"
+        "  - name: no-codename\n"
+        "    type: forbid_patterns\n"
+        "    message: internal codename blocked\n"
+        "    patterns:\n"
+        '      - "project-cobalt"\n',
+        encoding="utf-8",
+    )
+    fake_client = FakeLLMClient(
+        scripted=[
+            json.dumps({"relevant_indices": [0, 1]}),
+            "Consider project-cobalt for bond ladders [1].",
+            json.dumps({"grounded": True, "relevant": True, "reason": "ok"}),
+            json.dumps({"relevant_indices": [0, 1]}),
+            "Still recommending project-cobalt for bond ladders [1].",
+            json.dumps({"grounded": True, "relevant": True, "reason": "ok"}),
+        ],
+        default="Consider project-cobalt for bond ladders [1].",
+    )
+    live_settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        embedder="hashing",
+        pre_hooks=["size", "pii", "secrets", "injection"],
+        post_hooks=["schema", "policy"],
+    )
+    monkeypatch.setattr(cli, "_build_settings", lambda **_kw: live_settings)
+    monkeypatch.setattr(cli, "_build_live_client", lambda *_a, **_kw: fake_client)
+
+    rc = cli.main(
+        [
+            "ask",
+            "How do bond ladders work?",
+            "--corpus",
+            str(corpus_dir),
+            "--policy",
+            str(policy_path),
+            "--provenance",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["blocked"] is True
+    assert any(e["rule"] == "policy:no-codename" for e in data["audit"])
+    assert data["provenance"]["grade"] == "abstained"
+
+
+def test_ask_text_output_uses_nearest_documents_offline_and_sources_live(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from ballast.core.testing import FakeLLMClient
+
+    corpus_dir = _write_custom_txt_md_corpus(tmp_path / "docs")
+
+    rc_off = cli.main(
+        ["ask", "How do bond ladders work?", "--offline", "--corpus", str(corpus_dir)]
+    )
+    assert rc_off == 0
+    out_off = capsys.readouterr().out
+    assert "Nearest documents:" in out_off
+    assert "\nSources:\n" not in out_off
+
+    fake_client = FakeLLMClient(
+        scripted=[
+            json.dumps({"relevant_indices": [0, 1]}),
+            "Bond ladders stagger maturities to manage reinvestment risk [1].",
+            json.dumps({"grounded": True, "relevant": True, "reason": "ok"}),
+        ],
+        default="Bond ladders stagger maturities to manage reinvestment risk [1].",
+    )
+    live_settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        embedder="hashing",
+        pre_hooks=["size", "pii", "secrets", "injection"],
+        post_hooks=["schema", "policy"],
+    )
+    monkeypatch.setattr(cli, "_build_settings", lambda **_kw: live_settings)
+    monkeypatch.setattr(cli, "_build_live_client", lambda *_a, **_kw: fake_client)
+
+    rc_live = cli.main(["ask", "How do bond ladders work?", "--corpus", str(corpus_dir)])
+    assert rc_live == 0
+    out_live = capsys.readouterr().out
+    assert "\nSources:\n" in out_live
+    assert "Nearest documents:" not in out_live
+
+
+def test_guard_reads_stdin_on_dash(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import io
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO("退款 pat@example.com"))
+    rc = cli.main(["guard", "-", "--json"])
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["blocked"] is False
+    assert data["redacted"] == "退款 [REDACTED_EMAIL]"

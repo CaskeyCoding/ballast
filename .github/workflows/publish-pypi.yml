@@ -25,15 +25,21 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Require a tag that matches the package version
+        run: |
+          version=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          test "$GITHUB_REF" = "refs/tags/v$version"
+
       - name: Build sdist and wheel
         run: |
           python -m pip install --upgrade build
           python -m build --outdir dist
 
-      - name: Verify built wheel contents
+      - name: Verify built distributions
         run: |
           python - <<'PY'
           import pathlib
+          import tarfile
           import zipfile
 
           wheels = list(pathlib.Path("dist").glob("ballast_llm-*.whl"))
@@ -66,7 +72,41 @@ jobs:
               or pathlib.Path(n).name.startswith(".env.")
           )
           assert not leaked, f"wheel leaked forbidden files: {leaked}"
-          print(f"Verified {wheels[0].name}: {len(names)} entries, 0 leaks")
+
+          sdists = list(pathlib.Path("dist").glob("ballast_llm-*.tar.gz"))
+          assert len(sdists) == 1, f"expected one ballast_llm sdist, found {sdists}"
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              raw_sdist_names = [m.name for m in tf.getmembers()]
+          sdist_rel = set()
+          for raw in raw_sdist_names:
+              parts = pathlib.PurePosixPath(raw).parts
+              if len(parts) > 1:
+                  sdist_rel.add("/".join(parts[1:]))
+
+          required_sdist = {
+              "LICENSE",
+              "README.md",
+              "pyproject.toml",
+              "src/ballast/cli.py",
+              "src/ballast/py.typed",
+              "src/ballast/gateway/policy.yaml",
+          }
+          missing_sdist = sorted(required_sdist - sdist_rel)
+          assert not missing_sdist, f"missing required sdist entries: {missing_sdist}"
+
+          leaked_sdist = sorted(
+              n
+              for n in sdist_rel
+              if n.startswith(forbidden_prefixes)
+              or ".leak_scan_terms" in n
+              or pathlib.Path(n).name == ".env"
+              or pathlib.Path(n).name.startswith(".env.")
+          )
+          assert not leaked_sdist, f"sdist leaked forbidden files: {leaked_sdist}"
+          print(
+              f"Verified {wheels[0].name} ({len(names)} entries) and "
+              f"{sdists[0].name} ({len(sdist_rel)} entries), 0 leaks"
+          )
           PY
 
       - name: Upload distribution artifacts
