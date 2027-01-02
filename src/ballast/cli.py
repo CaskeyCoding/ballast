@@ -19,6 +19,8 @@ import argparse
 import importlib
 import inspect
 import json
+import os
+import re
 import sys
 import uuid
 from collections.abc import Sequence
@@ -33,6 +35,59 @@ if TYPE_CHECKING:
     from ballast.core.llm import LLMClient
     from ballast.gateway.gateway import AuditEntry, GatewayResponse, PostHook
     from ballast.gateway.policy import PolicyGuard
+
+_SECRET_ENV_VARS: tuple[str, ...] = (
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_ACCESS_KEY_ID",
+)
+_BEARER_TOKEN_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}")
+
+
+def _scrub_cli_text(text: str, settings: Settings | None = None) -> str:
+    """Redact configured secrets, bearer tokens, and known credential/PII patterns."""
+    from ballast.core.redact import redact
+
+    if not text:
+        return text
+
+    secrets: set[str] = set()
+    if settings is not None:
+        attr_names = {
+            "anthropic_api_key",
+            "openai_api_key",
+            *(name for name in type(settings).model_fields if name.endswith("_api_key")),
+        }
+        for attr in attr_names:
+            val = getattr(settings, attr, None)
+            if isinstance(val, str) and val.strip():
+                secrets.add(val)
+                secrets.add(val.strip())
+
+    for env_var in _SECRET_ENV_VARS:
+        val = os.environ.get(env_var)
+        if val and val.strip():
+            secrets.add(val)
+            secrets.add(val.strip())
+
+    cleaned = text
+    for secret in sorted(secrets, key=len, reverse=True):
+        if secret in cleaned:
+            cleaned = cleaned.replace(secret, "[REDACTED_SECRET]")
+
+    cleaned = _BEARER_TOKEN_RE.sub("Bearer [REDACTED_SECRET]", cleaned)
+    return redact(cleaned)
+
+
+def _fail_cli(exc: BaseException | str, settings: Settings | None = None) -> int:
+    """Print a scrubbed CLI error line to stderr and return exit code 1."""
+    message = _scrub_cli_text(str(exc), settings=settings)
+    print(f"error: {message}", file=sys.stderr)
+    return 1
 
 
 def _allowed_provider_choices(annotation: Any) -> tuple[str, ...] | None:
@@ -149,14 +204,14 @@ def _cmd_guard(args: argparse.Namespace) -> int:
     from ballast.gateway.input.pii import PIIGuard
     from ballast.gateway.types import Answer
 
+    settings: Settings | None = None
     try:
         settings = _build_settings(offline=True)
         policy_hooks: list[PostHook] = []
         if args.policy is not None:
             policy_hooks.append(_policy_post_hook(args.policy, allow_uncited=True))
-    except (FileNotFoundError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
+    except (OSError, ValueError, RuntimeError, ImportError) as exc:
+        return _fail_cli(exc, settings=settings)
 
     trace = Trace(run_id=uuid.uuid4().hex[:8])
     ctx = HookContext(FakeLLMClient(default=""), ModelRegistry(), settings)
@@ -207,14 +262,14 @@ def _cmd_guard(args: argparse.Namespace) -> int:
 def _cmd_ingest(args: argparse.Namespace) -> int:
     from ballast.core.index import build_retrieval_index
 
+    settings: Settings | None = None
     try:
         settings = _build_settings(offline=args.offline)
         corpus_dir = _resolve_corpus_dir(args.corpus, required=True)
         assert corpus_dir is not None
         index_obj = build_retrieval_index(corpus_dir, settings=settings)
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
+    except (OSError, ValueError, RuntimeError, ImportError) as exc:
+        return _fail_cli(exc, settings=settings)
 
     summary: dict[str, Any] = {
         "corpus_dir": str(index_obj.corpus_dir),
@@ -243,19 +298,20 @@ def _cmd_ask(args: argparse.Namespace) -> int:
     from ballast.core.testing import FakeLLMClient
     from ballast.core.trace import Trace
     from ballast.gateway.compose import HookContext, compose_pre
+    from ballast.gateway.fallback import INSUFFICIENT
     from ballast.gateway.gateway import Gateway
     from ballast.gateway.policy import load_rules
     from ballast.gateway.types import Answer
     from ballast.obs.store import save_trace
 
+    settings: Settings | None = None
     try:
         settings = _build_settings(offline=args.offline, provider=args.provider)
         corpus_dir = _resolve_corpus_dir(args.corpus, required=not args.offline)
         if args.policy is not None:
             load_rules(args.policy)
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
+    except (OSError, ValueError, RuntimeError, ImportError) as exc:
+        return _fail_cli(exc, settings=settings)
 
     trace = Trace(run_id=uuid.uuid4().hex[:8])
 
@@ -265,9 +321,8 @@ def _cmd_ask(args: argparse.Namespace) -> int:
         if args.policy is not None:
             try:
                 post_hooks.append(_policy_post_hook(args.policy, allow_uncited=True))
-            except (FileNotFoundError, ValueError) as exc:
-                print(f"error: {exc}", file=sys.stderr)
-                return 1
+            except (OSError, ValueError, RuntimeError, ImportError) as exc:
+                return _fail_cli(exc, settings=settings)
 
         offline_index: RetrievalIndex | None = None
         if corpus_dir is not None:
@@ -277,12 +332,13 @@ def _cmd_ask(args: argparse.Namespace) -> int:
                     settings=settings,
                     store=InMemoryVectorStore(),
                 )
-            except (FileNotFoundError, ValueError, RuntimeError) as exc:
-                print(f"error: {exc}", file=sys.stderr)
-                return 1
+            except (OSError, ValueError, RuntimeError, ImportError) as exc:
+                return _fail_cli(exc, settings=settings)
             if args.corpus is not None and offline_index.chunk_count == 0:
-                print(f"error: no corpus chunks produced under {args.corpus}", file=sys.stderr)
-                return 1
+                return _fail_cli(
+                    f"no corpus chunks produced under {args.corpus}",
+                    settings=settings,
+                )
 
         def offline_handler(question: str, _correction: str | None) -> Answer:
             citations: list[dict[str, str]] = []
@@ -328,14 +384,23 @@ def _cmd_ask(args: argparse.Namespace) -> int:
                 include_provenance=args.provenance,
             )
             response = gateway.process(args.question, include_provenance=args.provenance)
-        except (FileNotFoundError, ValueError, RuntimeError) as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 1
+        except (OSError, ValueError, RuntimeError, ImportError) as exc:
+            return _fail_cli(exc, settings=settings)
 
         try:
             save_trace(trace)
         except OSError:
             pass
+
+        if response.answer.text.strip() == INSUFFICIENT:
+            node_errors = [
+                f"{d.outcome}: {d.reason}" for d in trace.decisions if d.kind == "node_error"
+            ]
+            if node_errors:
+                return _fail_cli(
+                    RuntimeError(f"a model call failed ({'; '.join(node_errors)})"),
+                    settings=settings,
+                )
 
     provenance: dict[str, Any] | None = None
     if args.provenance:
@@ -409,14 +474,14 @@ def _invoke_module_main(
     except ModuleNotFoundError as exc:
         missing_root = exc.name or ""
         if missing_root == module_name or module_name.startswith(f"{missing_root}."):
-            print(f"error: {missing_message}", file=sys.stderr)
-            return 1
-        raise
+            return _fail_cli(missing_message)
+        return _fail_cli(exc)
+    except (OSError, ValueError, RuntimeError, ImportError) as exc:
+        return _fail_cli(exc)
 
     entry = getattr(mod, "main", None)
     if not callable(entry):
-        print(f"error: module {module_name!r} does not define a callable main()", file=sys.stderr)
-        return 1
+        return _fail_cli(f"module {module_name!r} does not define a callable main()")
 
     argv_list = list(forwarded_argv)
     sig = inspect.signature(entry)
@@ -443,8 +508,9 @@ def _invoke_module_main(
             return 0
         if isinstance(exc.code, int):
             return exc.code
-        print(str(exc.code), file=sys.stderr)
-        return 1
+        return _fail_cli(str(exc.code))
+    except (OSError, ValueError, RuntimeError, ImportError) as exc:
+        return _fail_cli(exc)
     finally:
         sys.argv = old_argv
 
@@ -549,19 +615,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help()
         return 0
 
-    # Delegate pass-through subcommands directly so flags like `--help` reach their target parser.
-    if raw_argv[0] == "eval":
-        return _cmd_eval(raw_argv[1:])
-    if raw_argv[0] == "guardrail-report":
-        return _cmd_guardrail_report(raw_argv[1:])
+    try:
+        # Delegate pass-through subcommands directly so flags like `--help` reach their parser.
+        if raw_argv[0] == "eval":
+            return _cmd_eval(raw_argv[1:])
+        if raw_argv[0] == "guardrail-report":
+            return _cmd_guardrail_report(raw_argv[1:])
 
-    args = parser.parse_args(raw_argv)
-    if args.command == "ask":
-        return _cmd_ask(args)
-    if args.command == "guard":
-        return _cmd_guard(args)
-    if args.command == "ingest":
-        return _cmd_ingest(args)
+        args = parser.parse_args(raw_argv)
+        if args.command == "ask":
+            return _cmd_ask(args)
+        if args.command == "guard":
+            return _cmd_guard(args)
+        if args.command == "ingest":
+            return _cmd_ingest(args)
+    except (OSError, ValueError, RuntimeError, ImportError) as exc:
+        return _fail_cli(exc)
 
     parser.print_help()
     return 0

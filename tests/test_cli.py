@@ -658,3 +658,226 @@ def test_guardrail_report_delegates_to_real_analytics(
     report = json.loads(out_json.read_text(encoding="utf-8"))
     assert report["runs"] == 0
     assert "wrote" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_ask_live_node_error_exits_nonzero_and_scrubs_secret(
+    as_json: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from ballast.core.llm import LLMError
+
+    corpus_dir = _write_custom_txt_md_corpus(tmp_path / "custom_docs")
+    monkeypatch.chdir(tmp_path)
+    leaked_token = "sk-ant-" + "api03-NODEERRORSECRETVALUE1234567890"
+
+    class _FailingClient:
+        def complete(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise LLMError(f"Error code: 401 - invalid x-api-key {leaked_token}")
+
+    live_settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        embedder="hashing",
+        pre_hooks=["size", "pii", "secrets", "injection"],
+        post_hooks=["schema", "policy"],
+    )
+    monkeypatch.setattr(cli, "_build_settings", lambda **_kw: live_settings)
+    monkeypatch.setattr(cli, "_build_live_client", lambda *_a, **_kw: _FailingClient())
+
+    argv = [
+        "ask",
+        "How do Treasury bond ladders reduce reinvestment risk?",
+        "--corpus",
+        str(corpus_dir),
+    ]
+    if as_json:
+        argv.extend(["--provenance", "--json"])
+
+    rc = cli.main(argv)
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""
+    assert "error: a model call failed" in captured.err
+    assert leaked_token not in captured.err
+    assert "[REDACTED_SECRET]" in captured.err
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_ask_live_genuine_insufficient_without_node_error_exits_zero(
+    as_json: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from ballast.core.testing import FakeLLMClient
+    from ballast.gateway.fallback import INSUFFICIENT
+
+    corpus_dir = _write_custom_txt_md_corpus(tmp_path / "custom_docs")
+    monkeypatch.chdir(tmp_path)
+
+    fake_client = FakeLLMClient(
+        rules=[
+            (lambda _msgs: True, json.dumps({"relevant_indices": []})),
+        ],
+        default=json.dumps({"relevant_indices": []}),
+    )
+    live_settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        embedder="hashing",
+        max_retries=0,
+        pre_hooks=["size", "pii", "secrets", "injection"],
+        post_hooks=["schema", "policy"],
+    )
+    monkeypatch.setattr(cli, "_build_settings", lambda **_kw: live_settings)
+    monkeypatch.setattr(cli, "_build_live_client", lambda *_a, **_kw: fake_client)
+
+    argv = [
+        "ask",
+        "What is the boiling point of liquid helium?",
+        "--corpus",
+        str(corpus_dir),
+    ]
+    if as_json:
+        argv.extend(["--provenance", "--json"])
+
+    rc = cli.main(argv)
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    if as_json:
+        data = json.loads(captured.out)
+        assert data["answer"] == INSUFFICIENT
+        assert data["provenance"]["grade"] == "abstained"
+    else:
+        assert INSUFFICIENT in captured.out
+
+
+def test_cli_error_scrubs_secrets_across_flags_env_and_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    corpus_dir = _write_mini_corpus(tmp_path / "corpus")
+
+    # 1. Secret passed in --provider flag
+    prov_secret = "sk-ant-" + "api03-PROVIDERFLAGSECRET1234567890"
+    rc_prov = cli.main(
+        ["ask", "hello", "--offline", "--corpus", str(corpus_dir), "--provider", prov_secret]
+    )
+    cap_prov = capsys.readouterr()
+    assert rc_prov == 1
+    assert cap_prov.out == ""
+    assert prov_secret not in cap_prov.err
+    assert "[REDACTED_SECRET]" in cap_prov.err
+
+    # 2. Secret passed via LLM_PROVIDER env var triggering pydantic ValidationError
+    env_secret = "sk-ant-" + "api03-ENVPROVIDERSECRET1234567890"
+    monkeypatch.setenv("LLM_PROVIDER", env_secret)
+    rc_env = cli.main(["ask", "hello", "--corpus", str(corpus_dir)])
+    monkeypatch.delenv("LLM_PROVIDER", raising=False)
+    cap_env = capsys.readouterr()
+    assert rc_env == 1
+    assert cap_env.out == ""
+    assert env_secret not in cap_env.err
+    assert "[REDACTED_SECRET]" in cap_env.err
+
+    # 3. Secret embedded in missing --corpus path
+    corpus_secret = "sk-ant-" + "api03-CORPUSPATHSECRET1234567890"
+    rc_corpus = cli.main(["ingest", "--offline", "--corpus", f"missing_{corpus_secret}"])
+    cap_corpus = capsys.readouterr()
+    assert rc_corpus == 1
+    assert cap_corpus.out == ""
+    assert corpus_secret not in cap_corpus.err
+    assert "[REDACTED_SECRET]" in cap_corpus.err
+
+    # 4. Secret embedded in missing --policy path
+    policy_secret = "sk-ant-" + "api03-POLICYPATHSECRET1234567890"
+    rc_policy = cli.main(["guard", "hello", "--policy", f"missing_{policy_secret}.yaml"])
+    cap_policy = capsys.readouterr()
+    assert rc_policy == 1
+    assert cap_policy.out == ""
+    assert policy_secret not in cap_policy.err
+    assert "[REDACTED_SECRET]" in cap_policy.err
+
+    # 5. Custom non-pattern ANTHROPIC_API_KEY value echoed in a raised RuntimeError
+    opaque_secret = "opaque-custom-credential-value-987654321"
+    monkeypatch.setenv("ANTHROPIC_API_KEY", opaque_secret)
+    monkeypatch.setattr(
+        cli,
+        "_build_live_client",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            RuntimeError(f"upstream auth rejected key {opaque_secret}")
+        ),
+    )
+    rc_opaque = cli.main(["ask", "hello", "--corpus", str(corpus_dir)])
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    cap_opaque = capsys.readouterr()
+    assert rc_opaque == 1
+    assert cap_opaque.out == ""
+    assert opaque_secret not in cap_opaque.err
+    assert "[REDACTED_SECRET]" in cap_opaque.err
+
+
+def test_eval_without_api_key_exits_nonzero_without_traceback(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("CREDENTIAL_SOURCE", "env_only")
+    monkeypatch.setenv("EMBEDDER", "hashing")
+    rc = cli.main(["eval", "--limit", "1"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""
+    assert "error:" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_delegated_subcommands_and_guard_handle_oserror_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    eval_secret = "sk-ant-" + "api03-EVALOSERRORSECRET1234567890"
+    fake_eval = types.ModuleType("ballast.eval.run_cli")
+
+    def _raise_perm() -> None:
+        raise PermissionError(f"cannot access {eval_secret}")
+
+    fake_eval.main = _raise_perm  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "ballast.eval.run_cli", fake_eval)
+
+    rc_eval = cli.main(["eval", "--limit", "1"])
+    cap_eval = capsys.readouterr()
+    assert rc_eval == 1
+    assert "error:" in cap_eval.err
+    assert "Traceback" not in cap_eval.err
+    assert eval_secret not in cap_eval.err
+    assert "[REDACTED_SECRET]" in cap_eval.err
+
+    fake_report = types.ModuleType("ballast.obs.guardrail_analytics")
+
+    def _raise_missing() -> None:
+        raise FileNotFoundError("runs directory not found")
+
+    fake_report.main = _raise_missing  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "ballast.obs.guardrail_analytics", fake_report)
+
+    rc_report = cli.main(["guardrail-report", "--runs", str(tmp_path / "absent")])
+    cap_report = capsys.readouterr()
+    assert rc_report == 1
+    assert "error:" in cap_report.err
+    assert "Traceback" not in cap_report.err
+
+    policy_file = _write_custom_policy(tmp_path / "policy.yaml")
+    monkeypatch.setattr(
+        cli,
+        "_policy_post_hook",
+        lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("permission denied on policy")),
+    )
+    rc_guard = cli.main(["guard", "hello", "--policy", str(policy_file)])
+    cap_guard = capsys.readouterr()
+    assert rc_guard == 1
+    assert "error:" in cap_guard.err
+    assert "Traceback" not in cap_guard.err
