@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
-import importlib.util
+import importlib
 import json
 import os
 import re
@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+import warnings
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -83,16 +84,16 @@ def _wheel_timeout_seconds() -> int:
 
 
 def _require_wheel_build_tools() -> None:
-    for mod_name in ("setuptools", "wheel.bdist_wheel"):
-        try:
-            spec = importlib.util.find_spec(mod_name)
-        except (ImportError, ModuleNotFoundError, ValueError):
-            spec = None
-        if spec is None:
-            pytest.skip(
-                "wheel packaging smoke test requires build tools ('setuptools' and 'wheel'); "
-                "install them with: python -m pip install setuptools wheel"
-            )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+        for mod_name in ("setuptools", "wheel.bdist_wheel"):
+            try:
+                importlib.import_module(mod_name)
+            except Exception:  # noqa: BLE001 - missing build tools must skip cleanly on plain dev
+                pytest.skip(
+                    "wheel packaging smoke test requires build tools ('setuptools' and 'wheel'); "
+                    "install them with: python -m pip install setuptools wheel"
+                )
 
 
 def _copy_clean_source(src: Path, dst: Path) -> Path:
