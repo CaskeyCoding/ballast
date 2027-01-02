@@ -8,8 +8,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-import ballast.core.ingest as ingest_mod
 import pytest
+
+import ballast.core.ingest as ingest_mod
 from ballast import cli
 from ballast.core.config import ModelRegistry, Settings
 from ballast.eval import run_cli
