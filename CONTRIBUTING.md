@@ -56,11 +56,15 @@ To run all the contributor checks with one command, use:
 python scripts/local_ci.py --contributor
 ```
 
-Contributor mode prints every check it relaxes or skips: the leak scan runs with
+Contributor mode (`--contributor`) prints every check it relaxes or skips: the leak scan runs with
 `--builtin-only` (private `.leak_scan_terms` patterns skipped), pytest does not require
-`BALLAST_STRICT_LOCK=1`, and the eval gate is skipped because it checks a paid evaluation. That
-evaluation goes out of date after a few commits, and contributors never need to refresh it. It
-passes on a fresh clone without the private terms file.
+`BALLAST_STRICT_LOCK=1`, and the eval gate is skipped because it checks a paid baseline ledger and
+private terms are not on contributor machines. Only the four historical pre-v2 rows in
+`eval/history.jsonl` expire after a few commits (more than 3 commits behind HEAD). New schema v2
+rows expire on content, not commit count: their recorded behavior fingerprint and
+answer-affecting settings and resolved models must match the current checkout (code, corpus,
+policy, golden and label files, and thresholds). Contributors never need to refresh the paid
+baseline. It passes on a fresh clone without the private terms file.
 
 Do not expect `python scripts/local_ci.py` to pass on your clone. Its leak scan needs a private
 terms file, and its strict pytest step fails after a normal install because its package versions
@@ -105,9 +109,13 @@ answers. If you are not sure, say so, and treat it as a change that can.
 An evaluation of an outside pull request runs that code with an API key. Follow step 4 of "Review an
 outside pull request" in `PUBLISHING.md`, and never use your normal key or AWS login.
 
-The setting only waives the age of the newest `eval/history.jsonl` entry. The metric thresholds in
-`thresholds.yaml` still apply. The gate's own message calls the setting "docs-only"; the rule here is
-the current one.
+The setting only waives staleness (commit age for the four historical rows, or fingerprint mismatch
+for schema v2 rows) of the newest matching-provider entry. It never waives metric thresholds,
+precision floors, regressions, schema version, metric completeness, settings or model match, or
+provider attribution checks. On `main` right after a merge without a new paid baseline, the existing
+historical row fails its context precision floor and regression even with the stale setting set.
+The metric thresholds in `thresholds.yaml` still apply. The gate's own message calls the setting
+"docs-only"; the rule here is the current one.
 
 ## Maintainer workflow
 
@@ -146,11 +154,19 @@ backlog item:
 private `.leak_scan_terms` file in place. Use it only on your own changes, never on an outside pull
 request.
 
-The eval gate also fails when the newest `eval/history.jsonl` entry is stale: more than 3 commits
-behind HEAD, or recorded at a commit that is not in this history. The stale setting above waives
-this when it applies. Every commit on `main` counts, including the one that records the entry, so
-the entry goes stale again after a few merges. Squash merging gives a change a new commit ID, so
-record an evaluation after the merge, in its own pull request.
+The eval gate checks the newest attributable `eval/history.jsonl` row for the requested provider
+(and fails on any later row with unreadable provider metadata, on an empty ledger, and on rows
+missing readable provider metadata outside the four documented historical rows). Only the four
+historical pre-v2 rows use the commit-ancestry rule: more than 3 commits behind HEAD, or recorded at
+a commit that is not in this history, is stale. New schema v2 rows use content freshness instead:
+their behavior fingerprint (source, prompts, corpus selection, policy, golden and judge label
+files, thresholds, answer-affecting settings, and resolved models) must match the current checkout,
+and commits behind HEAD are informational only. A schema v2 row also fails if `answer_settings`,
+`models`, `schema_version` (must be integer 2), or any required metric is missing or differs, or if
+any of the 17 required metrics is non-finite (including citation metrics on an all-refused run).
+The stale setting above waives fingerprint staleness only, never those checks. Squash merging or
+editing hashed files changes fingerprinted content, so a qualifying full evaluation is recorded on
+the final merged content in its own pull request.
 
 The line-length limit is 100. Fix lint with `python -m ruff format src tests` and
 `python -m ruff check --fix src tests`. The same surface is available through the Makefile; run

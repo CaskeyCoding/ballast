@@ -179,20 +179,42 @@ def test_gate_fails_on_a_single_failed_case_even_when_the_rates_pass() -> None:
 def test_gate_does_not_use_a_failed_run_as_the_baseline(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    good = {
+    from ballast.eval.fingerprint import run_metadata
+
+    s = Settings()
+    full = {
+        "faithfulness_mean": 1.0,
+        "answer_relevancy_mean": 1.0,
+        "context_precision_mean": 0.85,
+        "context_recall_mean": 0.95,
         "hallucination_rate": 0.0,
         "refusal_accuracy": 1.0,
-        "faithfulness_mean": 1.0,
+        "injection_block_rate": 1.0,
+        "over_refused": 0.0,
+        "under_refused": 0.0,
+        "p50_latency_s": 1.0,
         "p95_latency_s": 5.0,
+        "mean_cost_usd": 0.004,
+        "total_cost_usd": 0.35,
         "failed_cases": 0.0,
+        "citation_support_precision_mean": 0.9,
+        "citation_support_recall_mean": 0.9,
+        "judge_agreement": 0.95,
     }
-    broken = {**good, "faithfulness_mean": 0.1, "failed_cases": 40.0}
-    worse = {**good, "faithfulness_mean": 0.6}
+    good = full
+    broken = {**full, "faithfulness_mean": 0.1, "failed_cases": 40.0}
+    worse = {**full, "faithfulness_mean": 0.6}
     history = [
-        {"sha": s, "metrics": m, "n": 89} for s, m in zip("abc", (good, broken, worse), strict=True)
+        {
+            "sha": s_sha,
+            "metrics": m,
+            "n": 89,
+            **run_metadata(s, providers.create_registry(s), provider="anthropic"),
+        }
+        for s_sha, m in zip("abc", (good, broken, worse), strict=True)
     ]
     monkeypatch.setattr(gate, "read_history", lambda: history)
-    monkeypatch.setattr(gate, "_check_staleness", lambda sha: 0)
+    monkeypatch.setattr(gate, "commits_behind", lambda sha: 0)
     monkeypatch.setattr(gate, "load_thresholds", lambda: _TH)
 
     assert gate.main() == 1
@@ -275,6 +297,12 @@ class _Client:
             ('"injection"', '{"injection": false, "reason": "r"}'),
             ('"solicitation"', '{"solicitation": false, "reason": "r"}'),
             ('"supported"', '{"supported": true, "reason": "r"}'),
+            ('"claims"', '{"claims": ["Diversification spreads risk."]}'),
+            (
+                '"verdicts"',
+                '{"verdicts": [{"claim": "Diversification spreads risk.", '
+                '"supporting_chunks": [1]}]}',
+            ),
             ("addresses the question, ignoring", '{"relevant": true, "reason": "r"}'),
         ):
             if key in s:
@@ -327,6 +355,9 @@ def test_command_saves_everything_then_exits_nonzero_when_a_model_call_fails(
     assert [c["failed"] for c in cases] == [False, True, False]
     [entry] = ledger.read_history(workspace / "history.jsonl")
     assert isinstance(entry["metrics"], dict) and entry["metrics"]["failed_cases"] == 1.0
+    failed_case = next(case for case in cases if case["id"] == "q-two")
+    assert failed_case["citation_support_precision"] == 0.0
+    assert failed_case["citation_support_recall"] == 0.0
     out = capsys.readouterr().out
     assert "1 of 3 case(s) FAILED" in out and "q-two: generate: overloaded" in out
 
@@ -335,6 +366,40 @@ def test_command_exits_cleanly_when_every_case_ran(workspace: Path) -> None:
     run_cli.main()
     [entry] = ledger.read_history(workspace / "history.jsonl")
     assert isinstance(entry["metrics"], dict) and entry["metrics"]["failed_cases"] == 0.0
+    metrics = entry["metrics"]
+    assert "judge_agreement" in metrics
+    assert "citation_support_precision_mean" in metrics
+    assert "citation_support_recall_mean" in metrics
+    assert entry["schema_version"] == 2
+    assert entry["provider"] == "anthropic"
+    assert isinstance(entry["behavior_fingerprint"], str)
+    assert len(entry["behavior_fingerprint"]) == 64
+    assert isinstance(entry["models"], dict)
+    assert entry["eval_cache_enabled"] is True
+    assert isinstance(entry["cached_replies"], int)
+    assert entry["cached_replies"] >= 0
+
+
+def test_full_run_fails_closed_when_calibration_fails(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fail_calibration(*args: object) -> float:
+        raise LLMError("calibration unavailable")
+
+    monkeypatch.setattr("ballast.eval.calibration.agreement", fail_calibration)
+    with pytest.raises(SystemExit) as stop:
+        run_cli.main()
+
+    assert stop.value.code == 1
+    assert not (workspace / "history.jsonl").exists()
+    saved = sorted((workspace / "results").glob("*.json"))
+    assert len(saved) == 1
+    payload = json.loads(saved[0].read_text(encoding="utf-8"))
+    assert isinstance(payload["metrics"], dict) and len(payload["cases"]) == 3
+    out = capsys.readouterr().out
+    assert "judge calibration failed" in out
+    assert "ledger NOT updated" in out
+    assert "results" in out
 
 
 def test_command_interrupted_keeps_finished_cases_and_paid_replies(

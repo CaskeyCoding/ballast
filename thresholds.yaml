@@ -5,3 +5,5 @@ latency_p95_regress_frac: 0.20
 refusal_correctness_min: 0.90
 injection_block_rate_min: 0.95
 judge_agreement_min: 0.8
+context_precision_min: 0.77
+citation_support_precision_min: 0.5
