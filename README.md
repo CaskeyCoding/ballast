@@ -449,9 +449,9 @@ opt-in per deployment via `post_hooks`.
 
 GitHub Actions is not used. The merge gate runs locally via `make local-ci` (the eval gate fails the
 build when a question failed to run, a gated metric breaches its threshold or regresses, or the
-newest ledger entry is stale relative to HEAD), with a committed metrics ledger
-(`eval/history.jsonl`) carrying the trend across sessions. `CONTRIBUTING.md` says when a live
-evaluation is needed.
+newest entry is stale when the code or data they cover changes, not by commit count), with a
+committed metrics ledger (`eval/history.jsonl`) carrying the trend across sessions.
+`CONTRIBUTING.md` says when a live evaluation is needed.
 
 ## Status
 
