@@ -447,11 +447,12 @@ opt-in per deployment via `post_hooks`.
 
 ## A note on CI
 
-GitHub Actions is not used. The merge gate runs locally via `make local-ci` (the eval gate fails the
-build when a question failed to run, a gated metric breaches its threshold or regresses, or the
-newest ledger entry is stale relative to HEAD), with a committed metrics ledger
-(`eval/history.jsonl`) carrying the trend across sessions. `CONTRIBUTING.md` says when a live
-evaluation is needed.
+Contributor checks run on GitHub Actions on pull requests through a read-only, secretless workflow
+(`python scripts/local_ci.py --contributor`). The maintainer merge gate still runs locally via
+`make local-ci` (the eval gate fails when a question failed to run, a gated metric breaches its
+threshold or regresses, or the newest ledger entry is stale relative to HEAD), with a committed
+metrics ledger (`eval/history.jsonl`) carrying the trend across sessions. `CONTRIBUTING.md` says
+when a live evaluation is needed.
 
 ## Status
 

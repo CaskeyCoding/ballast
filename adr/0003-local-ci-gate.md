@@ -35,3 +35,10 @@ The CI/CD concept is fully preserved: the same checks, the same fail-the-build s
 dependent on Actions. Enforcement is by convention (the loop runs the gate before every commit)
 rather than a server-side branch protection rule, so it relies on the loop honoring it. Porting to
 Actions later is a thin YAML wrapper that shells out to the same script, so nothing is thrown away.
+
+## Note (2027-01-02)
+
+Since 2027-01-02, contributor checks run on GitHub Actions on pull requests through a read-only,
+secretless `pull_request` workflow (`python scripts/local_ci.py --contributor`). The maintainer
+local gate decision above still governs the maintainer merge gate. The original decision text
+above is kept unchanged for the historical record.
