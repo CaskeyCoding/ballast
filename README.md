@@ -1,6 +1,28 @@
 # Ballast
 
-Ground, guard, and grade your LLM apps so they don't capsize into hallucination.
+[![Release](https://img.shields.io/github/v/release/CaskeyCoding/ballast)](https://github.com/CaskeyCoding/ballast/releases)
+[![License: MIT](https://img.shields.io/github/license/CaskeyCoding/ballast)](LICENSE)
+[![Listed in ToolIndex](https://toolindex.org/badges/ballast.svg)](https://toolindex.org/tools/ballast/)
+
+Ground, guard, and grade your LLM apps so they do not capsize into hallucination.
+
+**Guides and architecture:** [Ballast walkthrough guide](https://caskeycoding.com/guides/ballast) | [Ballast case study](https://caskeycoding.com/case-studies/ballast) | [Why it says "I don't know"](https://caskeycoding.com/blog/ballast-an-llm-that-says-i-dont-know) | [Measuring abstention](https://caskeycoding.com/blog/how-to-make-an-llm-say-i-dont-know)
+
+## Run it offline in 30 seconds (no API key)
+
+Requires Python 3.11 or newer. No Anthropic, OpenAI, or AWS credentials are needed. Run inside a fresh virtual environment (see [Offline no-key quickstart](#offline-no-key-quickstart) below for full Windows PowerShell and macOS/Linux venv setup):
+
+```bash
+git clone https://github.com/CaskeyCoding/ballast.git
+cd ballast
+python -m pip install -e ".[dev]"
+python -m pytest tests/test_demo.py
+python examples/guard_your_function.py
+```
+
+In one local pass with `FakeLLMClient` and hashing embeddings, this runs a policy block before any model call, a scripted self-healing retrieval retry, a cited answer, and a pattern-based PII redaction plus prompt-injection block around a plain Python function.
+
+Star [CaskeyCoding/ballast](https://github.com/CaskeyCoding/ballast) on GitHub to bookmark the guardrail gateway and evaluation gate for your own LLM stack.
 
 ## Guard your own function
 
@@ -40,18 +62,14 @@ The first question reached the app with the email address removed. The second ne
 These two guards match patterns, so they are fast and free but will miss a reworded attack; see
 `docs/injection-defense.md` for the model-backed layers.
 
-To use it in your project, install a version-pinned tag from GitHub (Python 3.11 or newer), then
-save and run the code above. The PyPI distribution name is `ballast-llm` (the `ballast` package on
-PyPI is an unrelated project); `pip install ballast-llm==0.1.0` will be available only after PyPI
-publication.
+To use it in your project, install from GitHub (Python 3.11 or newer), then save and run the code
+above. The PyPI distribution name for Ballast is `ballast-llm` while the Python import package
+remains `ballast` (the `ballast` package on PyPI is an unrelated project).
 
 ```bash
-# Version-pinned GitHub installs (once tagged)
-python -m pip install "git+https://github.com/CaskeyCoding/ballast@v0.0.2"
-python -m pip install "git+https://github.com/CaskeyCoding/ballast@v0.1.0"
-
-# PyPI install (available only after PyPI publication; import package remains `ballast`)
-python -m pip install "ballast-llm==0.1.0"
+python -m pip install "git+https://github.com/CaskeyCoding/ballast"
+# Once published to PyPI:
+# python -m pip install ballast-llm
 ```
 
 ## What is inside
@@ -82,7 +100,8 @@ The self-healing RAG graph (`rag/graph.py`):
 
 ```mermaid
 flowchart TD
-    START --> retrieve
+    START --> start_turn
+    start_turn --> retrieve
     retrieve --> grade_documents
     grade_documents -->|relevant docs| generate
     grade_documents -->|none relevant| rewrite_query
@@ -97,6 +116,8 @@ flowchart TD
     fallback --> END
 ```
 
+`start_turn` only matters for saved conversations: it clears what the previous turn left behind.
+
 The full request path: `input guardrails -> RAG graph -> output + policy guardrails`, with an audit
 trail, cost metering, and a per-run trace on every call.
 
@@ -105,8 +126,9 @@ trail, cost metering, and a per-run trace on every call.
 Python 3.11 - LangGraph - Claude API (Anthropic SDK) or OpenAI Responses API behind a swappable
 `core.llm.LLMClient` -
 sentence-transformers embeddings (hashing fallback) - Chroma or in-memory vector store - Pydantic.
-The selected provider's key is read from AWS Secrets Manager at runtime (env var override for local
-dev).
+Credentials are resolved env-first (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`); AWS Secrets Manager
+is queried only when `ANTHROPIC_SECRET_ID` or `OPENAI_SECRET_ID` is explicitly set (or run keyless
+offline with `OFFLINE=true` / `Settings.offline()`).
 
 ## Offline no-key quickstart
 
@@ -152,10 +174,12 @@ and cost notes.
 The public corpus is limited to the finance-education documents and author
 methodology notes documented in `corpus/README.md`; per-file provenance and
 licenses apply. Live runs use Anthropic by default, or OpenAI if you select it (see
-"Opt in to OpenAI"), through `core.llm.LLMClient`. They resolve credentials from
-AWS Secrets Manager or the documented local override. The
+"Opt in to OpenAI"), through `core.llm.LLMClient`. They resolve credentials
+env-first (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`), and query AWS Secrets Manager
+only when `ANTHROPIC_SECRET_ID` or `OPENAI_SECRET_ID` is explicitly set. The
 default LLM-backed input classifiers also need a live provider; the offline path
-above replaces them with scripted fakes.
+above (or `OFFLINE=true` / `Settings.offline()`) uses hashing embeddings and
+pattern-only pre-hooks without API keys.
 
 ## Support and contribution
 
@@ -171,9 +195,10 @@ support SLA is offered.
 python -m pip install -e ".[dev,embeddings]"
 #    or install ".[dev]" only and set EMBEDDER=hashing in .env (weaker retrieval, no download)
 
-# 2. provide a key: either AWS creds so Secrets Manager resolves ai-blog/anthropic-api-key,
-#    or set a local override
-cp .env.example .env        # then optionally set ANTHROPIC_API_KEY for local dev
+# 2. provide a key: copy .env.example to .env and set ANTHROPIC_API_KEY
+#    (AWS Secrets Manager is NOT queried unless you explicitly opt in with
+#    ANTHROPIC_SECRET_ID=ai-blog/anthropic-api-key and AWS credentials)
+cp .env.example .env        # set ANTHROPIC_API_KEY, or set ANTHROPIC_SECRET_ID for AWS opt-in
 
 # 3. ask a question through the full gateway + RAG stack (it indexes the corpus in-process)
 make ask Q="Why does diversification reduce risk?"
@@ -204,13 +229,26 @@ instead in the current PowerShell session:
 
 ```powershell
 $env:LLM_PROVIDER = "openai"
-$env:OPENAI_REGION = "us-east-1"  # optional, this is the default
-$env:EMBEDDER = "hashing"       # optional, avoids downloading an embedding model
+$env:OPENAI_API_KEY = "sk-..."   # env-first key (or omit and opt into AWS below)
+$env:EMBEDDER = "hashing"        # optional, avoids downloading an embedding model
 python -m ballast.rag.ask "Why does diversification reduce risk?"
 ```
 
-With AWS credentials configured, Ballast reads the raw `ai-blog/openai-api-key` secret from
-Secrets Manager. An explicitly supplied `OPENAI_API_KEY` takes precedence.
+To read the OpenAI key from AWS Secrets Manager instead of an environment key, opt in explicitly
+with AWS credentials configured (AWS Secrets Manager is never queried unless `OPENAI_SECRET_ID` is
+set):
+
+```powershell
+$env:LLM_PROVIDER = "openai"
+$env:CREDENTIAL_SOURCE = "aws_only"              # ignores any ambient OPENAI_API_KEY
+$env:OPENAI_SECRET_ID = "ai-blog/openai-api-key"
+$env:OPENAI_REGION = "us-east-1"                 # optional, this is the default
+python -m ballast.rag.ask "Why does diversification reduce risk?"
+```
+
+Under the default `CREDENTIAL_SOURCE=env_first`, an explicitly supplied `OPENAI_API_KEY` takes
+precedence over `OPENAI_SECRET_ID`. Blank `OPENAI_API_KEY=` or `ANTHROPIC_API_KEY=` lines in
+`.env` are treated as unset.
 
 `gpt-6.2-sol` writes the answers, and `gpt-6-luna` does the critic, grader, judge and classifier
 work. This is the same larger and smaller split as the Claude defaults. To change it:
@@ -231,19 +269,19 @@ separate judge budget, so there is no single dollar cap for the entire eval run.
 
 ## Commands
 
-Once installed (editable or wheel), the unified `ballast` CLI exposes the main workflows directly:
+Installing the package provides the unified `ballast` CLI:
 
 ```bash
-ballast --version                                    # print the installed Ballast version
-ballast guard "Reply to pat@example.com" --json      # keyless offline input/policy guardrail check
-ballast ingest --offline --json                      # index corpus/*.md locally with hashing embeddings
-ballast ask "Why does diversification reduce risk?"  # full gateway + RAG (--offline, --corpus, --policy, --provider, --provenance, --stream, --show-trace, --json)
-ballast mcp --offline                                # run the stdio MCP server (when ballast.mcp.server is present)
-ballast eval --limit 5                               # delegate to ballast.eval.run_cli
-ballast guardrail-report                             # delegate to ballast.obs.guardrail_analytics
+ballast --version                                                            # print installed Ballast version
+ballast guard "Reply to pat@example.com about bonds"                         # keyless offline PII/secret/injection/policy check
+ballast ingest --corpus my_docs --offline                                    # chunk, embed, and index a corpus directory
+ballast ask "Why does diversification reduce risk?" --offline --provenance   # offline guardrails, local retrieval, and provenance
+ballast ask "Why does diversification reduce risk?" --corpus my_docs --provenance  # full gateway + RAG ask
+ballast eval --limit 5                                                       # run the golden-set eval CLI
+ballast guardrail-report                                                     # generate guardrail JSON + HTML analytics
 ```
 
-Makefile targets:
+Makefile targets (from a local clone):
 
 ```bash
 make ask Q="..."   # ask the gateway-wrapped RAG a question (add --show-trace via the module)
@@ -256,22 +294,19 @@ make local-ci      # the merge gate: secret scan, dep audit, ruff, mypy, pytest,
 
 ## Use as a library
 
-Ballast is a package, not just a CLI. The PyPI distribution name is `ballast-llm`, while the Python
-import package stays `ballast`. "Guard your own function" above shows the install commands and a
-complete example. `PolicyGuard.from_yaml()` reads the packaged default `policy.yaml` from both
-wheel and editable installs. `process` returns the answer, its citations, whether a guardrail
-blocked it, and the full audit trail.
+Ballast is a package, not just a CLI. "Guard your own function" above shows the install command and
+a complete example. `process` returns the answer, its citations, whether a guardrail blocked it, and
+the full audit trail.
 
-The full RAG stack below needs a clone and an editable install (or an explicit `--corpus` directory
-when invoked through `ballast ask` / `ballast ingest`), because the default `build_gateway` reads
-the bundled `corpus/` directory.
+The full RAG stack below needs a clone and an editable install, because by default it reads the
+bundled `corpus/` directory.
 
 ```python
 from ballast.core.trace import Trace
 from ballast.rag.ask import build_gateway
 
 trace = Trace(run_id="my-app")
-gateway = build_gateway(trace)                 # real client for the selected provider
+gateway = build_gateway(trace)                 # requires ANTHROPIC_API_KEY (or *_SECRET_ID)
 resp = gateway.process("How does compounding work?")
 
 print(resp.answer.text)                        # the grounded answer
@@ -279,13 +314,56 @@ print(resp.answer.citations)                   # [{title, source, url, chunk_id}
 print(resp.blocked, [e.rule for e in resp.audit if e.action == "block"])
 ```
 
-To drive it in tests or offline with no API key, inject a fake client:
+To answer from your own documents, pass their folder:
+
+```python
+from pathlib import Path
+
+from ballast.core.trace import Trace
+from ballast.rag.ask import build_gateway
+
+gateway = build_gateway(Trace(run_id="my-docs"), corpus_dir=Path("my_docs"))
+print(gateway.process("How long do refunds take?").answer.text)
+```
+
+It loads `.md` and `.txt` files inside that folder (including subfolders that resolve inside it)
+and skips other file types, `README.md`, `README.txt`, and names that start with `_` or `.`.
+Optional YAML frontmatter supplies explicit provenance (`title`, `source`, `url`, `published`);
+by default (`strict_frontmatter=False`), omitted fields fall back to local relative metadata
+(`local:<relpath>`), while passing `strict_frontmatter=True` requires all four fields and raises
+a `ValueError` naming any file that omits them. Field names work in any letter case. An unknown
+field, or a file with metadata but no text, gives a warning:
+
+```markdown
+---
+title: Refund policy
+source: Example Shop
+url: https://example.org/refunds
+published: 2025-01-01
+---
+
+Refunds take five working days.
+```
+
+An empty or missing folder raises `ValueError: no corpus documents found under my_docs`. With
+`VECTOR_STORE=chroma`, several folders can share one `CHROMA_DIR`: each keeps its own documents.
+To reuse one warm index across many queries without re-reading or re-embedding, build it once with
+`ballast.core.index.build_retrieval_index(Path("my_docs"))` and pass `retrieval_index=...` to
+`build_gateway`. If you also pass `store=...`, use a separate store for each folder: a store that
+holds any other text, including an older version of the same folder, raises a `ValueError`. So does
+using an index after something else changed its store.
+
+Pass `policy_path=...` to `build_gateway` to use your own YAML rules. They replace all the default
+rules, including the one that requires a citation, so copy the rules you want to keep from
+`src/ballast/gateway/policy.yaml`. A repeated or unknown field raises a `ValueError`.
+
+To drive it in tests or offline with no API key, use `Settings.offline()` and inject a fake client:
 
 ```python
 from ballast.core.config import Settings
 from ballast.core.testing import FakeLLMClient
 
-settings = Settings(embedder="hashing")
+settings = Settings.offline()
 client = FakeLLMClient(default="a scripted answer")
 gateway = build_gateway(trace, base_client=client, settings=settings)
 ```
@@ -294,20 +372,68 @@ The pipeline makes several model calls per question (grade, generate, critique),
 scripts a reply for each one. `tests/test_demo.py` shows complete scripts for a block, a retry and a
 cited answer.
 
+## Opt-in epistemic provenance
+
+Provenance tracking is off by default (`resp.provenance is None`), leaving default
+`Gateway.process()` behavior unchanged. Pass `include_provenance=True` to `build_gateway(...)` or
+`gateway.process(...)` (or pass `provenance_context=ProvenanceContext(...)` on a downstream step)
+to attach a monotone `ProvenanceEnvelope` with one of four grades:
+
+- `cited` (`confidence_cap` `<= 1.0`): granted only when the pipeline critic explicitly verified
+  the final unmodified answer, every upstream step was accepted and critic-supported, and every
+  prose `[n]` marker maps to a supplied chunk verified in the active corpus index.
+- `bounded_inference` (`confidence_cap` `<= 0.79`): maximum grade when valid verified `[n]`
+  citations exist without a passing critic verdict (for example, a custom handler or downstream
+  synthesizer), when an upstream step was unaccepted or lacked critic support, when missing
+  evidence axes remain, when unreadable digit brackets appear (`[2008]`, `[1-2]`, `[Source 1]`),
+  or when a post-hook changed the answer text after critic verification.
+- `hypothesis` (`confidence_cap` `<= 0.49`): tentative claim grade set by callers or relays for
+  early hypotheses before stronger verification.
+- `abstained` (`confidence_cap` `0.0`): assigned when a guard blocks the turn, the critic rejects
+  support, the answer declines, no `[n]` citation marker appears in prose, or any clean `[n]`
+  marker is non-positive, out of range, or unverified.
+
+A custom guard withdraws support by returning a modified answer with `critic_supported=False` or
+`abstained=True`. Later guards cannot undo that. `critic_supported=None` does not count as a
+withdrawal.
+
+Important limits: `confidence_cap` is a fixed limit for each label, not a measured probability.
+Nobody checks which cited source supports which individual sentence, a refusal with unusual
+wording can be missed, and a `cited` answer can still be wrong. Setting
+`Answer.critic_supported=True` in a custom handler vouches that a real verification check passed.
+
+Square-bracketed 1-to-3-digit integers (`[1]`, `[1, 2]`) outside code blocks, inline code, links,
+and quotes are parsed as 1-based inline source citations against the turn's supplied chunks
+(`cited_chunk_ids` records only what the current step cited, while `inherited_chunk_ids` records
+verified chunks carried from upstream steps).
+
+Serialize envelopes between agent steps with `env.to_dict()` / `ProvenanceEnvelope.from_dict(...)`
+and verify that shown output still matches the accepted claim via `env.matches_output(text)`.
+`ProvenanceEnvelope` is unsigned in-boundary metadata: only pass `upstream_provenance` produced by
+trusted steps within your own execution boundary.
+
+Run the offline, no-key two-step handoff example:
+
+```bash
+python examples/provenance_two_step.py
+```
+
 ## Configuration
 
-Strategy and guardrail options are config-driven (`core.config.Settings`, via env or `.env`), so the
-eval matrix can vary them without code edits: `retrieval`
+Strategy, credential, caching, and guardrail options are config-driven (`core.config.Settings`, via
+env or `.env`), so the eval matrix can vary them without code edits: `llm_provider`
+(`anthropic | openai`), `credential_source` (`env_first | env_only | aws_only`), explicit AWS
+opt-in (`anthropic_secret_id` / `openai_secret_id`, unset by default), `offline_mode` (`OFFLINE=true`
+or `Settings.offline()`), opt-in `prompt_caching` (Anthropic ephemeral prompt caching, default
+`false`), opt-in `cache_enabled` (local runtime response and embedding caches under `cache_dir`,
+default `false`), `retrieval`
 (`vector | hybrid | submodular | submodular_vector`), `retrieval_budget_tokens`, `retrieval_pool`,
 `context_budget_tokens` (estimated tokens of sources sent to generation; the lowest-scoring sources
 are dropped above it), `rerank`, `query_transform` (none | multi_query | hyde), `vector_store`
 (memory | chroma), `embedder`, `max_retries`, and the gateway hook stack itself (`pre_hooks` / `post_hooks`, composed
 by name via `gateway.compose`). The default pre-hook stack includes both LLM-backed input
 classifiers (`injection-llm`, `advice`); the LLM-backed output guards (`toxicity`, `topicality`) are
-opt-in per deployment via `post_hooks`. In the unified CLI, `--offline` switches to hashing
-embeddings and deterministic keyless pre-hooks without reading provider credentials, while
-`--corpus`, `--policy`, and `--provider` override per-command paths and provider selection where
-supported.
+opt-in per deployment via `post_hooks`.
 
 ## A note on CI
 
@@ -322,8 +448,7 @@ evaluation is needed.
 Public `main` is the source of truth, and it changes through pull requests. Specs are in
 `specs/DESIGN.md`; the build queue is `specs/BACKLOG.md`.
 
-Read the architecture and benchmark writeup in the [Ballast case study](https://caskeycoding.com/case-studies/ballast), including the pure-stdlib `submodular.py` context packer and `epistemic.py` provenance modules.
-If Ballast is useful in your own work or evaluation suite, consider starring this repository or following [@CaskeyCoding](https://github.com/CaskeyCoding) on GitHub.
+Read the [Ballast walkthrough guide](https://caskeycoding.com/guides/ballast) and the architecture and benchmark writeup in the [Ballast case study](https://caskeycoding.com/case-studies/ballast), including the pure-stdlib `submodular.py` context packer and `epistemic.py` provenance modules.
 
 ## License
 

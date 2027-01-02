@@ -24,7 +24,11 @@ def test_env_override_wins_without_calling_secrets_manager() -> None:
 
 
 def test_resolves_from_secrets_manager_when_no_override() -> None:
-    settings = Settings(_env_file=None, anthropic_api_key=None)  # type: ignore[call-arg]
+    settings = Settings(
+        _env_file=None,
+        anthropic_api_key=None,
+        anthropic_secret_id="ai-blog/anthropic-api-key",
+    )  # type: ignore[call-arg]
     captured: dict[str, str | None] = {}
 
     def _fetch(secret_id: str, region: str | None) -> str:
@@ -36,7 +40,11 @@ def test_resolves_from_secrets_manager_when_no_override() -> None:
 
 
 def test_secrets_failure_raises_actionable_error() -> None:
-    settings = Settings(_env_file=None, anthropic_api_key=None)  # type: ignore[call-arg]
+    settings = Settings(
+        _env_file=None,
+        anthropic_api_key=None,
+        anthropic_secret_id="ai-blog/anthropic-api-key",
+    )  # type: ignore[call-arg]
 
     def _boom(_id: str, _region: str | None) -> str:
         raise RuntimeError("no aws creds")
@@ -102,7 +110,11 @@ def test_openai_secret_uses_its_own_id_and_region(
     monkeypatch.delenv("OPENAI_SECRET_ID", raising=False)
     if region:
         monkeypatch.setenv("OPENAI_REGION", region)
-    settings = Settings(_env_file=None, anthropic_api_key="test-anthropic")  # type: ignore[call-arg]
+    settings = Settings(
+        _env_file=None,
+        anthropic_api_key="test-anthropic",
+        openai_secret_id="ai-blog/openai-api-key",
+    )  # type: ignore[call-arg]
 
     def fetch(secret_id: str, resolved_region: str | None) -> str:
         assert (secret_id, resolved_region) == ("ai-blog/openai-api-key", region or "us-east-1")
@@ -115,7 +127,7 @@ def test_openai_secret_errors_hide_underlying_exception(monkeypatch: pytest.Monk
     import traceback
 
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    settings = Settings(_env_file=None)  # type: ignore[call-arg]
+    settings = Settings(_env_file=None, openai_secret_id="ai-blog/openai-api-key")  # type: ignore[call-arg]
 
     def fail(_id: str, _region: str | None) -> str:
         raise ValueError("private-key-in-error")
@@ -128,9 +140,20 @@ def test_openai_secret_errors_hide_underlying_exception(monkeypatch: pytest.Monk
 
 def test_openai_rejects_empty_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    settings = Settings(_env_file=None)  # type: ignore[call-arg]
+    settings = Settings(_env_file=None, openai_secret_id="ai-blog/openai-api-key")  # type: ignore[call-arg]
     with pytest.raises(RuntimeError, match="empty"):
         settings.resolve_openai_api_key(fetch=lambda _id, _region: " \n")
+
+    # Blank/whitespace OPENAI_API_KEY is normalized to unset: with no openai_secret_id it raises
+    # an actionable missing-credentials error naming OPENAI_API_KEY without probing AWS.
     monkeypatch.setenv("OPENAI_API_KEY", " ")
-    with pytest.raises(RuntimeError, match="empty"):
+    with pytest.raises(RuntimeError, match="OPENAI_API_KEY"):
         Settings(_env_file=None).resolve_openai_api_key(fetch=lambda *_: pytest.fail())  # type: ignore[call-arg]
+
+    # With an explicit openai_secret_id under default env_first, blank OPENAI_API_KEY falls through
+    # to the explicit AWS secret.
+    with_secret = Settings(_env_file=None, openai_secret_id="ai-blog/openai-api-key")  # type: ignore[call-arg]
+    assert (
+        with_secret.resolve_openai_api_key(fetch=lambda sid, _reg: f"secret:{sid}")
+        == "secret:ai-blog/openai-api-key"
+    )

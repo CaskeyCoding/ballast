@@ -131,36 +131,31 @@ It runs the pull request's code next to the private terms.
 2. Run the full gate on `main`. It must print `local-ci PASSED`.
 3. Read through the whole tree once more for anything that should not be public.
 
-## Provisional `v0.1.0` Release Candidate and `ballast-llm` PyPI Release Gate
+## `ballast-llm` PyPI Trusted Publishing
 
-> **Provisional release plan:** The consolidated `v0.1.0` release candidate below is
-> **provisional** pending maintainer confirmation and owner approval. Consolidating into a single
-> `v0.1.0` release candidate avoids duplicate paid evaluation runs. Do not create git tags
-> (`v0.1.0`) or upload `ballast-llm` distributions to PyPI until candidate-specific live evaluation
-> passes AND Eric explicitly approves.
+Ballast is packaged for PyPI under the distribution name `ballast-llm` while keeping the Python
+import package name `ballast` and the console entry point `ballast` (`ballast.cli:main`).
 
-### Consolidated provisional `v0.1.0` RC checklist (`ballast-llm` on PyPI)
+Publication runs through `.github/workflows/publish-pypi.yml` using PyPI OIDC Trusted Publishing:
 
-- [x] PR #42: Claude 5.5 default models and unusable-reply rejection (merged).
-- [x] PR #44: opt-in OpenAI GPT-6 provider (merged).
-- [ ] PR #31: package default `ballast/gateway/policy.yaml` in wheels.
-- [ ] PR #25 + index isolation: custom corpus directory support with isolated index state.
-- [ ] K3.2 contributor checks + SEC-7 leak-scan documentation and enforcement.
-- [ ] W1-A (#32): flexible user corpus (`.md`/`.txt`), configurable policy, and reusable `CorpusIndex`.
-- [ ] W1-B (#34): retrieved-content injection defense, offline topicality, and post-rerank truncation/prefix sync.
-- [ ] W1-C (#33): async gateway, concurrent independent hooks, safe streaming, opt-in provenance, and stdio MCP server.
-- [ ] W2-A (#37): env-first credentials, offline preset, and caching (**held** pending verified isolated paid-runner invocation via `isolated_runner_env` and AWS OpenAI key confirmation).
-- [ ] W2-B (#35): opt-in Gemini provider.
-- [ ] W2-C (#36): unified `ballast` CLI, `ballast-llm` PyPI packaging, and versioned install docs.
-- [ ] Wheel verification on the consolidated `v0.1.0` release candidate: `ballast_llm-*.whl` includes `ballast/cli.py`, `ballast/py.typed`, `ballast/gateway/policy.yaml`, and `ballast/mcp/server.py`, leaks no `tests/`, `eval/`, `corpus/`, or private files, and passes offline CLI (`ballast --version`, `ballast guard`, `ballast mcp --offline`) and `PolicyGuard.from_yaml()` smoke checks from a fresh install outside the checkout.
-- [ ] Candidate-specific live evaluation evidence recorded for the consolidated `v0.1.0` candidate commit and gate green (`local-ci PASSED`).
-- [ ] Explicit maintainer approval from Eric before tagging `v0.1.0` or uploading `ballast-llm` to PyPI.
+- Triggered only on GitHub `release` (`published`) or manual `workflow_dispatch` (never on `push`
+  or `pull_request`).
+- Top-level workflow permissions stay read-only (`contents: read`).
+- `id-token: write` is scoped strictly to the `publish` job in the protected GitHub `pypi`
+  environment, with zero stored PyPI API tokens or secrets.
+- Every GitHub Action `uses:` reference is pinned to a full 40-character commit SHA, and checkout
+  uses `persist-credentials: false`.
 
-### Mandatory release-gate rule
+### Pre-release checks
 
-- **Candidate-specific live evaluation evidence is required for the `v0.1.0` release candidate**
-  within existing approval and spending gates. Changes that modify quarantine, ranking, or prompt
-  context (such as W1-B) are answer-affecting and **cannot** rely on prior evaluation runs from
-  earlier commits.
-- **Git tags (`v0.1.0`) and PyPI uploads (`ballast-llm`) remain strictly held** until
-  candidate-specific live evaluation passes AND Eric explicitly approves.
+Before creating a GitHub release or manually dispatching publication:
+
+1. Verify the clean-copy wheel smoke test passes: the built `ballast_llm-*.whl` packages
+   `ballast/cli.py`, `ballast/py.typed`, and `ballast/gateway/policy.yaml`, leaks no `tests/`,
+   `eval/`, `corpus/`, `scripts/`, `.github/`, `.githooks/`, or private files, and passes offline
+   CLI and `PolicyGuard.from_yaml()` checks outside the repository checkout.
+2. Confirm `BALLAST_STRICT_LOCK=1 python -m pytest` and `python scripts/local_ci.py` are green on
+   the release commit.
+3. Whenever answer-affecting code changes, record a candidate-specific live evaluation on `main`
+   in `eval/history.jsonl` before releasing.
+4. Obtain explicit project approval before creating a release tag or dispatching PyPI publication.

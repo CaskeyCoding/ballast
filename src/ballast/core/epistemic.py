@@ -7,7 +7,7 @@ into confident assertions in later hops ("epistemic laundering").
 This module models claim provenance as a bounded meet-semilattice using only the Python standard
 library:
 
-- `EpistemicGrade`: total order from `ABSTAINED (0)` to `CITED_FACT (3)` with strict per-grade
+- `EpistemicGrade`: total order from `ABSTAINED (0)` to `CITED (3)` with strict per-grade
   confidence ceilings.
 - `EpistemicEnvelope`: immutable provenance envelope carrying grade, bounded confidence, verified
   evidence chunk IDs, unresolved missing axes, hop depth, and lineage.
@@ -107,7 +107,7 @@ class EpistemicGrade(IntEnum):
     ABSTAINED = 0
     HYPOTHESIS = 1
     BOUNDED_INFERENCE = 2
-    CITED_FACT = 3
+    CITED = 3
 
 
 GRADE_CONFIDENCE_CAPS: Mapping[EpistemicGrade, float] = MappingProxyType(
@@ -115,7 +115,7 @@ GRADE_CONFIDENCE_CAPS: Mapping[EpistemicGrade, float] = MappingProxyType(
         EpistemicGrade.ABSTAINED: 0.0,
         EpistemicGrade.HYPOTHESIS: 0.49,
         EpistemicGrade.BOUNDED_INFERENCE: 0.79,
-        EpistemicGrade.CITED_FACT: 1.0,
+        EpistemicGrade.CITED: 1.0,
     }
 )
 
@@ -171,7 +171,7 @@ def detect_certainty_paraphrase_upgrade(
     effective_grade: EpistemicGrade,
 ) -> bool:
     """Return True when a non-fact relay injects assertive certainty phrasing absent upstream."""
-    if effective_grade >= EpistemicGrade.CITED_FACT:
+    if effective_grade >= EpistemicGrade.CITED:
         return False
     source_markers = _matched_assertive_markers(source_statement)
     proposed_markers = _matched_assertive_markers(proposed_statement)
@@ -230,8 +230,8 @@ class EpistemicEnvelope:
             )
         if self.hop_depth < 0:
             raise ValueError(f"hop_depth must be >= 0, got {self.hop_depth}")
-        if self.grade == EpistemicGrade.CITED_FACT and not self.evidence_chunk_ids:
-            raise ValueError("CITED_FACT requires at least one evidence_chunk_id")
+        if self.grade == EpistemicGrade.CITED and not self.evidence_chunk_ids:
+            raise ValueError("CITED requires at least one evidence_chunk_id")
 
     def epistemic_state(self) -> EpistemicState:
         """Project onto the algebraic semilattice carrier (ignoring hop metadata)."""
@@ -594,7 +594,7 @@ def upgrade_with_evidence(
 
     Raises `EpistemicLaunderingError` whenever the supplied chunk IDs are missing from
     `corpus_index`, do not add novel evidence, fail to cover the discharged axes or claim topic,
-    leave missing axes unresolved for `CITED_FACT`, or exceed the target grade's confidence cap.
+    leave missing axes unresolved for `CITED`, or exceed the target grade's confidence cap.
     """
     target_claim_id = claim_id or envelope.claim_id
     target_statement = updated_statement or envelope.statement
@@ -637,12 +637,10 @@ def upgrade_with_evidence(
         if not statement_covered and not discharged_axes:
             violations.append("evidence_does_not_cover_claim")
 
-    if target_grade == EpistemicGrade.CITED_FACT and remaining_axes:
+    if target_grade == EpistemicGrade.CITED and remaining_axes:
         violations.append("unresolved_missing_axes")
 
-    if target_grade == EpistemicGrade.CITED_FACT and not (
-        envelope.evidence_chunk_ids | valid_supplied
-    ):
+    if target_grade == EpistemicGrade.CITED and not (envelope.evidence_chunk_ids | valid_supplied):
         violations.append("missing_fact_citation")
 
     if violations:
@@ -764,7 +762,7 @@ def relay_claim(
                 actor=actor,
                 claim_id=target_claim_id,
             )
-            # Re-verify certainty phrasing against the upgraded grade (if still < CITED_FACT).
+            # Re-verify certainty phrasing against the upgraded grade (if still < CITED).
             if detect_certainty_paraphrase_upgrade(
                 source.statement, upgraded.statement, upgraded.grade
             ):
@@ -774,7 +772,7 @@ def relay_claim(
                 extra_missing = req_missing_axes - source.missing_axes
                 final_missing = upgraded.missing_axes | extra_missing
                 final_grade = upgraded.grade
-                if final_missing and final_grade == EpistemicGrade.CITED_FACT:
+                if final_missing and final_grade == EpistemicGrade.CITED:
                     final_grade = EpistemicGrade.BOUNDED_INFERENCE
                 final_conf = min(upgraded.confidence_bound, GRADE_CONFIDENCE_CAPS[final_grade])
                 final_env = EpistemicEnvelope(
@@ -812,7 +810,7 @@ def relay_claim(
 
     enforced_grade = EpistemicGrade(min(source.grade, req_grade))
     enforced_evidence = valid_source | valid_new
-    if enforced_grade == EpistemicGrade.CITED_FACT and not enforced_evidence:
+    if enforced_grade == EpistemicGrade.CITED and not enforced_evidence:
         enforced_grade = EpistemicGrade.ABSTAINED
 
     grade_cap = GRADE_CONFIDENCE_CAPS[enforced_grade]
