@@ -11,17 +11,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from ballast.core.config import Settings
+from ballast.core.config import ModelRegistry, Settings
 from ballast.core.cost import BudgetExceeded, CostMeter
 from ballast.core.embed import Embedder, get_embedder
 from ballast.core.epistemic import CorpusIndex
 from ballast.core.index import (
     RetrievalIndex,
+    build_retrieval_index,
     embedder_identifier,
     require_saved_embedder_id,
     validate_retrieval_index_match,
@@ -29,7 +31,8 @@ from ballast.core.index import (
 from ballast.core.ingest import CORPUS_DIR, chunk_corpus, upsert_chunks
 from ballast.core.llm import LLMClient, LLMError
 from ballast.core.providers import create_client, create_registry
-from ballast.core.store import ChromaStore, get_corpus_store
+from ballast.core.store import ChromaStore, InMemoryVectorStore, get_corpus_store
+from ballast.core.testing import FakeLLMClient
 from ballast.core.trace import MeteredClient, Trace
 from ballast.gateway.compose import HookContext, compose_post, compose_pre
 from ballast.gateway.fallback import INSUFFICIENT
@@ -155,8 +158,92 @@ def build_gateway(
     )
 
 
+def _reconfigure_stdio() -> None:
+    """Replace unencodable console characters instead of crashing on piped stdout/stderr."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="backslashreplace")
+            except (OSError, ValueError):
+                pass
+
+
+def _run_offline(question: str, *, show_trace: bool = False) -> bool:
+    """Keyless offline path for `OFFLINE=true python -m ballast.rag.ask`."""
+    offline_settings = Settings.offline()
+    trace = Trace(run_id=uuid.uuid4().hex[:8])
+    ctx = HookContext(FakeLLMClient(default=""), ModelRegistry(), offline_settings)
+
+    offline_index: RetrievalIndex | None = None
+    if CORPUS_DIR.is_dir():
+        offline_index = build_retrieval_index(
+            CORPUS_DIR,
+            settings=offline_settings,
+            store=InMemoryVectorStore(),
+        )
+
+    def offline_handler(q: str, _correction: str | None) -> Answer:
+        citations: list[dict[str, str]] = []
+        if offline_index is not None:
+            hits = offline_index.store.search(offline_index.embedder.embed(q), k=3)
+            for hit in hits:
+                chunk = hit.chunk
+                citations.append(
+                    {
+                        "title": chunk.title,
+                        "source": chunk.source,
+                        "url": chunk.url,
+                        "chunk_id": chunk.chunk_id,
+                    }
+                )
+        return Answer(
+            text=(
+                "Offline mode: no LLM provider was called. "
+                "Input guardrails and local retrieval ran without API keys."
+            ),
+            citations=citations,
+        )
+
+    gateway = Gateway(
+        offline_handler,
+        pre_hooks=compose_pre(offline_settings.pre_hooks, ctx),
+        post_hooks=[],
+        trace=trace,
+        include_provenance=False,
+    )
+    print(f"\nQ: {question}\n")
+    response = gateway.process(question)
+
+    print("Guardrails:")
+    for entry in response.audit:
+        flag = "BLOCK" if entry.action == "block" else entry.action.upper()
+        detail = f" ({entry.rule}: {entry.reason})" if entry.rule else ""
+        print(f"  - [{entry.stage}] {entry.hook}: {flag}{detail}")
+
+    print("\nAnswer:\n" + response.answer.text)
+    if response.answer.citations:
+        print("\nNearest documents:")
+        seen: set[str] = set()
+        for c in response.answer.citations:
+            if c["chunk_id"] in seen:
+                continue
+            seen.add(c["chunk_id"])
+            print(f"  - {c['title']} ({c['url']})")
+    print(
+        f"\n[blocked={response.blocked} · offline=True · cost ${trace.total_cost_usd:.5f} · "
+        f"{trace.total_tokens} tokens · {trace.total_latency_s:.2f}s]"
+    )
+    if show_trace:
+        print("\nTrace:\n" + json.dumps(trace.to_dict(), indent=2))
+    return True
+
+
 def run(question: str, *, show_trace: bool = False) -> bool:
     """Answer one question. Returns False when a model call failed, so there is no real answer."""
+    if Settings().offline_mode:
+        return _run_offline(question, show_trace=show_trace)
+
     trace = Trace(run_id=uuid.uuid4().hex[:8])
     gateway = build_gateway(trace)
 
@@ -177,7 +264,7 @@ def run(question: str, *, show_trace: bool = False) -> bool:
 
     # The pipeline answers a failed call with the same words as an honest "not enough information".
     failures = [f"{d.outcome}: {d.reason}" for d in trace.decisions if d.kind == "node_error"]
-    failed = bool(failures) and response.answer.text == INSUFFICIENT
+    failed = bool(failures) and (response.blocked or response.answer.text.strip() == INSUFFICIENT)
     if failed:
         print("\nNo answer: a model call failed (" + "; ".join(failures) + ")")
     else:
@@ -200,6 +287,7 @@ def run(question: str, *, show_trace: bool = False) -> bool:
 
 
 def main() -> None:
+    _reconfigure_stdio()
     parser = argparse.ArgumentParser(description="Ask the gateway-wrapped RAG pipeline a question.")
     parser.add_argument("question", help="the question to ask")
     parser.add_argument("--show-trace", action="store_true", help="print the full run trace")

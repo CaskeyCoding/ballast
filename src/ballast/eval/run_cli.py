@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import sys
 import tempfile
 import uuid
 from collections.abc import Mapping, Sequence
@@ -69,7 +70,7 @@ from ballast.eval.runner import (
     warn_if_unsaved,
     write_results,
 )
-from ballast.eval.schema import load_golden
+from ballast.eval.schema import GOLDEN_PATH, load_golden
 from ballast.gateway.compose import HookContext, compose_post, compose_pre
 from ballast.gateway.gateway import Gateway
 from ballast.gateway.policy import load_rules
@@ -130,7 +131,19 @@ def validate_run_model_inputs(settings: Settings) -> None:
         validate_model_identifier_value(model_id, "models")
 
 
+def _reconfigure_stdio() -> None:
+    """Replace unencodable console characters instead of crashing on piped stdout/stderr."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="backslashreplace")
+            except (OSError, ValueError):
+                pass
+
+
 def main() -> None:
+    _reconfigure_stdio()
     parser = argparse.ArgumentParser(description="Run the eval suite over the golden set.")
     parser.add_argument("--limit", type=int, default=None, help="run only the first N records")
     parser.add_argument("--only", default=None, help="comma-separated golden ids (subset run)")
@@ -141,7 +154,24 @@ def main() -> None:
     corpus_dir, strict = resolve_eval_corpus_options(corpus_option, strict_option)
     policy_path = resolve_eval_policy_options(eval_policy_from_env())
 
-    settings = Settings().model_copy(update={"cache_enabled": False})
+    initial_settings = Settings()
+    if initial_settings.offline_mode:
+        print(
+            "error: ballast eval requires a live LLM provider and cannot run when OFFLINE=true "
+            "(unset OFFLINE / OFFLINE_MODE)",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+    if not GOLDEN_PATH.is_file() or not corpus_dir.is_dir():
+        print(
+            "error: ballast eval requires a repository clone containing eval/golden.jsonl and "
+            "a corpus directory (it cannot run from a package install alone)",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+    settings = initial_settings.model_copy(update={"cache_enabled": False})
     try:
         validate_run_model_inputs(settings)
         registry = create_registry(settings)

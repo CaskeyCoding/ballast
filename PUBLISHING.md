@@ -130,3 +130,61 @@ It runs the pull request's code next to the private terms.
 1. Run a live evaluation and record it in `eval/history.jsonl` through a pull request.
 2. Run the full gate on `main`. It must print `local-ci PASSED`.
 3. Read through the whole tree once more for anything that should not be public.
+
+## `ballast-llm` PyPI Trusted Publishing
+
+Ballast is packaged for PyPI under the distribution name `ballast-llm` while keeping the Python
+import package name `ballast` and the console entry point `ballast` (`ballast.cli:main`).
+
+Publication runs through `.github/workflows/publish-pypi.yml` using PyPI OIDC Trusted Publishing:
+
+- Triggered only on GitHub `release` (`published`) or manual `workflow_dispatch` (never on `push`
+  or `pull_request`).
+- Before building, the `build` job requires `GITHUB_REF` to equal `refs/tags/v<version>` matching
+  `[project].version` in `pyproject.toml`.
+- Top-level workflow permissions stay read-only (`contents: read`).
+- `id-token: write` is scoped strictly to the `publish` job targeting the GitHub `pypi`
+  environment, with zero stored PyPI API tokens or secrets.
+- Every GitHub Action `uses:` reference is pinned to a full 40-character commit SHA, and checkout
+  uses `persist-credentials: false`.
+
+### One-time setup before first publication
+
+Neither the GitHub `pypi` environment nor the PyPI publisher is created automatically by merging
+the workflow. Complete these setup steps in order before the first release:
+
+1. Add a GitHub tag ruleset for `v*` that blocks updating and deleting tags.
+2. Create the GitHub `pypi` environment **before** registering the PyPI publisher (Repository
+   Settings, Environments, New environment):
+   - Name: `pypi`
+   - Required reviewers: `CaskeyCoding`
+   - Prevent self-review: Off (single maintainer)
+   - Allow administrators to bypass: Off
+   - Deployment branches and tags: Selected only, one tag rule `v*` (no branch rule)
+   - Secrets: None
+3. Register the pending publisher on PyPI (Account, Publishing, Add a new pending publisher,
+   GitHub):
+   - PyPI project name: `ballast-llm`
+   - Owner: `CaskeyCoding`
+   - Repository name: `ballast`
+   - Workflow name: `publish-pypi.yml`
+   - Environment name: `pypi`
+   Note that a pending publisher does not reserve the project name until the first upload succeeds.
+
+### Pre-release checks
+
+Before creating a GitHub release or manually dispatching publication:
+
+1. Set the target release version in `pyproject.toml`, `src/ballast/__init__.py`, and
+   `tests/test_smoke.py` so it matches the new `v<version>` tag (PyPI never allows replacing an
+   existing version, and GitHub tag `v0.0.1` already points to an earlier snapshot).
+2. Verify the clean-copy wheel and sdist smoke tests pass: `ballast_llm-*.whl` packages
+   `ballast/cli.py`, `ballast/py.typed`, `ballast/gateway/policy.yaml`, and `LICENSE`; the sdist
+   omits `tests/`; neither archive leaks `eval/`, `corpus/`, `scripts/`, `.github/`, `.githooks/`,
+   or private files; and offline CLI and `PolicyGuard.from_yaml()` checks pass outside the
+   repository checkout.
+3. Confirm `BALLAST_STRICT_LOCK=1 python -m pytest` and `python scripts/local_ci.py` are green on
+   the release commit.
+4. Whenever answer-affecting code changes, record a candidate-specific live evaluation on `main`
+   in `eval/history.jsonl` before releasing.
+5. Obtain explicit project approval before creating a release tag or dispatching PyPI publication.
