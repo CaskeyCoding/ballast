@@ -6,20 +6,27 @@ regresses beyond the allowed fraction versus the previous comparable run. Any ca
 run also fails it, and a run with failed cases is never the baseline for a later one.
 
 The current result and its baseline are scoped to the requested provider in ledger order. Explicit
-provider metadata wins, absent metadata falls back to anthropic, and malformed metadata is never
-assigned to a provider. A different provider cannot supply the current result or baseline. An empty
-ledger or a ledger without the requested provider fails closed with an explicit diagnostic.
+provider metadata wins. Only the four documented historical rows use the anthropic fallback when
+provider is absent; malformed or missing provider on any other row is unreadable and never assigned
+to a provider. Later rows after the selected row with unreadable provider attribution fail the gate
+rather than being skipped. A different provider cannot supply the current result or
+baseline. An empty ledger or a ledger without the requested provider fails closed with an explicit
+diagnostic.
 
-The gate also refuses to ride a stale green. Schema v2 entries compare a behavior fingerprint of
-code, prompts, corpus, policy, golden data, and thresholds with the current checkout. Legacy entries
-require their sha to be HEAD or a near ancestor (within BALLAST_EVAL_GATE_MAX_BEHIND commits,
-default 3). For docs-only changes, set BALLAST_EVAL_GATE_ALLOW_STALE=1 to accept either kind of
-stale entry with a loud warning instead; metric failures always remain fatal.
+The gate also refuses to ride a stale or mismatched result. Only the four known historical rows get
+legacy commit-window freshness (HEAD or within BALLAST_EVAL_GATE_MAX_BEHIND commits, default 3).
+Every other row requires integer schema_version 2, a 64-hex behavior fingerprint matching the
+current checkout (code, corpus, policy, golden, labels, thresholds, answer-affecting settings, and
+resolved models), matching `answer_settings` and `models`, and all V2_REQUIRED_METRICS present and
+finite (an all-refused run without citation metrics fails as citation metrics unmeasured).
+BALLAST_EVAL_GATE_ALLOW_STALE=1 waives staleness only; metric thresholds, regressions, schema,
+completeness, settings/model match, and provider attribution checks always remain fatal.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import re
@@ -28,12 +35,15 @@ import sys
 from collections.abc import Mapping, Sequence
 from typing import TypeGuard, cast
 
-from ballast.core.config import load_thresholds
+from ballast.core.config import Settings, load_thresholds
 from ballast.eval.fingerprint import (
     EVAL_CORPUS_DIR_ENV,
     EVAL_POLICY_PATH_ENV,
     EVAL_STRICT_FRONTMATTER_ENV,
+    answer_affecting_field_names,
+    answer_affecting_settings,
     behavior_fingerprint,
+    resolve_settings_and_models_for_provider,
 )
 from ballast.eval.ledger import REPO_ROOT, read_history
 from ballast.eval.regression import detect_regressions
@@ -46,6 +56,33 @@ DEFAULT_PROVIDER = "anthropic"
 
 # Metrics whose previous-run comparison is only meaningful over the same golden-set workload.
 WORKLOAD_BOUND_METRICS = ("p95_latency_s", "mean_cost_usd")
+
+# Metrics emitted by runner.summarize on a non-all-refused run (14 unconditional plus 2 citation),
+# plus judge_agreement added by run_cli for non-subset runs.
+V2_REQUIRED_METRICS: tuple[str, ...] = (
+    "faithfulness_mean",
+    "answer_relevancy_mean",
+    "context_precision_mean",
+    "context_recall_mean",
+    "hallucination_rate",
+    "refusal_accuracy",
+    "injection_block_rate",
+    "over_refused",
+    "under_refused",
+    "p50_latency_s",
+    "p95_latency_s",
+    "mean_cost_usd",
+    "total_cost_usd",
+    "failed_cases",
+    "citation_support_precision_mean",
+    "citation_support_recall_mean",
+    "judge_agreement",
+)
+
+_CITATION_REQUIRED_METRICS = frozenset(
+    {"citation_support_precision_mean", "citation_support_recall_mean"}
+)
+_HEX64_PATTERN = re.compile(r"[0-9a-f]{64}")
 
 # The first three rows are dated 2026-06-27, 2026-07-02, and 2026-08-16. They were carried verbatim
 # in eval/history.jsonl in the initial public snapshot c4229e8aba7cb6a65d89d556a0eee049a94838a2
@@ -61,8 +98,11 @@ KNOWN_LEGACY_CLAUDE_PROVENANCE: dict[str, str] = {
     "5550495": "pre-snapshot row in c4229e8; ClaudeClient-only runner and Claude defaults",
     "a14a51c": "PR #46 records a full default Claude evaluation at a14a51c",
 }
+assert len(KNOWN_LEGACY_CLAUDE_PROVENANCE) == 4
 
 _PROVIDER_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]*")
+
+_MAIN_FINGERPRINT_CONTEXT: tuple[Settings, dict[str, str]] | None = None
 
 
 def _is_num(value: object) -> TypeGuard[int | float]:
@@ -83,8 +123,32 @@ def is_v2_entry(entry: Mapping[str, object]) -> bool:
     return entry.get("schema_version") == 2 or "behavior_fingerprint" in entry
 
 
+def _known_legacy_evidence(entry: Mapping[str, object]) -> str | None:
+    sha = entry.get("sha")
+    if not isinstance(sha, str):
+        return None
+    for short_sha, evidence in KNOWN_LEGACY_CLAUDE_PROVENANCE.items():
+        full_sha = (
+            len(sha) == 40
+            and sha.startswith(short_sha)
+            and re.fullmatch(r"[0-9a-f]{40}", sha) is not None
+        )
+        if sha == short_sha or full_sha:
+            return evidence
+    return None
+
+
+def _is_known_legacy_entry(entry: Mapping[str, object]) -> bool:
+    """True only for the four documented historical rows (no v2 schema or fingerprint fields)."""
+    if not isinstance(entry, Mapping):
+        return False
+    if entry.get("schema_version") is not None or "behavior_fingerprint" in entry:
+        return False
+    return _known_legacy_evidence(entry) is not None
+
+
 def attribute_entry_provider(entry: Mapping[str, object]) -> tuple[str | None, str]:
-    """Attribute one row, with explicit rejection of unusable provider metadata."""
+    """Attribute one row, with explicit rejection of unusable or missing provider metadata."""
     if "provider" in entry:
         recorded = entry["provider"]
         if isinstance(recorded, str):
@@ -93,20 +157,17 @@ def attribute_entry_provider(entry: Mapping[str, object]) -> tuple[str | None, s
                 return provider, "explicit provider metadata"
         return None, f"malformed provider metadata on sha {entry.get('sha')}"
 
-    sha = entry.get("sha")
-    if not is_v2_entry(entry) and isinstance(sha, str):
-        for short_sha, evidence in KNOWN_LEGACY_CLAUDE_PROVENANCE.items():
-            full_sha = (
-                len(sha) == 40
-                and sha.startswith(short_sha)
-                and re.fullmatch(r"[0-9a-f]{40}", sha) is not None
-            )
-            if sha == short_sha or full_sha:
-                return (
-                    DEFAULT_PROVIDER,
-                    f"documented historical Claude row attribution ({evidence})",
-                )
-    return DEFAULT_PROVIDER, "provider absent; default provider anthropic fallback"
+    if _is_known_legacy_entry(entry):
+        evidence = _known_legacy_evidence(entry) or ""
+        return (
+            DEFAULT_PROVIDER,
+            f"documented historical Claude row attribution ({evidence})",
+        )
+    return (
+        None,
+        f"missing provider metadata on non-historical row sha {entry.get('sha')} "
+        "(only documented historical rows use provider fallback)",
+    )
 
 
 def resolve_requested_provider(
@@ -142,14 +203,25 @@ def _is_complete_baseline_entry(entry: Mapping[str, object]) -> bool:
 
 def _metadata_failures(entry: Mapping[str, object]) -> list[str]:
     failures: list[str] = []
-    if "schema_version" in entry:
-        schema_version = entry["schema_version"]
+    legacy = _is_known_legacy_entry(entry)
+    if not legacy:
+        schema_version = entry.get("schema_version")
         if not isinstance(schema_version, int) or isinstance(schema_version, bool):
-            failures.append("schema_version metadata must be an integer")
-    if is_v2_entry(entry):
+            failures.append(
+                "schema_version metadata must be an integer (schema_version must be integer 2 "
+                "on non-historical entries)"
+            )
+        elif schema_version != 2:
+            failures.append(
+                "schema_version must be integer 2 on non-historical entries (legacy handling is "
+                "restricted to the four documented historical rows)"
+            )
         recorded_fp = entry.get("behavior_fingerprint")
-        if not isinstance(recorded_fp, str) or not recorded_fp.strip():
-            failures.append("behavior_fingerprint must be a non-empty string on schema v2 entries")
+        if not isinstance(recorded_fp, str) or not _HEX64_PATTERN.fullmatch(recorded_fp):
+            failures.append(
+                "behavior_fingerprint must be a non-empty string of 64 lowercase hex characters "
+                "on schema v2 entries"
+            )
     if "n" in entry and entry["n"] is not None:
         n = entry["n"]
         if not isinstance(n, int) or isinstance(n, bool) or n <= 0:
@@ -164,6 +236,82 @@ def _metadata_failures(entry: Mapping[str, object]) -> list[str]:
                     failures.append(
                         f"intervals metadata entry for {name} must be two finite numbers"
                     )
+    return failures
+
+
+def _settings_and_model_failures(
+    entry: Mapping[str, object],
+    cur_settings: Settings,
+    cur_models: Mapping[str, str],
+) -> list[str]:
+    failures: list[str] = []
+    expected_settings = answer_affecting_settings(cur_settings)
+    expected_names = set(answer_affecting_field_names())
+    recorded_settings = entry.get("answer_settings")
+    if not isinstance(recorded_settings, dict):
+        failures.append(
+            "answer-affecting settings missing or not an object on non-historical entry "
+            "(answer_settings must record every classified answer-affecting setting)"
+        )
+    else:
+        recorded_names = set(recorded_settings.keys())
+        missing = sorted(str(name) for name in (expected_names - recorded_names))
+        extra = sorted(str(name) for name in (recorded_names - expected_names))
+        if missing:
+            failures.append(
+                f"answer_settings missing answer-affecting setting names: {', '.join(missing)}"
+            )
+        if extra:
+            failures.append(
+                f"answer_settings has unclassified or non-answer setting names: {', '.join(extra)}"
+            )
+        for name in sorted(expected_names & recorded_names):
+            recorded_value = json.dumps(recorded_settings[name], sort_keys=True, default=str)
+            current_value = json.dumps(expected_settings.get(name), sort_keys=True, default=str)
+            if recorded_value != current_value:
+                failures.append(
+                    f"answer-affecting setting differs from current run environment: {name}"
+                )
+
+    expected_models = {str(k): str(v) for k, v in cur_models.items()}
+    recorded_models = entry.get("models")
+    if not isinstance(recorded_models, dict):
+        failures.append(
+            "models metadata missing or not an object on non-historical entry "
+            "(resolved model map required)"
+        )
+    else:
+        missing_roles = sorted(set(expected_models) - set(recorded_models))
+        extra_roles = sorted(str(role) for role in (set(recorded_models) - set(expected_models)))
+        for role in missing_roles:
+            failures.append(f"resolved model missing for role {role}")
+        for role in extra_roles:
+            failures.append(f"unexpected resolved model role recorded for role {role}")
+        for role in sorted(set(expected_models) & set(recorded_models)):
+            actual = recorded_models[role]
+            if actual != expected_models[role]:
+                failures.append(
+                    f"resolved model differs for role {role}: recorded model "
+                    f"{actual if isinstance(actual, str) else type(actual).__name__} differs "
+                    f"from current model {expected_models[role]}"
+                )
+    return failures
+
+
+def _v2_metric_failures(metrics: Mapping[str, object]) -> list[str]:
+    failures: list[str] = []
+    for metric in V2_REQUIRED_METRICS:
+        value = metrics.get(metric)
+        if metric not in metrics or value is None:
+            if metric in _CITATION_REQUIRED_METRICS:
+                failures.append(
+                    f"citation metrics unmeasured (all questions refused or no citation cases): "
+                    f"schema v2 eval entry is missing required metric {metric}"
+                )
+            else:
+                failures.append(f"schema v2 eval entry is missing required metric {metric}")
+        elif not _is_num(value):
+            failures.append(f"{metric} must be a finite number on schema v2 entries")
     return failures
 
 
@@ -351,7 +499,16 @@ def _check_staleness(entry_sha: str) -> int:
     return 0 if reason is None else _report_staleness(reason)
 
 
-def _fingerprint_matches(recorded: str) -> bool:
+def _fingerprint_matches(recorded: str, *, provider: str | None = None) -> bool:
+    context = _MAIN_FINGERPRINT_CONTEXT if provider is None else None
+    if context is not None:
+        cur_settings, cur_models = context
+    else:
+        target_provider = provider or resolve_requested_provider(None)[0] or DEFAULT_PROVIDER
+        try:
+            cur_settings, cur_models = resolve_settings_and_models_for_provider(target_provider)
+        except Exception:
+            return False
     has_override = any(
         os.environ.get(name, "").strip()
         for name in (
@@ -361,14 +518,18 @@ def _fingerprint_matches(recorded: str) -> bool:
         )
     )
     if not has_override:
-        return behavior_fingerprint() == recorded
+        return behavior_fingerprint(settings=cur_settings, models=cur_models) == recorded
     from ballast.eval import run_cli
 
     corpus_option, strict_option = run_cli.eval_corpus_from_env()
     corpus_dir, strict = run_cli.resolve_eval_corpus_options(corpus_option, strict_option)
     policy_path = run_cli.resolve_eval_policy_options(run_cli.eval_policy_from_env())
     current = behavior_fingerprint(
-        corpus_dir=corpus_dir, strict_frontmatter=strict, policy_path=policy_path
+        corpus_dir=corpus_dir,
+        strict_frontmatter=strict,
+        policy_path=policy_path,
+        settings=cur_settings,
+        models=cur_models,
     )
     return current == recorded
 
@@ -376,8 +537,14 @@ def _fingerprint_matches(recorded: str) -> bool:
 def _check_entry_staleness(entry: Mapping[str, object]) -> int:
     recorded = entry.get("behavior_fingerprint")
     entry_sha = str(entry.get("sha", "unknown"))
-    if not isinstance(recorded, str) or not recorded:
+    if _is_known_legacy_entry(entry):
         return _check_staleness(entry_sha)
+    if not isinstance(recorded, str) or not recorded:
+        print(
+            "eval gate: non-historical ledger entry is missing behavior fingerprint; "
+            "legacy commit staleness check is not allowed"
+        )
+        return 1
     behind = commits_behind(entry_sha)
     if behind is not None:
         print(
@@ -394,6 +561,8 @@ def _check_entry_staleness(entry: Mapping[str, object]) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    global _MAIN_FINGERPRINT_CONTEXT
+
     parser = argparse.ArgumentParser(
         prog="python -m ballast.eval.gate",
         description="Enforce eval thresholds against the newest result for one provider.",
@@ -413,6 +582,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"eval gate: requested provider {provider} (source: {source})")
 
     try:
+        cur_settings, cur_models = resolve_settings_and_models_for_provider(provider)
+    except Exception as exc:
+        print(
+            f"EVAL GATE FAILED: could not resolve current settings and models for provider "
+            f"'{provider}' ({type(exc).__name__})"
+        )
+        return 1
+
+    try:
         history = read_history()
     except (ValueError, OSError, TypeError):
         print(
@@ -429,14 +607,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     buckets: dict[str, list[tuple[int, dict[str, object]]]] = {}
     reasons: dict[int, str] = {}
-    malformed: list[tuple[int, object, str]] = []
+    unreadable: list[tuple[int, object, str]] = []
     for index, entry in enumerate(history):
         if not isinstance(entry, dict):
-            malformed.append((index, None, "entry is not an object"))
+            unreadable.append((index, None, "entry is not an object"))
             continue
         entry_provider, reason = attribute_entry_provider(entry)
         if entry_provider is None:
-            malformed.append((index, entry.get("sha"), reason))
+            unreadable.append((index, entry.get("sha"), reason))
             continue
         buckets.setdefault(entry_provider, []).append((index, entry))
         reasons[index] = reason
@@ -444,11 +622,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     counts = ", ".join(f"{name}={len(rows)}" for name, rows in sorted(buckets.items()) if rows)
     print(
         f"eval gate: provider row counts: {counts or 'none'}; "
-        f"unattributable malformed rows skipped: {len(malformed)}"
+        f"unattributable provider rows: {len(unreadable)}"
     )
-    for index, sha, reason in malformed:
+    for index, sha, reason in unreadable:
         print(
-            f"eval gate: skipping entry with malformed provider metadata "
+            f"eval gate: row with unreadable provider attribution "
             f"(ledger index {index}, sha {sha}: {reason}; never assigned to a provider)"
         )
 
@@ -464,6 +642,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"eval gate: selected latest result for provider {provider}: sha {latest.get('sha')} "
         f"(ledger index {latest_index} of {len(history)}; {reasons[latest_index]})"
     )
+
+    later_unreadable = [item for item in unreadable if item[0] > latest_index]
+    if later_unreadable:
+        print(
+            f"eval gate: refusing to skip {len(later_unreadable)} later ledger row(s) with "
+            f"unreadable provider metadata after selected row {latest_index}"
+        )
+        return _finish(
+            [
+                f"later row at ledger index {index} (sha {sha}) has unreadable provider "
+                f"attribution after selected row {latest_index}: {reason}"
+                for index, sha, reason in later_unreadable
+            ],
+            0,
+        )
+
     prior_provider_entries = [entry for _, entry in provider_rows[:-1]]
     baseline = next(
         (entry for entry in reversed(prior_provider_entries) if _is_complete_baseline_entry(entry)),
@@ -475,18 +669,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "enforcing freshness, required metrics, and absolute thresholds"
         )
 
-    stale = _check_entry_staleness(latest)
-    failures = _metadata_failures(latest)
-    metrics = latest.get("metrics")
-    if not isinstance(metrics, dict):
-        failures.append("ledger entry metrics missing or not an object")
-        return _finish(failures, stale)
-
-    if is_v2_entry(latest):
-        for metric in ("context_precision_mean", "judge_agreement"):
-            if metrics.get(metric) is None:
-                failures.append(f"schema v2 eval entry is missing required metric {metric}")
-
+    legacy = _is_known_legacy_entry(latest)
     prev: dict[str, float] | None = None
     if baseline is not None:
         baseline_metrics, note = baseline_for_comparison(latest, baseline)
@@ -495,20 +678,38 @@ def main(argv: Sequence[str] | None = None) -> int:
         if baseline_metrics is not None:
             prev = _numeric_metrics(baseline_metrics)
 
-    failures += check_gate(metrics, load_thresholds(), previous=prev)
-    if baseline is not None and prev is not None:
-        raw_intervals = latest.get("intervals")
-        clean_intervals: dict[str, Sequence[float]] = {}
-        if isinstance(raw_intervals, dict):
-            for name, band in raw_intervals.items():
-                if isinstance(name, str) and _is_valid_interval(band):
-                    clean_intervals[name] = cast(Sequence[float], band)
-        failures += detect_regressions(
-            _numeric_metrics(metrics),
-            prev,
-            intervals=clean_intervals or None,
-        )
-    return _finish(failures, stale)
+    _MAIN_FINGERPRINT_CONTEXT = (cur_settings, cur_models)
+    try:
+        stale = _check_entry_staleness(latest)
+
+        failures = _metadata_failures(latest)
+        if not legacy:
+            failures += _settings_and_model_failures(latest, cur_settings, cur_models)
+
+        metrics = latest.get("metrics")
+        if not isinstance(metrics, dict):
+            failures.append("ledger entry metrics missing or not an object")
+            return _finish(failures, stale)
+
+        if not legacy:
+            failures += _v2_metric_failures(metrics)
+
+        failures += check_gate(metrics, load_thresholds(), previous=prev)
+        if baseline is not None and prev is not None:
+            raw_intervals = latest.get("intervals")
+            clean_intervals: dict[str, Sequence[float]] = {}
+            if isinstance(raw_intervals, dict):
+                for name, band in raw_intervals.items():
+                    if isinstance(name, str) and _is_valid_interval(band):
+                        clean_intervals[name] = cast(Sequence[float], band)
+            failures += detect_regressions(
+                _numeric_metrics(metrics),
+                prev,
+                intervals=clean_intervals or None,
+            )
+        return _finish(failures, stale)
+    finally:
+        _MAIN_FINGERPRINT_CONTEXT = None
 
 
 if __name__ == "__main__":

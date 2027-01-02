@@ -61,6 +61,14 @@ def _write(root: Path, relative: str, content: str) -> Path:
     return path
 
 
+def _lf_bytes(path: Path) -> bytes:
+    return path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+
+
+def _lf_sha256(path: Path) -> str:
+    return hashlib.sha256(_lf_bytes(path)).hexdigest()
+
+
 def _full_doc(title: str, body: str) -> str:
     return (
         "---\n"
@@ -220,10 +228,7 @@ def test_corpus_only_digest_exact_formula_over_iter_corpus_paths(tmp_path: Path)
     assert len(selected) == len(docs)
 
     root = corpus_dir.resolve()
-    rows = [
-        [p.resolve().relative_to(root).as_posix(), hashlib.sha256(p.read_bytes()).hexdigest()]
-        for p in selected
-    ]
+    rows = [[p.relative_to(root).as_posix(), _lf_sha256(p)] for p in selected]
     rows.sort(key=lambda row: row[0])
     preimage = json.dumps(rows, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode(
         "utf-8"
@@ -304,11 +309,25 @@ def test_external_folder_name_collision_boundary_and_content_disambiguation(tmp_
     # Explicit identity distinguishes two same-content external directories when caller supplies it.
     _write(b, "doc.md", _full_doc("Same", "Identical body."))
     assert m_a["behavior_fingerprint"] == fingerprint.behavior_fingerprint(
-        repo, corpus_dir=b, corpus_root_identity="shared-corpus"
+        repo,
+        corpus_dir=b,
+        corpus_root_identity="shared-corpus",
+        settings=_settings(),
+        models=ModelRegistry().models,
     )
     assert fingerprint.behavior_fingerprint(
-        repo, corpus_dir=a, corpus_root_identity="team-a"
-    ) != fingerprint.behavior_fingerprint(repo, corpus_dir=b, corpus_root_identity="team-b")
+        repo,
+        corpus_dir=a,
+        corpus_root_identity="team-a",
+        settings=_settings(),
+        models=ModelRegistry().models,
+    ) != fingerprint.behavior_fingerprint(
+        repo,
+        corpus_dir=b,
+        corpus_root_identity="team-b",
+        settings=_settings(),
+        models=ModelRegistry().models,
+    )
 
     # Inside repo, distinct subdirectories get distinct repo-relative identities by default.
     _write(repo, "loc-a/shared-corpus/doc.md", _full_doc("Same", "Identical body."))
@@ -398,7 +417,7 @@ def test_custom_policy_content_hash_and_policy_guard_behavior_change(tmp_path: P
         fingerprint.behavior_fingerprint(tmp_path, policy_path=custom.parent / "missing.yaml")
 
     m = fingerprint.run_metadata(_settings(), ModelRegistry(), root=tmp_path, policy_path=custom)
-    assert m["policy_sha256"] == hashlib.sha256(custom.read_bytes()).hexdigest()
+    assert m["policy_sha256"] == _lf_sha256(custom)
     assert str(tmp_path) not in json.dumps(m)
 
 
@@ -647,6 +666,8 @@ def test_run_cli_offline_end_to_end_corpus_strict_policy_lockstep(
     monkeypatch.setattr(run_cli, "get_embedder", lambda *a, **k: HashingEmbedder())
     monkeypatch.setattr(run_cli, "create_client", lambda s: FakeLLMClient(default="offline"))
     monkeypatch.setattr(run_cli, "create_registry", lambda s: ModelRegistry())
+    monkeypatch.setenv("PRE_HOOKS", "[]")
+    monkeypatch.setenv("POST_HOOKS", '["policy"]')
     monkeypatch.setattr(
         run_cli,
         "Settings",
@@ -719,13 +740,8 @@ def test_run_cli_offline_end_to_end_corpus_strict_policy_lockstep(
         assert chunk_calls == [(CORPUS_DIR.resolve(), False)]
         assert row["corpus_root_identity"] == "corpus"
         assert row["strict_frontmatter"] is False
-        assert (
-            row["policy_sha256"]
-            == hashlib.sha256(
-                (
-                    Path(fingerprint.REPO_ROOT) / "src" / "ballast" / "gateway" / "policy.yaml"
-                ).read_bytes()
-            ).hexdigest()
+        assert row["policy_sha256"] == _lf_sha256(
+            Path(fingerprint.REPO_ROOT) / "src" / "ballast" / "gateway" / "policy.yaml"
         )
         assert row["behavior_fingerprint"] == fingerprint.behavior_fingerprint()
         assert "custom-lockstep-probe" not in policy_rule_names[0]
@@ -735,7 +751,7 @@ def test_run_cli_offline_end_to_end_corpus_strict_policy_lockstep(
         assert chunk_calls == [(custom_corpus.resolve(), expected_strict)]
         assert row["corpus_root_identity"] == custom_corpus.resolve().name
         assert row["strict_frontmatter"] is expected_strict
-        assert row["policy_sha256"] == hashlib.sha256(custom_policy.read_bytes()).hexdigest()
+        assert row["policy_sha256"] == _lf_sha256(custom_policy)
         expected_fp = fingerprint.behavior_fingerprint(
             corpus_dir=custom_corpus,
             strict_frontmatter=expected_strict,

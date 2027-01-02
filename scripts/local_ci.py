@@ -11,8 +11,9 @@ machines without `make` (this Windows box, for one) it runs directly:
 so the gate can pass on a fresh clone. Each relaxed or skipped check is printed.
 
 GitHub Actions is not used on this account; this script is the gate. The eval gate step also
-fails when the newest eval/history.jsonl entry is stale relative to HEAD; refresh it with
-`make eval`, or set BALLAST_EVAL_GATE_ALLOW_STALE=1 for a docs-only change.
+checks freshness of the newest matching-provider row in eval/history.jsonl: commit count for the
+four historical rows, or behavior fingerprint and settings/models match for schema v2 rows.
+BALLAST_EVAL_GATE_ALLOW_STALE=1 waives staleness only, never metric or settings checks.
 """
 
 from __future__ import annotations
@@ -66,9 +67,10 @@ def main(argv: list[str] | None = None) -> int:
             elif label == "eval gate":
                 print(
                     (
-                        "contributor mode: skipped eval gate (checks a paid evaluation that "
-                        "goes out of date after a few commits; contributors never need to "
-                        "refresh it)"
+                        "contributor mode: skipped eval gate (checks a paid baseline ledger: "
+                        "four historical rows expire on commit count, schema v2 rows expire on "
+                        "content/settings/models fingerprint match, not commit count; "
+                        "contributors never need to refresh it)"
                     ),
                     flush=True,
                 )

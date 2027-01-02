@@ -1,4 +1,4 @@
-"""M6 citation metrics, fingerprint freshness, and complete eval gate coverage."""
+"""Citation metrics, fingerprint freshness, and complete eval gate coverage."""
 
 from __future__ import annotations
 
@@ -188,7 +188,7 @@ def test_citation_support_precision_floor() -> None:
 
 def test_matching_fingerprint_accepts_orphaned_sha(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(STALE_OVERRIDE_ENV, raising=False)
-    monkeypatch.setattr(gate, "behavior_fingerprint", lambda: "same-content")
+    monkeypatch.setattr(gate, "behavior_fingerprint", lambda *args, **kwargs: "same-content")
     monkeypatch.setattr(gate, "commits_behind", lambda sha: None)
 
     entry = {"sha": "orphaned", "behavior_fingerprint": "same-content"}
@@ -199,7 +199,7 @@ def test_fingerprint_mismatch_fails_even_at_zero_commits_behind(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.delenv(STALE_OVERRIDE_ENV, raising=False)
-    monkeypatch.setattr(gate, "behavior_fingerprint", lambda: "current-content")
+    monkeypatch.setattr(gate, "behavior_fingerprint", lambda *args, **kwargs: "current-content")
     monkeypatch.setattr(gate, "commits_behind", lambda sha: 0)
 
     entry = {"sha": "abc123", "behavior_fingerprint": "recorded-content"}
@@ -211,7 +211,7 @@ def test_fingerprint_mismatch_fails_even_at_zero_commits_behind(
 
 def test_stale_override_waives_fingerprint_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(STALE_OVERRIDE_ENV, "1")
-    monkeypatch.setattr(gate, "behavior_fingerprint", lambda: "current-content")
+    monkeypatch.setattr(gate, "behavior_fingerprint", lambda *args, **kwargs: "current-content")
     monkeypatch.setattr(gate, "commits_behind", lambda sha: 0)
 
     entry = {"sha": "abc123", "behavior_fingerprint": "recorded-content"}
@@ -222,8 +222,8 @@ def test_legacy_entry_uses_original_staleness_check(monkeypatch: pytest.MonkeyPa
     calls: list[str] = []
     monkeypatch.setattr(gate, "_check_staleness", lambda sha: calls.append(sha) or 1)
 
-    assert gate._check_entry_staleness({"sha": "legacy"}) == 1
-    assert calls == ["legacy"]
+    assert gate._check_entry_staleness({"sha": "7059b34"}) == 1
+    assert calls == ["7059b34"]
 
 
 def test_schema_v2_entry_requires_context_and_judge_agreement(
@@ -232,6 +232,7 @@ def test_schema_v2_entry_requires_context_and_judge_agreement(
     history = [
         {
             "sha": "orphaned",
+            "provider": "anthropic",
             "schema_version": 2,
             "behavior_fingerprint": "same-content",
             "metrics": dict(_BASE_METRICS),
@@ -240,7 +241,7 @@ def test_schema_v2_entry_requires_context_and_judge_agreement(
     ]
     monkeypatch.setattr(gate, "read_history", lambda: history)
     monkeypatch.setattr(gate, "load_thresholds", lambda: dict(_THRESHOLDS))
-    monkeypatch.setattr(gate, "behavior_fingerprint", lambda: "same-content")
+    monkeypatch.setattr(gate, "behavior_fingerprint", lambda *args, **kwargs: "same-content")
     monkeypatch.setattr(gate, "commits_behind", lambda sha: None)
 
     assert gate.main() == 1
@@ -261,6 +262,7 @@ def test_stale_override_does_not_waive_metric_failures(
     history = [
         {
             "sha": "abc123",
+            "provider": "anthropic",
             "schema_version": 2,
             "behavior_fingerprint": "recorded-content",
             "metrics": metrics,
@@ -270,7 +272,7 @@ def test_stale_override_does_not_waive_metric_failures(
     monkeypatch.setenv(STALE_OVERRIDE_ENV, "1")
     monkeypatch.setattr(gate, "read_history", lambda: history)
     monkeypatch.setattr(gate, "load_thresholds", lambda: dict(_THRESHOLDS))
-    monkeypatch.setattr(gate, "behavior_fingerprint", lambda: "current-content")
+    monkeypatch.setattr(gate, "behavior_fingerprint", lambda *args, **kwargs: "current-content")
     monkeypatch.setattr(gate, "commits_behind", lambda sha: 0)
 
     assert gate.main() == 1

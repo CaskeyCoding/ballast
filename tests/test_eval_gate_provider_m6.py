@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
+import sys
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 
-from ballast.core.config import ModelRegistry
+from ballast.core.config import ModelRegistry, Settings
+from ballast.core.providers import create_registry
 from ballast.eval import gate
 from ballast.eval.fingerprint import run_metadata
 from ballast.eval.ledger import append_entry, read_history
@@ -62,34 +64,35 @@ def _metrics(**overrides: object) -> dict[str, Any]:
         "p95_latency_s": 1.0,
         "mean_cost_usd": 0.01,
         "failed_cases": 0.0,
+        "over_refused": 0.0,
+        "under_refused": 0.0,
+        "p50_latency_s": 1.0,
+        "total_cost_usd": 0.5,
     }
     metrics.update(overrides)
     return metrics
 
 
-def _settings() -> SimpleNamespace:
-    return SimpleNamespace(
-        llm_provider="anthropic",
-        retrieval="hybrid",
-        embedder="hashing",
-        embed_model="hash-v1",
-        vector_store="memory",
-        rerank=True,
-        query_transform="multi_query",
-        retrieval_budget_tokens=550,
-        context_budget_tokens=6000,
-        max_retries=2,
-        eval_cache=False,
-        pre_hooks=["size", "injection"],
-        post_hooks=["schema", "policy"],
+def _settings_for_provider(provider: object) -> Settings:
+    ambient = Settings()
+    target = (
+        provider.strip().lower()
+        if isinstance(provider, str) and provider.strip()
+        else ambient.llm_provider
     )
+    if ambient.llm_provider != target:
+        return ambient.model_copy(update={"llm_provider": target})
+    return ambient
 
 
 def _metadata(provider: object = "anthropic") -> dict[str, Any]:
+    s = _settings_for_provider(provider)
+    target = str(s.llm_provider)
+    registry = create_registry(s) if target in {"anthropic", "openai"} else ModelRegistry()
     metadata = run_metadata(
-        _settings(),
-        ModelRegistry(models={"generation": "model-g", "judge": "model-j"}),
-        provider="anthropic",
+        s,
+        registry,
+        provider=provider if isinstance(provider, str) and provider else None,
     )
     if provider is MISSING:
         del metadata["provider"]
@@ -224,17 +227,25 @@ def test_explicit_provider_on_legacy_row_wins_over_fallback() -> None:
 
 
 @pytest.mark.parametrize(
-    "entry",
+    ("entry", "expected_provider"),
     [
-        {"sha": "legacy-unmapped", "metrics": {}},
-        {"sha": "7059b34", "schema_version": 2, "behavior_fingerprint": "fp"},
+        ({"sha": "legacy-unmapped", "metrics": {}}, None),
+        ({"sha": "7059b34", "schema_version": 2, "behavior_fingerprint": "fp"}, None),
+        ({"sha": "7059b34", "metrics": {}}, "anthropic"),
+        ({"sha": "a14a51c", "metrics": {}}, "anthropic"),
     ],
 )
-def test_absent_provider_uses_explicit_default_fallback(entry: dict[str, object]) -> None:
+def test_absent_provider_uses_explicit_default_fallback(
+    entry: dict[str, object], expected_provider: str | None
+) -> None:
+    """Only the four documented historical rows get default fallback when provider is absent."""
     provider, reason = gate.attribute_entry_provider(entry)
 
-    assert provider == "anthropic"
-    assert "default provider" in reason
+    assert provider == expected_provider
+    if expected_provider is None:
+        assert "missing provider metadata" in reason
+    else:
+        assert "documented historical Claude row attribution" in reason
 
 
 @pytest.mark.parametrize(
@@ -399,6 +410,7 @@ def test_empty_ledger_fails_closed(
     assert "no matching ledger result found for requested provider 'anthropic'" in out
     assert "ledger empty or unreadable" in out
     assert "no history yet, skipping" not in out
+    assert "Traceback" not in out and "eval gate PASSED" not in out
 
 
 @pytest.mark.parametrize(
@@ -499,15 +511,20 @@ def test_malformed_provider_round_trip_is_skipped_and_fails_closed(
 def test_malformed_rows_after_valid_claude_row_never_hijack_selection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """Changed behavior: malformed later rows now fail the gate instead of being skipped."""
     _wire_real_history(monkeypatch, tmp_path)
     _append_v2(tmp_path, "anthropic")
     for recorded in (None, 123, True, "", "bad provider!"):
         _append_v2(tmp_path, recorded)
 
-    assert gate.main() == 0
+    assert gate.main() == 1
     out = capsys.readouterr().out
     assert "ledger index 0 of 6" in out
-    assert "unattributable malformed rows skipped: 5" in out
+    assert "refusing to skip 5 later ledger row(s)" in out
+    assert "unreadable provider attribution" in out
+    assert "malformed provider metadata" in out
+    assert "unattributable malformed rows skipped" not in out
+    assert "eval gate PASSED" not in out
 
     assert gate.main(["--provider", "openai"]) == 1
     assert "no matching ledger result" in capsys.readouterr().out
@@ -516,17 +533,19 @@ def test_malformed_rows_after_valid_claude_row_never_hijack_selection(
 def test_v2_missing_provider_round_trip_uses_only_default_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """Changed behavior: non-historical v2 rows missing provider are unreadable, never defaulted."""
     path = _wire_real_history(monkeypatch, tmp_path)
     _append_v2(tmp_path, MISSING)
     [entry] = read_history(path)
     assert "provider" not in entry
 
     provider, reason = gate.attribute_entry_provider(entry)
-    assert provider == "anthropic"
-    assert "default provider" in reason
-    assert gate.main() == 0
+    assert provider is None
+    assert "missing provider metadata" in reason
+    assert gate.main() == 1
     out = capsys.readouterr().out
-    assert "provider absent; default provider anthropic fallback" in out
+    assert "missing provider metadata" in out
+    assert "no matching ledger result found for requested provider 'anthropic'" in out
 
     assert gate.main(["--provider", "openai"]) == 1
     assert "no matching ledger result" in capsys.readouterr().out
@@ -623,12 +642,19 @@ def _historical_ledger_bytes() -> bytes:
     return completed.stdout
 
 
+def _historical_first_four_bytes() -> bytes:
+    lines = [line for line in _historical_ledger_bytes().splitlines() if line.strip()]
+    return b"\n".join(lines[:4]) + b"\n"
+
+
 def test_historical_legacy_ledger_preserves_claude_behavior(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     path = _wire_real_history(monkeypatch, tmp_path)
-    path.write_bytes(_historical_ledger_bytes())
-    assert len(read_history(path)) == 4
+    path.write_bytes(_historical_first_four_bytes())
+    rows = read_history(path)
+    assert len(rows[:4]) == 4 and len(rows) == 4
+    assert [row["sha"] for row in rows[:4]] == ["7059b34", "f9a27d8", "5550495", "a14a51c"]
     monkeypatch.setattr(gate, "commits_behind", lambda sha: 1)
 
     assert gate.main() == 1
@@ -642,6 +668,70 @@ def test_historical_legacy_ledger_preserves_claude_behavior(
     assert gate.main(["--provider", "openai"]) == 1
     out = capsys.readouterr().out
     assert "no matching ledger result found for requested provider 'openai'" in out
+
+
+def test_historical_ledger_plus_fifth_v2_row_keeps_legacy_and_gate_behavior(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base_four = _historical_first_four_bytes()
+    good_fifth_metrics = _metrics(
+        faithfulness_mean=1.0,
+        answer_relevancy_mean=1.0,
+        context_precision_mean=0.85,
+        context_recall_mean=0.97,
+        hallucination_rate=0.0,
+        refusal_accuracy=1.0,
+        p95_latency_s=5.0,
+        mean_cost_usd=0.003,
+    )
+    meta = _metadata("anthropic")
+    extra = json.dumps(
+        {
+            **meta,
+            "sha": "b7b7b7b",
+            "timestamp": "2027-01-02T00:00:00+00:00",
+            "metrics": good_fifth_metrics,
+            "intervals": {},
+            "n": 89,
+        }
+    ).encode("utf-8")
+    five_bytes = base_four + extra + b"\n"
+
+    # Even if the live helper source ever grew a fifth line, the fixed slice stays four rows.
+    monkeypatch.setattr(sys.modules[__name__], "_historical_ledger_bytes", lambda: five_bytes)
+    assert _historical_first_four_bytes() == base_four
+    fixed_path = tmp_path / "fixed-four.jsonl"
+    fixed_path.write_bytes(_historical_first_four_bytes())
+    assert len(read_history(fixed_path)) == 4
+
+    monkeypatch.setattr(gate, "read_history", lambda: read_history(tmp_path / "five.jsonl"))
+    live_five = tmp_path / "five.jsonl"
+    live_five.write_bytes(five_bytes)
+    assert len(read_history(live_five)) == 5
+    monkeypatch.setattr(gate, "commits_behind", lambda sha: 0)
+
+    assert gate.main() == 0
+    out = capsys.readouterr().out
+    assert "selected latest result for provider anthropic: sha b7b7b7b" in out
+    assert "ledger index 4 of 5" in out
+    assert "eval gate PASSED" in out
+
+    # Gate still enforces thresholds on an appended fifth row when it breaches a floor.
+    bad_fifth = dict(
+        json.loads(live_five.read_text(encoding="utf-8").splitlines()[-1]),
+        metrics=_metrics(context_precision_mean=0.70, p95_latency_s=5.0, mean_cost_usd=0.003),
+    )
+    live_five.write_text(
+        "\n".join(live_five.read_text(encoding="utf-8").splitlines()[:4])
+        + "\n"
+        + json.dumps(bad_fifth)
+        + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    assert gate.main() == 1
+    out = capsys.readouterr().out
+    assert "context_precision_mean 0.700 below context_precision_min 0.770" in out
 
 
 def test_unknown_legacy_row_never_enters_openai_baseline(
@@ -663,19 +753,19 @@ def test_unknown_legacy_row_never_enters_openai_baseline(
 
     assert gate.main() == 1
     out = capsys.readouterr().out
-    assert "selected latest result for provider anthropic: sha legacy-unmapped" in out
-    assert "default provider anthropic fallback" in out
-    assert "context_precision_mean 0.100 below context_precision_min 0.770" in out
+    assert "selected latest result for provider anthropic: sha legacy-unmapped" not in out
+    assert "missing provider metadata" in out
+    assert "no matching ledger result found for requested provider 'anthropic'" in out
 
 
 def test_unknown_legacy_row_with_explicit_openai_provider_is_selected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _wire_real_history(monkeypatch, tmp_path)
-    _append_legacy(
+    _append_v2(
         tmp_path,
+        "openai",
         sha="legacy-unmapped",
-        provider="openai",
         metrics=_metrics(context_precision_mean=0.85),
     )
     monkeypatch.setattr(gate, "commits_behind", lambda sha: 0)
@@ -897,12 +987,21 @@ def test_legacy_entry_without_behavior_fingerprint_still_uses_legacy_staleness(
 ) -> None:
     _wire_real_history(monkeypatch, tmp_path)
     metadata: dict[str, object] = {"provider": "anthropic"}
-    _append_row(tmp_path, _metrics(), metadata=metadata, sha=HEAD_SHORT)
+    _append_row(tmp_path, _metrics(), metadata=metadata, sha="7059b34")
+    monkeypatch.setattr(gate, "commits_behind", lambda sha: 1)
 
     assert gate.main() == 0
     out = capsys.readouterr().out
     assert "behavior_fingerprint must be a non-empty string" not in out
     assert "eval gate PASSED" in out
+
+    # The same legacy-shaped row at HEAD but not one of the four historical SHAs fails closed.
+    _wire_real_history(monkeypatch, tmp_path)
+    _append_row(tmp_path, _metrics(), metadata=metadata, sha=HEAD_SHORT)
+    assert gate.main() == 1
+    out = capsys.readouterr().out
+    assert "schema_version" in out and "behavior_fingerprint" in out
+    assert "eval gate PASSED" not in out
 
 
 def test_truncated_jsonl_ledger_fails_with_explicit_unreadable_message(

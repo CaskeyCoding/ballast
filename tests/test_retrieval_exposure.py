@@ -469,7 +469,7 @@ def test_cli_artifact_leaves_history_and_gate_unchanged(
     history_path.write_text(
         json.dumps(
             {
-                "sha": "fixture",
+                "sha": "7059b34",
                 "timestamp": "2026-08-15T00:00:00+00:00",
                 "metrics": {
                     "hallucination_rate": 0.0,

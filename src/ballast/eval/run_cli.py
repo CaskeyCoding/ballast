@@ -43,6 +43,7 @@ from ballast.eval.fingerprint import (
     EVAL_CORPUS_DIR_ENV,
     EVAL_POLICY_PATH_ENV,
     EVAL_STRICT_FRONTMATTER_ENV,
+    run_metadata,
 )
 from ballast.eval.ledger import append_entry, git_sha
 from ballast.eval.metrics.faithfulness import faithfulness_score
@@ -121,6 +122,14 @@ def main() -> None:
 
     settings = Settings().model_copy(update={"cache_enabled": False})
     registry = create_registry(settings)
+    start_metadata = run_metadata(
+        settings,
+        registry,
+        corpus_dir=corpus_dir,
+        strict_frontmatter=strict,
+        policy_path=policy_path,
+    )
+    start_fp = str(start_metadata["behavior_fingerprint"])
     embedder = get_embedder(settings.embedder, model_name=settings.embed_model, settings=settings)
     store = get_store(settings.vector_store, chroma_dir=settings.chroma_dir)
     build_index(corpus_dir, embedder, store=store, strict_frontmatter=strict)
@@ -131,7 +140,6 @@ def main() -> None:
     judge_client = MeteredClient(base, CostMeter(settings.run_budget_usd * 100), Trace("judge"))
 
     from ballast.eval.calibration import agreement, load_labels
-    from ballast.eval.fingerprint import run_metadata
     from ballast.eval.metrics.citation_accuracy import citation_accuracy_score
 
     ctx = HookContext(base, registry, settings, policy_path=policy_path)
@@ -207,33 +215,45 @@ def main() -> None:
         on_case=save_case,
     )
 
+    path = write_results(result, sha)
     if not subset:
         try:
             result.metrics["judge_agreement"] = agreement(load_labels(), judge_faithful)
         except Exception as exc:  # noqa: BLE001 - calibration failure must block the ledger write
-            print(f"judge calibration failed ({type(exc).__name__}); ledger NOT updated")
+            print(
+                f"judge calibration failed ({type(exc).__name__}); "
+                f"results saved to {path}; ledger NOT updated"
+            )
+            print(f"results: {path}")
             raise SystemExit(1) from None
 
-    path = write_results(result, sha)
     if subset:
         # A partial run's metrics are not comparable to a full-set baseline; keep it out of
         # the committed ledger so the gate never regresses against an apples-to-oranges entry.
         print(f"\nsubset run ({len(records)}/{total} records): ledger NOT updated")
     else:
-        append_entry(
-            result.metrics,
-            sha=sha,
-            intervals=result.intervals,
-            n=result.n,
-            metadata=run_metadata(
-                settings,
-                registry,
-                cached_replies=base.hits if isinstance(base, CachingClient) else None,
-                corpus_dir=corpus_dir,
-                strict_frontmatter=strict,
-                policy_path=policy_path,
-            ),
+        end_metadata = run_metadata(
+            settings,
+            registry,
+            cached_replies=base.hits if isinstance(base, CachingClient) else None,
+            corpus_dir=corpus_dir,
+            strict_frontmatter=strict,
+            policy_path=policy_path,
         )
+        end_fp = str(end_metadata["behavior_fingerprint"])
+        if start_fp != end_fp:
+            print(
+                f"behavior fingerprint changed during run (start {start_fp[:12]} != "
+                f"end {end_fp[:12]}); results saved to {path} but ledger row NOT written"
+            )
+        else:
+            append_entry(
+                result.metrics,
+                sha=sha,
+                intervals=result.intervals,
+                n=result.n,
+                metadata=end_metadata,
+            )
 
     print(f"\nresults: {path}")
     print(f"per-category: {result.per_category}")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from ballast.core.config import ModelRegistry, Settings
@@ -27,6 +28,191 @@ _CONFIG_FIELDS = (
     "pre_hooks",
     "post_hooks",
 )
+
+# Every Settings field is classified exactly once as (category, reason). Answer-affecting
+# values (and resolved model IDs) enter the preimage and ledger metadata; credentials,
+# secret identifiers, region/credential config, and local cache/path knobs never do.
+SETTINGS_CLASSIFICATION: dict[str, tuple[str, str]] = {
+    "llm_provider": ("answer_affecting", "selects the model provider family and model registry"),
+    "credential_source": (
+        "not_answer_affecting",
+        "credential lookup policy only; excluded from answer values for credential hygiene",
+    ),
+    "anthropic_api_key": (
+        "not_answer_affecting",
+        "API secret value; never recorded in fingerprint or metadata",
+    ),
+    "openai_api_key": (
+        "not_answer_affecting",
+        "API secret value; never recorded in fingerprint or metadata",
+    ),
+    "anthropic_secret_id": (
+        "not_answer_affecting",
+        "secret identifier; excluded for credential hygiene",
+    ),
+    "openai_secret_id": (
+        "not_answer_affecting",
+        "secret identifier; excluded for credential hygiene",
+    ),
+    "aws_region": (
+        "not_answer_affecting",
+        "credential or endpoint region config; value excluded for secret hygiene",
+    ),
+    "openai_region": (
+        "not_answer_affecting",
+        "credential or endpoint region config; value excluded for secret hygiene",
+    ),
+    "openai_model": (
+        "answer_affecting",
+        "overrides OpenAI generation and judge model selection",
+    ),
+    "offline_mode": (
+        "answer_affecting",
+        "offline mode selects hashing embedder and offline pre-hook defaults",
+    ),
+    "prompt_caching": (
+        "not_answer_affecting",
+        "provider billing cache feature; does not change requested answer content",
+    ),
+    "cache_enabled": (
+        "not_answer_affecting",
+        "local runtime cache returns stored replies without changing generation inputs",
+    ),
+    "cache_dir": ("not_answer_affecting", "local runtime cache storage path only"),
+    "cache_ttl_seconds": ("not_answer_affecting", "local runtime cache expiry policy only"),
+    "cache_max_entries": ("not_answer_affecting", "local runtime cache eviction capacity only"),
+    "chroma_dir": (
+        "not_answer_affecting",
+        "persistent vector store directory location; corpus content is hashed separately",
+    ),
+    "run_budget_usd": (
+        "not_answer_affecting",
+        "spend ceiling tracked via cost metrics rather than prompt or retrieval content",
+    ),
+    "embedder": ("answer_affecting", "selects embedding function for retrieval"),
+    "embed_model": ("answer_affecting", "selects embedding model affecting retrieval vectors"),
+    "vector_store": ("answer_affecting", "selects vector index backend"),
+    "retrieval": ("answer_affecting", "selects retrieval strategy"),
+    "retrieval_budget_tokens": (
+        "answer_affecting",
+        "limits context tokens packed into prompts",
+    ),
+    "retrieval_pool": (
+        "answer_affecting",
+        "candidate pool size pulled before reranking or packing",
+    ),
+    "rerank": ("answer_affecting", "enables LLM reranking of retrieved candidates"),
+    "query_transform": ("answer_affecting", "selects query transformation strategy"),
+    "max_retries": ("answer_affecting", "caps self-healing retry loop iterations"),
+    "context_budget_tokens": (
+        "answer_affecting",
+        "limits formatted source tokens in the generation prompt",
+    ),
+    "generation_prompt": ("answer_affecting", "selects named generation prompt version"),
+    "eval_cache": (
+        "not_answer_affecting",
+        "evaluation reply cache toggle; cached replies are recorded separately",
+    ),
+    "eval_cache_path": ("not_answer_affecting", "evaluation reply cache file path only"),
+    "max_input_chars": (
+        "answer_affecting",
+        "input length guard can reject long questions before generation",
+    ),
+    "pre_hooks": (
+        "answer_affecting",
+        "ordered gateway pre-hooks determine input blocking and checks",
+    ),
+    "post_hooks": (
+        "answer_affecting",
+        "ordered gateway post-hooks determine output filtering and guards",
+    ),
+}
+
+_ALLOWED_CLASSIFICATION_CATEGORIES = frozenset({"answer_affecting", "not_answer_affecting"})
+
+
+def validate_settings_classification(
+    field_names: Iterable[str],
+    classification: Mapping[str, tuple[str, str]] | None = None,
+) -> None:
+    """Raise ValueError if classification does not cover exactly field_names with valid entries."""
+    cls: Mapping[str, tuple[str, str]] = (
+        SETTINGS_CLASSIFICATION if classification is None else classification
+    )
+    expected = set(field_names)
+    actual = set(cls.keys())
+    missing = sorted(expected - actual)
+    if missing:
+        raise ValueError(f"unclassified Settings fields: {', '.join(missing)}")
+    extra = sorted(actual - expected)
+    if extra:
+        raise ValueError(f"classification entries for unknown Settings fields: {', '.join(extra)}")
+    for name, entry in cls.items():
+        if (
+            not isinstance(entry, tuple)
+            or len(entry) != 2
+            or entry[0] not in _ALLOWED_CLASSIFICATION_CATEGORIES
+            or not isinstance(entry[1], str)
+            or not entry[1].strip()
+        ):
+            raise ValueError(f"invalid classification entry for Settings field {name}")
+
+
+validate_settings_classification(tuple(Settings.model_fields), SETTINGS_CLASSIFICATION)
+
+
+def answer_affecting_field_names() -> tuple[str, ...]:
+    """Return sorted names of Settings fields classified as answer_affecting."""
+    return tuple(
+        sorted(
+            name
+            for name, (category, _reason) in SETTINGS_CLASSIFICATION.items()
+            if category == "answer_affecting"
+        )
+    )
+
+
+def _json_safe_setting_value(value: object) -> object:
+    if isinstance(value, Path):
+        return value.as_posix()
+    if isinstance(value, list | tuple):
+        return [_json_safe_setting_value(item) for item in value]
+    if value is None or isinstance(value, str | int | float | bool):
+        return value
+    return str(value)
+
+
+def answer_affecting_settings(settings: Settings) -> dict[str, object]:
+    """Return JSON-safe values for answer-affecting fields only (never secret values)."""
+    return {
+        name: _json_safe_setting_value(getattr(settings, name, None))
+        for name in answer_affecting_field_names()
+    }
+
+
+def resolve_settings_and_models_for_provider(provider: str) -> tuple[Settings, dict[str, str]]:
+    """Resolve ambient Settings for a provider label plus its resolved role model map.
+
+    Starts from Settings() (ambient environment and optional .env, as in run_cli). When
+    llm_provider differs from provider, overrides llm_provider via model_copy. For the LLM
+    providers anthropic and openai, resolves models with create_registry (raising on an
+    invalid OPENAI_MODEL override); other provider bucket labels use ModelRegistry defaults.
+    """
+    from ballast.core.providers import create_registry
+
+    settings = Settings()
+    if settings.llm_provider != provider:
+        settings = settings.model_copy(update={"llm_provider": provider})
+    if provider in {"anthropic", "openai"}:
+        models = dict(create_registry(settings).models)
+    else:
+        models = dict(ModelRegistry().models)
+    return settings, models
+
+
+def _lf_text_bytes(path: Path) -> bytes:
+    """Read UTF-8 text bytes with universal newline normalization (CRLF and CR -> LF)."""
+    return Path(path).read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
 
 
 def _validate_corpus_root_identity(identity: str) -> str:
@@ -76,7 +262,7 @@ def _default_policy_file(repo_root: Path) -> Path:
 
 
 def _resolve_policy_input(repo_root: Path, policy_path: Path | str | None) -> tuple[str, str]:
-    """Return (logical non-absolute label, sha256 of raw policy bytes actually selected)."""
+    """Return (logical non-absolute label, sha256 of LF-normalized policy text bytes)."""
     if policy_path is not None:
         target = Path(policy_path)
         if not target.is_file():
@@ -89,7 +275,7 @@ def _resolve_policy_input(repo_root: Path, policy_path: Path | str | None) -> tu
             if target.is_relative_to(repo_root)
             else "default-policy"
         )
-    digest = hashlib.sha256(target.read_bytes()).hexdigest()
+    digest = hashlib.sha256(_lf_text_bytes(target)).hexdigest()
     return label, digest
 
 
@@ -106,13 +292,16 @@ def _behavior_entries(
                 if key == _BUNDLED_POLICY_REL_POSIX:
                     continue
                 entries[key] = path
-    for path in (repo_root / "eval" / "golden.jsonl", repo_root / "thresholds.yaml"):
+    for path in (
+        repo_root / "eval" / "golden.jsonl",
+        repo_root / "eval" / "labels.jsonl",
+        repo_root / "thresholds.yaml",
+    ):
         if path.is_file():
             entries[path.relative_to(repo_root).as_posix()] = path
 
-    resolved_corpus = corpus_root.resolve()
     for path in iter_corpus_paths(corpus_root):
-        rel_corpus = path.resolve().relative_to(resolved_corpus).as_posix()
+        rel_corpus = path.relative_to(corpus_root).as_posix()
         entries[f"{identity}/{rel_corpus}"] = path
 
     return sorted(entries.items(), key=lambda item: item[0])
@@ -137,6 +326,49 @@ def _canonical_sha256(payload: object) -> str:
     return hashlib.sha256(preimage).hexdigest()
 
 
+def behavior_preimage(
+    root: Path | None = None,
+    *,
+    corpus_dir: Path | str | None = None,
+    strict_frontmatter: bool | None = None,
+    corpus_root_identity: str | None = None,
+    policy_path: Path | str | None = None,
+    settings: Settings | None = None,
+    models: Mapping[str, str] | None = None,
+) -> dict[str, object]:
+    """Build the canonical preimage dict hashed by behavior_fingerprint.
+
+    Defaults settings to Settings() and models to create_registry(settings).models so
+    zero-extra-arg callers hash ambient settings and resolved models. Corpus files are
+    keyed by logical folder-relative POSIX path (no entry resolve alias collapse) and all
+    file digests hash LF-normalized text bytes.
+    """
+    if settings is None:
+        settings = Settings()
+    if models is None:
+        from ballast.core.providers import create_registry
+
+        models = create_registry(settings).models
+    repo_root, corpus_root, strict, identity = _resolve_corpus_context(
+        root, corpus_dir, strict_frontmatter, corpus_root_identity
+    )
+    policy_label, policy_sha = _resolve_policy_input(repo_root, policy_path)
+    rows = [
+        [key, hashlib.sha256(_lf_text_bytes(path)).hexdigest()]
+        for key, path in _behavior_entries(repo_root, corpus_root, identity)
+    ]
+    return {
+        "preimage_version": 2,
+        "strict_frontmatter": strict,
+        "corpus_root_identity": identity,
+        "policy_label": policy_label,
+        "policy_sha256": policy_sha,
+        "files": rows,
+        "answer_settings": answer_affecting_settings(settings),
+        "models": {str(k): str(v) for k, v in sorted(models.items())},
+    }
+
+
 def behavior_fingerprint(
     root: Path | None = None,
     *,
@@ -144,44 +376,44 @@ def behavior_fingerprint(
     strict_frontmatter: bool | None = None,
     corpus_root_identity: str | None = None,
     policy_path: Path | str | None = None,
+    settings: Settings | None = None,
+    models: Mapping[str, str] | None = None,
 ) -> str:
-    """Hash loader-selected corpus, source/config inputs, and selected policy content.
+    """Hash corpus selection, source/config inputs, policy content, settings, and models.
 
     Corpus paths come exclusively from ``ballast.core.corpus.iter_corpus_paths`` on the
-    resolved corpus root. Preimage is canonical JSON with no absolute host paths.
+    resolved corpus root, keyed by logical folder-relative POSIX path. File and policy
+    digests hash LF-normalized text bytes. Preimage is canonical JSON with no absolute
+    host paths and no secret values.
     """
-    repo_root, corpus_root, strict, identity = _resolve_corpus_context(
-        root, corpus_dir, strict_frontmatter, corpus_root_identity
+    return _canonical_sha256(
+        behavior_preimage(
+            root,
+            corpus_dir=corpus_dir,
+            strict_frontmatter=strict_frontmatter,
+            corpus_root_identity=corpus_root_identity,
+            policy_path=policy_path,
+            settings=settings,
+            models=models,
+        )
     )
-    policy_label, policy_sha = _resolve_policy_input(repo_root, policy_path)
-    rows = [
-        [key, hashlib.sha256(path.read_bytes()).hexdigest()]
-        for key, path in _behavior_entries(repo_root, corpus_root, identity)
-    ]
-    preimage = {
-        "preimage_version": 2,
-        "strict_frontmatter": strict,
-        "corpus_root_identity": identity,
-        "policy_label": policy_label,
-        "policy_sha256": policy_sha,
-        "files": rows,
-    }
-    return _canonical_sha256(preimage)
 
 
 def corpus_only_digest(corpus_dir: Path | str) -> str:
-    """Hash ``iter_corpus_paths(corpus_dir)`` selection by relative path and raw bytes.
+    """Hash ``iter_corpus_paths(corpus_dir)`` selection by logical relative path and LF text.
 
     Formula: SHA-256 hex of UTF-8 canonical JSON (``ensure_ascii=False``,
-    ``separators=(',', ':')``, ``sort_keys=True``) over ``[[rel_posix, sha256_raw_bytes], ...]``
-    sorted by ``rel_posix``. Path argument is the corpus directory itself (not its parent repo).
+    ``separators=(',', ':')``, ``sort_keys=True``) over
+    ``[[rel_posix, sha256_lf_text_bytes], ...]`` sorted by ``rel_posix``, where ``rel_posix``
+    is the logical path relative to ``corpus_dir`` (entry paths are not resolved to their
+    symlink targets). Path argument is the corpus directory itself (not its parent repo).
     """
     corpus_root = Path(corpus_dir).resolve()
-    by_rel: dict[str, str] = {}
-    for path in iter_corpus_paths(corpus_root):
-        rel = path.resolve().relative_to(corpus_root).as_posix()
-        by_rel[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
-    rows = [[rel, by_rel[rel]] for rel in sorted(by_rel)]
+    rows = [
+        [path.relative_to(corpus_root).as_posix(), hashlib.sha256(_lf_text_bytes(path)).hexdigest()]
+        for path in iter_corpus_paths(corpus_root)
+    ]
+    rows.sort(key=lambda row: row[0])
     return _canonical_sha256(rows)
 
 
@@ -209,7 +441,7 @@ def run_metadata(
         and corpus_root_identity is None
         and policy_path is None
     ):
-        recorded_fp = behavior_fingerprint()
+        recorded_fp = behavior_fingerprint(settings=settings, models=registry.models)
     else:
         recorded_fp = behavior_fingerprint(
             root=repo_root,
@@ -217,11 +449,14 @@ def run_metadata(
             strict_frontmatter=strict,
             corpus_root_identity=identity,
             policy_path=policy_path,
+            settings=settings,
+            models=registry.models,
         )
     metadata: dict[str, object] = {
         "schema_version": 2,
         "provider": provider or getattr(settings, "llm_provider", None) or "anthropic",
         "models": dict(registry.models),
+        "answer_settings": answer_affecting_settings(settings),
         "behavior_fingerprint": recorded_fp,
         "eval_cache_enabled": bool(getattr(settings, "eval_cache", False)),
         "corpus_root_identity": identity,

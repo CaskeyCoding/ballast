@@ -1,4 +1,4 @@
-"""M6 behavior fingerprints and schema v2 eval run metadata."""
+"""Behavior fingerprints and schema v2 eval run metadata."""
 
 from __future__ import annotations
 
@@ -185,7 +185,7 @@ def test_run_metadata_is_json_serializable_and_covers_run_configuration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     module = _fingerprint()
-    monkeypatch.setattr(module, "behavior_fingerprint", lambda: "behavior-123")
+    monkeypatch.setattr(module, "behavior_fingerprint", lambda *args, **kwargs: "behavior-123")
     registry = ModelRegistry(models={"generation": "model-g", "judge": "model-j"})
     settings = _settings()
 
@@ -226,7 +226,7 @@ def test_run_metadata_records_eval_cache_provenance(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     module = _fingerprint()
-    monkeypatch.setattr(module, "behavior_fingerprint", lambda: "behavior-123")
+    monkeypatch.setattr(module, "behavior_fingerprint", lambda *args, **kwargs: "behavior-123")
     settings = _settings()
     settings.eval_cache = True
 
