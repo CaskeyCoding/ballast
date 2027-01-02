@@ -110,14 +110,14 @@ ballast/
 - **Pydantic** for output-schema guardrails. PII and injection detectors are hand-rolled for the
   learning value, with guardrails-ai and NeMo Guardrails noted as reference implementations only.
 
-## The one hard constraint: CI runs locally
+## The one hard constraint: the maintainer merge gate runs locally
 
-GitHub Actions is billing-disabled on this account (standing "test and deploy locally" mode). So
-the Eval CI/CD gate is a **local** pre-PR gate that mirrors the `/local-ci` pattern: `eval/gate.py`
-returns a non-zero exit code when the hallucination rate exceeds the threshold or latency regresses
-beyond the SLA, an optional git pre-commit or pre-push hook runs it, and a committed metrics ledger
-plus a local static dashboard show the trend over commits. The CI/CD concept is fully preserved; it
-just does not depend on Actions minutes.
+GitHub Actions is enabled and runs secretless, read-only contributor checks on pull requests via
+`python scripts/local_ci.py --contributor`. The maintainer Eval CI/CD gate and paid or release
+evaluations still run **locally**: `eval/gate.py` exits non-zero when the hallucination rate
+exceeds its ceiling or latency regresses beyond the SLA, a git pre-push hook guards pushes, and a
+committed metrics ledger plus a local static dashboard show the trend over commits. The CI/CD
+concept is preserved without making the maintainer gate or paid evaluations depend on Actions.
 
 ## Backlog and the loop
 
